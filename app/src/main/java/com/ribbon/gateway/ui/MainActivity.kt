@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
         // 只有桌面入口恢复网关；开机恢复由 BootReceiver 按开关处理。
         com.ribbon.gateway.GatewayService.start(applicationContext, manual = false)
         setContent {
-            RibbonTheme {
+            RibbonTheme(dark = true) {
                 val scope = rememberCoroutineScope()
                 val pagerState = rememberPagerState(pageCount = { 5 })
                 // 关闭动效时直接跳页，不跑滚动动画；rememberUpdatedState 避免闭包捕获旧值

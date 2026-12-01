@@ -34,7 +34,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.material3.TextButtonimport androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,11 +64,38 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun WallpaperLibPage(onBack: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val revision by WallpaperStore.revision.collectAsState()
     val current = remember(context, revision) { WallpaperStore.current(context) }
     val items = remember(context, revision) { WallpaperStore.libraryItems(context) }
+    var importing by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importing = true
+        error = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { WallpaperStore.importWallpaper(context, uri) }
+            importing = false
+            result.onFailure { error = it.message ?: "导入失败" }
+        }
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = WbTheme.dimens.pageMargin)) {
-        WallpaperPageHeader("壁纸库", onBack)
+        WallpaperPageHeader(
+            title = "壁纸",
+            onBack = onBack,
+            action = {
+                TextButton(
+                    onClick = { launcher.launch(arrayOf("image/*", "video/*")) },
+                    enabled = !importing,
+                ) {
+                    Text(if (importing) "导入中" else "导入")
+                }
+            },
+        )
+        if (error != null) {
+            StNote(error.orEmpty(), tone = StTone.BAD)
+        }
         Spacer(Modifier.height(WbTheme.dimens.lg))
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
@@ -89,52 +116,6 @@ internal fun WallpaperLibPage(onBack: () -> Unit) {
                     },
                 )
             }
-        }
-        Spacer(Modifier.height(WbTheme.dimens.sm))
-        StButton(
-            text = "恢复默认壁纸",
-            onClick = { WallpaperStore.restoreDefault(context) },
-            enabled = current.isCustom,
-        )
-        Spacer(Modifier.height(StSpace.bottomInset))
-    }
-}
-
-@Composable
-internal fun CustomWallpaperPage(onBack: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val revision by WallpaperStore.revision.collectAsState()
-    val current = remember(context, revision) { WallpaperStore.current(context) }
-    var importing by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        importing = true
-        error = null
-        scope.launch {
-            val result = withContext(Dispatchers.IO) { WallpaperStore.importWallpaper(context, uri) }
-            importing = false
-            result.onFailure { error = it.message ?: "导入失败" }
-        }
-    }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = WbTheme.dimens.pageMargin),
-    ) {
-        WallpaperPageHeader("自定义壁纸", onBack)
-        WallpaperPreviewCard(current, selected = false, onClick = {})
-        Spacer(Modifier.height(WbTheme.dimens.lg))
-        StButton(
-            text = if (importing) "正在导入" else "选择图片、GIF 或视频",
-            onClick = { launcher.launch(arrayOf("image/*", "video/*")) },
-            enabled = !importing,
-        )
-        if (error != null || importing) {
-            StNote(
-                text = error ?: "正在复制到应用私有目录",
-                tone = if (error != null) StTone.BAD else StTone.NEUTRAL,
-            )
         }
         Spacer(Modifier.height(StSpace.bottomInset))
     }
@@ -178,7 +159,11 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
 }
 
 @Composable
-private fun WallpaperPageHeader(title: String, onBack: () -> Unit) {
+private fun WallpaperPageHeader(
+    title: String,
+    onBack: () -> Unit,
+    action: (@Composable () -> Unit)? = null,
+) {
     Row(
         Modifier.fillMaxWidth().padding(top = StSpace.xs, bottom = StSpace.sm),
         verticalAlignment = Alignment.CenterVertically,
@@ -187,7 +172,14 @@ private fun WallpaperPageHeader(title: String, onBack: () -> Unit) {
             Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = WbTheme.colors.textPrimary)
         }
         Spacer(Modifier.width(StSpace.xs))
-        Text(title, style = WbTheme.type.title, color = WbTheme.colors.textPrimary, fontWeight = FontWeight.SemiBold)
+        Text(
+            title,
+            style = WbTheme.type.title,
+            color = WbTheme.colors.textPrimary,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+        )
+        action?.invoke()
     }
 }
 

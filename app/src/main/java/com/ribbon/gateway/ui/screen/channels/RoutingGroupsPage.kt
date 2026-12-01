@@ -1239,6 +1239,16 @@ private suspend fun loadOneChannel(
                     }
                 }
             }
+            // 与模型页保持同一份真源：把目录缓存与各账号 knownModels 并入，
+            // 避免路由组少列上游实际存在的模型（如国际版/Dumate 的 GPT 系列）。
+            ModelCatalog.entriesOf(provider).forEach { (id, e) -> models.putIfAbsent(id, e) }
+            list.forEach { a ->
+                a.knownModels.forEach { mid ->
+                    if (mid.isNotEmpty()) {
+                        models.putIfAbsent(mid, ModelCatalog.Entry(ModelCatalog.prettyName(mid)))
+                    }
+                }
+            }
             if (models.isNotEmpty()) { okName = chName; okModels = models }
             else { badName = chName; badReason = fail ?: "无可用模型" }
     }

@@ -56,7 +56,6 @@ class MorePage : WbPage {
                 SettingsSub.KeepAlive -> KeepAliveScreen(onBack = back)
                 SettingsSub.DailyLog -> DailyLogPage(onBack = back)
                 SettingsSub.WallpaperLib -> WallpaperLibPage(onBack = back)
-                SettingsSub.CustomWallpaper -> CustomWallpaperPage(onBack = back)
                 SettingsSub.WallpaperAppearance -> WallpaperAppearancePage(onBack = back)
             }
         }
@@ -65,7 +64,7 @@ class MorePage : WbPage {
 
 internal enum class SettingsSub {
     Strategy, Resilience, Access, KeepAlive, DailyLog,
-    WallpaperLib, CustomWallpaper, WallpaperAppearance,
+    WallpaperLib, WallpaperAppearance,
 }
 
 @Composable
@@ -176,16 +175,10 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
 
         StSection(title = "外观") {
             StRow(
-                title = "壁纸库",
-                hint = "选择已导入的壁纸",
+                title = "壁纸",
+                hint = "",
                 value = if (WallpaperStore.current(context).isCustom) "自定义" else "默认",
                 onClick = { onOpen(SettingsSub.WallpaperLib) },
-            )
-            StRowGap()
-            StRow(
-                title = "自定义壁纸",
-                hint = "导入图片、GIF 或视频",
-                onClick = { onOpen(SettingsSub.CustomWallpaper) },
             )
             StRowGap()
             StRow(
