@@ -205,10 +205,8 @@ class ModelsPage : WbPage {
                                 try {
                                     withContext(Dispatchers.IO) {
                                         probeModels(appContext, store, selectedId, current) { _, _ ->
-                                            withContext(Dispatchers.Main) {
-                                                probeDone = done.incrementAndGet()
-                                                probeVersion += 1
-                                            }
+                                            probeDone = done.incrementAndGet()
+                                            probeVersion += 1
                                         }
                                     }
                                 } finally {
@@ -582,7 +580,9 @@ private suspend fun probeOne(
                     org.json.JSONObject().put("role", "user").put("content", "hi"),
                 ),
             )
-        val result = runCatching { ch.chat(acc, body) }.getOrNull() ?: continue
+        val result: com.ribbon.gateway.channel.ChatResult? =
+            runCatching { ch.chat(acc, body) }.getOrNull()
+        if (result == null) continue
         when (result) {
             is com.ribbon.gateway.channel.ChatResult.Streaming -> {
                 // 读到任意字节即认为模型可正常返回；读不到算失败
