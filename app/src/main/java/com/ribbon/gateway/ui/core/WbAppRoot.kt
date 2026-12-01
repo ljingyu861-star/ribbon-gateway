@@ -176,7 +176,11 @@ private fun WbAppScaffold(
                     ) { index ->
                         val tab = tabs.getOrNull(index) ?: return@HorizontalPager
                         Box(Modifier.fillMaxSize()) {
-                            WbPageHost(tab.page, active = pagerState.currentPage == index)
+                            // 滑动过程中不切换 active，避免把页面重活塞进动画帧
+                            WbPageHost(
+                                tab.page,
+                                active = pagerState.currentPage == index && !scrolling,
+                            )
                         }
                     }
                 }
