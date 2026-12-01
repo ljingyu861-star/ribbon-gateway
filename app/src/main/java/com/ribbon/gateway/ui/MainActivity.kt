@@ -93,21 +93,17 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.Settings, "设置", MorePage()),
                     )
                 }
-                com.ribbon.gateway.ui.core.WbBootSplash(
-                    reduceMotion = reduceNow,
-                    showIntro = savedInstanceState == null,
-                ) {
-                    WbAppRoot(
-                        tabs = pages,
-                        pagerState = pagerState,
-                        wallpaper = {
-                            // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark
-                            com.ribbon.gateway.ui.core.WbDefaultWallpaper(
-                                light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
-                            )
-                        },
-                    )
-                }
+                // 直接进入主界面，不播放任何开屏动画
+                WbAppRoot(
+                    tabs = pages,
+                    pagerState = pagerState,
+                    wallpaper = {
+                        // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark
+                        com.ribbon.gateway.ui.core.WbDefaultWallpaper(
+                            light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
+                        )
+                    },
+                )
             }
         }
     }
