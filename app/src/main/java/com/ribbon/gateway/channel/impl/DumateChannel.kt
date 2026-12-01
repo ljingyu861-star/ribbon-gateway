@@ -27,6 +27,7 @@ import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaType
@@ -284,8 +285,8 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             // 双重检查：等锁期间并发请求可能已换好票
             val pool = com.ribbon.gateway.ui.adapter.UiBridge.pool
             val latest = pool.get(id, account.uid) ?: account
-            if (!force && fresh(latest)) return@withLock latest.accessToken
-            val (token, expiresAt) = fetchToken(latest) ?: return@withLock null
+            if (!force && fresh(latest)) return@synchronized latest.accessToken
+            val (token, expiresAt) = fetchToken(latest) ?: return@synchronized null
             // 原子读-改-写：只更新 token 与有效期，同值不落盘
             pool.update(id, account.uid) { acc ->
                 if (acc.accessToken == token && acc.expiresAtMs == expiresAt) acc
@@ -915,7 +916,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             kotlinx.coroutines.withTimeout(TASKS_FETCH_TIMEOUT_MS) {
                 val results = kotlinx.coroutines.coroutineScope {
                     ActivityTask.DEVICES.map { dev ->
-                        kotlinx.coroutines.async {
+                        this.async {
                             dev to activityCall(account, WEB + EP_TASKS + "?device=" + dev, null)
                         }
                     }.let { kotlinx.coroutines.awaitAll(*it.toTypedArray()) }
