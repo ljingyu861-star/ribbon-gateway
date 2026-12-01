@@ -148,13 +148,10 @@ class ConsolePage(
         else NetworkPrefs.port(context)
         val localEndpoint = "127.0.0.1:" + port + "/v1"
         // 网卡枚举在 IO 线程做，可见时每 15s 复查一次（切换 WiFi/流量会换地址）。
-        val lanIp by produceState(initialValue = "", context, visible) {
-            if (!visible) return@produceState
-            while (visible) {
-                value = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    com.ribbon.gateway.data.LanAddress.realIp()
-                }
-                delay(15_000L)
+        val lanIp by produceState(initialValue = "", context) {
+            // 只查一次；网络切换后由页面重新进入或下拉刷新更新，避免每次切页都跑网卡枚举。
+            value = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.ribbon.gateway.data.LanAddress.realIp()
             }
         }
         val lanEndpoint = if (lanIp.isEmpty()) "" else lanIp + ":" + port + "/v1"
@@ -1342,16 +1339,21 @@ private fun copyText(context: Context, label: String, text: String) {
 }
 
 @Composable
+@Volatile
+private var playedIntro = false
+
 private fun introModifier(index: Int, reduceMotion: Boolean, offsetPx: Float): Modifier {
-    val progress = remember { Animatable(if (reduceMotion) 1f else 0f) }
+    // 只在进程内首次组合时播放一次入场；再次切回控制台直接呈现，避免重复逐卡动画。
+    val progress = remember { Animatable(if (reduceMotion || playedIntro) 1f else 0f) }
     LaunchedEffect(Unit) {
         if (!reduceMotion && progress.value < 1f) {
-            delay(index * 60L)
+            delay(index * 40L)
             progress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
             )
         }
+        playedIntro = true
     }
     return Modifier.graphicsLayer {
         alpha = progress.value
