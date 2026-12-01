@@ -56,6 +56,7 @@ import com.ribbon.gateway.ui.core.wallpaper.WallpaperKind
 import com.ribbon.gateway.ui.core.wallpaper.WallpaperPreferences
 import com.ribbon.gateway.ui.core.wallpaper.WallpaperSelection
 import com.ribbon.gateway.ui.core.wallpaper.WallpaperStore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,15 +66,9 @@ internal fun WallpaperLibPage(onBack: () -> Unit) {
     val context = LocalContext.current
     val revision by WallpaperStore.revision.collectAsState()
     val current = remember(context, revision) { WallpaperStore.current(context) }
-    val items = remember(current) {
-        buildList {
-            add(WallpaperSelection(WallpaperKind.NONE))
-            if (current.isCustom) add(current)
-        }
-    }
+    val items = remember(context, revision) { WallpaperStore.libraryItems(context) }
     Column(Modifier.fillMaxSize().padding(horizontal = WbTheme.dimens.pageMargin)) {
         WallpaperPageHeader("壁纸库", onBack)
-        Text("点按即可应用", style = WbTheme.type.caption, color = WbTheme.colors.textTertiary)
         Spacer(Modifier.height(WbTheme.dimens.lg))
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
@@ -86,7 +81,11 @@ internal fun WallpaperLibPage(onBack: () -> Unit) {
                     selection = selection,
                     selected = current.kind == selection.kind && current.file == selection.file,
                     onClick = {
-                        if (selection.kind == WallpaperKind.NONE) WallpaperStore.restoreDefault(context)
+                        if (selection.kind == WallpaperKind.NONE) {
+                            WallpaperStore.restoreDefault(context)
+                        } else {
+                            WallpaperStore.applySaved(context)
+                        }
                     },
                 )
             }
@@ -131,19 +130,12 @@ internal fun CustomWallpaperPage(onBack: () -> Unit) {
             onClick = { launcher.launch(arrayOf("image/*", "video/*")) },
             enabled = !importing,
         )
-        StNote(
-            when {
-                error != null -> error.orEmpty()
-                importing -> "正在复制到应用私有目录"
-                current.isCustom -> when (current.kind) {
-                    WallpaperKind.GIF -> "GIF 将循环播放"
-                    WallpaperKind.VIDEO -> "视频将静音循环播放"
-                    else -> "图片已保存到应用私有目录"
-                }
-                else -> "导入后会自动应用；源文件移动或删除不影响壁纸"
-            },
-            tone = if (error != null) StTone.BAD else StTone.NEUTRAL,
-        )
+        if (error != null || importing) {
+            StNote(
+                text = error ?: "正在复制到应用私有目录",
+                tone = if (error != null) StTone.BAD else StTone.NEUTRAL,
+            )
+        }
         Spacer(Modifier.height(StSpace.bottomInset))
     }
 }
@@ -158,17 +150,16 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
             .padding(horizontal = WbTheme.dimens.pageMargin),
     ) {
         WallpaperPageHeader("外观与配色", onBack)
-        StSection("配色") {
+        StSection("外观") {
             StSwitchRow(
                 title = "跟随壁纸取色",
-                hint = "自动提取强调色，并根据壁纸亮度调整明暗材质",
+                hint = "",
                 checked = appearance.followColors,
                 onCheckedChange = { value ->
                     WallpaperPreferences.update(context) { it.copy(followColors = value) }
                 },
             )
-        }
-        StSection("材质") {
+            StRowGap()
             WallpaperSlider(
                 title = "表面不透明度",
                 value = appearance.surfaceAlpha,
@@ -177,27 +168,19 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
                     WallpaperPreferences.update(context) { it.copy(surfaceAlpha = value) }
                 },
             )
-        }
-        StSection("明暗遮罩") {
-            WallpaperSlider(
-                title = "浅色界面",
-                value = appearance.lightScrim,
-                range = 0f..0.70f,
-                onChange = { value ->
-                    WallpaperPreferences.update(context) { it.copy(lightScrim = value) }
-                },
-            )
             StRowGap()
             WallpaperSlider(
-                title = "深色界面",
-                value = appearance.darkScrim,
-                range = 0f..0.80f,
+                title = "壁纸遮罩",
+                value = if (WbTheme.colors.isDark) appearance.darkScrim else appearance.lightScrim,
+                range = 0f..0.70f,
                 onChange = { value ->
-                    WallpaperPreferences.update(context) { it.copy(darkScrim = value) }
+                    WallpaperPreferences.update(context) {
+                        if (WbTheme.colors.isDark) it.copy(darkScrim = value)
+                        else it.copy(lightScrim = value)
+                    }
                 },
             )
         }
-        StNote("调整立即应用到全局。")
         Spacer(Modifier.height(StSpace.bottomInset))
     }
 }

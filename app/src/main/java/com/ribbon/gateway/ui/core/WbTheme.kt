@@ -162,9 +162,9 @@ val WbColorsDark: WbColors = WbColors(
 
 /** 亮壁纸上的中性表面：高不透明度浅色承载深字，避免青字青底。 */
 val WbWallpaperLight: WbColors = WbColorsLight.copy(
-    surface = Color(0xD9F4F6F7),
-    surfaceHigh = Color(0xE6E9ECEF),
-    surfaceHighest = Color(0xF2DDE2E6),
+    surface = Color(0xA6F4F6F7),
+    surfaceHigh = Color(0xB3E9ECEF),
+    surfaceHighest = Color(0xBFDDE2E6),
     divider = Color(0x52626D75),
     textPrimary = Color(0xFF15191D),
     textSecondary = Color(0xFF343C43),
@@ -180,22 +180,22 @@ val WbWallpaperLight: WbColors = WbColorsLight.copy(
     okBadgeFg = Color(0xFF105A3E),
     warnBadgeFg = Color(0xFF694306),
     accentBadgeFg = Color(0xFF244F69),
-    cardTranslucent = Color(0xD9F4F6F7),
-    card = Color(0xE6F7F8F9),
-    cardAlt = Color(0xD9E9ECEF),
-    cardAltBottom = Color(0xD9DDE3E7),
+    cardTranslucent = Color(0xA6F4F6F7),
+    card = Color(0xB8F7F8F9),
+    cardAlt = Color(0xA6E9ECEF),
+    cardAltBottom = Color(0xA6DDE3E7),
     cardBorder = Color(0x52FFFFFF),
     cardGloss = Color(0x24FFFFFF),
     cardSpecular = Color(0x80FFFFFF),
     textShadow = Color(0x40FFFFFF),
-    translucentSurface = Color(0xD9F4F6F7),
+    translucentSurface = Color(0xA6F4F6F7),
 )
 
 /** 暗壁纸上的中性表面：高不透明度深灰承载浅字，不使用纯黑实卡。 */
 val WbWallpaperDark: WbColors = WbColorsDark.copy(
-    surface = Color(0xD1172024),
-    surfaceHigh = Color(0xD9252B32),
-    surfaceHighest = Color(0xE6323942),
+    surface = Color(0x73172024),
+    surfaceHigh = Color(0x80252B32),
+    surfaceHighest = Color(0x8C323942),
     divider = Color(0x529AA5AE),
     textPrimary = Color(0xFFF4F6F8),
     textSecondary = Color(0xFFD5DCE2),
@@ -211,15 +211,15 @@ val WbWallpaperDark: WbColors = WbColorsDark.copy(
     okBadgeFg = Color(0xFF8BE2BB),
     warnBadgeFg = Color(0xFFF0CD8F),
     accentBadgeFg = Color(0xFFA6D5F2),
-    cardTranslucent = Color(0xD1172024),
-    card = Color(0xE61C2228),
-    cardAlt = Color(0xD9252B32),
-    cardAltBottom = Color(0xD920272E),
+    cardTranslucent = Color(0x73172024),
+    card = Color(0x801C2228),
+    cardAlt = Color(0x73252B32),
+    cardAltBottom = Color(0x7320272E),
     cardBorder = Color(0x40D7E2EA),
     cardGloss = Color(0x14FFFFFF),
     cardSpecular = Color(0x52E8F0F5),
     textShadow = Color(0x66000000),
-    translucentSurface = Color(0xD1172024),
+    translucentSurface = Color(0x73172024),
 )
 
 @Immutable

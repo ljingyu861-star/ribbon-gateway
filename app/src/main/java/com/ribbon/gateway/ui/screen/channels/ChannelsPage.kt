@@ -185,9 +185,6 @@ private const val CHECKIN_UI_TIMEOUT_MS = 90_000L
 
 @Composable
 private fun RoutingGroupsEntry(onOpen: () -> Unit, revision: Int = 0) {
-    // 每次组合读最新摘要：从路由组页返回时不再靠 revision 才刷新
-    val groups = RoutingGroups.all()
-    val enabled = groups.count { it.enabled }
     WbCard(
         onClick = onOpen,
         contentPadding = WbTheme.dimens.md,
@@ -202,17 +199,6 @@ private fun RoutingGroupsEntry(onOpen: () -> Unit, revision: Int = 0) {
                     text = "路由组",
                     style = WbTheme.type.body,
                     weight = FontWeight.Medium,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.height(WbTheme.dimens.xxs))
-                ChText(
-                    text = when {
-                        groups.isEmpty() -> "还没有路由组 · 点这里创建"
-                        enabled == groups.size -> groups.size.toString() + " 个组 · 全部启用"
-                        else -> groups.size.toString() + " 个组 · " + enabled + " 个启用"
-                    },
-                    style = WbTheme.type.caption,
-                    color = WbTheme.colors.textTertiary,
                     maxLines = 1,
                 )
             }
@@ -291,12 +277,11 @@ private fun ChannelListScreen(
     ) { n ->
         importTitle = if (n < 0) "导出失败" else "导出完成"
         importResult = if (n > 0) {
-            "已导出 " + n + " 个账号。\n\n" +
-                "这个文件里的登录凭据是明文的，" +
-                "任何拿到文件的人都能直接使用这些账号。\n\n" +
-                "请只保存在自己信任的位置，用完及时删除，不要发给别人或传到公开网盘。"
+            "已导出 " + n + " 个账号。\n文件含明文登录凭据，请妥善保管、不要外传。"
         } else if (n < 0) {
-            "文件没能写入。请检查存储权限、目标位置和剩余空间后重试。"
+            // 真实失败原因（异常类型 + 消息），不再笼统归到权限/空间
+            com.ribbon.gateway.data.AccountTransfer.lastExportError
+                .ifEmpty { "文件没能写入，请重试" }
         } else {
             "没有符合条件可导出的账号。"
         }
@@ -444,8 +429,7 @@ private fun ChannelListScreen(
         val countEnabled = accounts.count { it.enabled }
         ChDialog(
             title = "导出账号",
-            message = "共 " + totalAccounts + " 个账号。选一个范围，点「选择位置并导出」。\n\n" +
-                "导出文件没有加密，里面的登录凭据是明文的。",
+            message = null,
             confirmText = "选择位置并导出",
             discardText = null,
             onConfirm = {
@@ -462,7 +446,7 @@ private fun ChannelListScreen(
             onDismiss = { exportPickOpen = false },
             content = {
                 ChSelectRow(
-                    label = "全部账号 · 含停用",
+                    label = "全部账号",
                     count = totalAccounts,
                     selected = exportScope == ExportScope.ALL,
                     onSelect = { exportScope = ExportScope.ALL },
@@ -574,13 +558,15 @@ private fun ChannelDetailScreen(
         dialog = if (n > 0) {
             DetailDialog.Info(
                 "导出完成",
-                "已导出 " + n + " 个账号。\n\n" +
-                    "这个文件里的登录凭据是明文的，" +
-                    "任何拿到文件的人都能直接使用这些账号。\n\n" +
-                    "请只保存在自己信任的位置，用完及时删除，不要发给别人或传到公开网盘。"
+                "已导出 " + n + " 个账号。\n文件含明文登录凭据，请妥善保管、不要外传。",
             )
         } else if (n < 0) {
-            DetailDialog.Info("导出失败", "文件没能写入。请检查存储权限、目标位置和剩余空间后重试。")
+            // 真实失败原因（异常类型 + 消息）
+            DetailDialog.Info(
+                "导出失败",
+                com.ribbon.gateway.data.AccountTransfer.lastExportError
+                    .ifEmpty { "文件没能写入，请重试" },
+            )
         } else {
             DetailDialog.Info("导出完成", "没有可导出的账号")
         }

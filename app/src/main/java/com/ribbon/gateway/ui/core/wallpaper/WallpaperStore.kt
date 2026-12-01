@@ -39,7 +39,7 @@ internal data class WallpaperTone(
 
 internal data class WallpaperAppearance(
     val followColors: Boolean = true,
-    val surfaceAlpha: Float = 0.82f,
+    val surfaceAlpha: Float = 0.62f,
     val lightScrim: Float = 0.10f,
     val darkScrim: Float = 0.24f,
 )
@@ -50,6 +50,10 @@ internal object WallpaperStore {
     private const val KeyFile = "file"
     private const val KeyAccent = "accent"
     private const val KeyLuminance = "luminance"
+    private const val KeySavedKind = "saved_kind"
+    private const val KeySavedFile = "saved_file"
+    private const val KeySavedAccent = "saved_accent"
+    private const val KeySavedLuminance = "saved_luminance"
     private const val MaxImportBytes = 80L * 1024L * 1024L
     private val revisions = MutableStateFlow(0)
 
@@ -130,6 +134,10 @@ internal object WallpaperStore {
             .putString(KeyFile, destination.name)
             .putInt(KeyAccent, extracted.accent)
             .putFloat(KeyLuminance, extracted.luminance)
+            .putString(KeySavedKind, kind.persisted)
+            .putString(KeySavedFile, destination.name)
+            .putInt(KeySavedAccent, extracted.accent)
+            .putFloat(KeySavedLuminance, extracted.luminance)
             .apply()
         revisions.value++
         WallpaperSelection(kind, destination)
@@ -139,10 +147,55 @@ internal object WallpaperStore {
             ?.forEach { it.delete() }
     }
 
+    fun savedCustom(context: Context): WallpaperSelection {
+        val preferences = preferences(context)
+        val kind = WallpaperKind.from(preferences.getString(KeySavedKind, null))
+        val name = preferences.getString(KeySavedFile, null)
+        val file = name?.let { File(context.filesDir, "wallpaper/$it") }
+        return if (kind != WallpaperKind.NONE && file?.isFile == true && file.length() > 0L) {
+            WallpaperSelection(kind, file)
+        } else if (kind == WallpaperKind.NONE) {
+            // 兼容仅保存当前项的数据。
+            val active = current(context)
+            if (active.isCustom) active else WallpaperSelection(WallpaperKind.NONE)
+        } else {
+            WallpaperSelection(WallpaperKind.NONE)
+        }
+    }
+
+    fun savedTone(context: Context): WallpaperTone {
+        val preferences = preferences(context)
+        val savedAccent = preferences.getInt(KeySavedAccent, Int.MIN_VALUE)
+        if (savedAccent != Int.MIN_VALUE) {
+            return WallpaperTone(
+                accent = savedAccent,
+                luminance = preferences.getFloat(KeySavedLuminance, 0.35f),
+            )
+        }
+        return tone(context)
+    }
+
+    fun libraryItems(context: Context): List<WallpaperSelection> = buildList {
+        add(WallpaperSelection(WallpaperKind.NONE))
+        savedCustom(context).takeIf { it.isCustom }?.let(::add)
+    }
+
+    fun applySaved(context: Context) {
+        val selection = savedCustom(context)
+        if (!selection.isCustom) return
+        val tone = savedTone(context)
+        preferences(context).edit()
+            .putString(KeyKind, selection.kind.persisted)
+            .putString(KeyFile, selection.file?.name)
+            .putInt(KeyAccent, tone.accent)
+            .putFloat(KeyLuminance, tone.luminance)
+            .apply()
+        revisions.value++
+    }
+
     fun restoreDefault(context: Context) {
         preferences(context).edit()
             .putString(KeyKind, WallpaperKind.NONE.persisted)
-            .remove(KeyFile)
             .apply()
         revisions.value++
     }
@@ -272,7 +325,7 @@ internal object WallpaperPreferences {
         val preferences = context.getSharedPreferences(PreferencesName, Context.MODE_PRIVATE)
         return WallpaperAppearance(
             followColors = preferences.getBoolean(KeyFollow, true),
-            surfaceAlpha = preferences.getFloat(KeySurface, 0.82f).coerceIn(0.25f, 1f),
+            surfaceAlpha = preferences.getFloat(KeySurface, 0.62f).coerceIn(0.25f, 1f),
             lightScrim = preferences.getFloat(KeyLightScrim, 0.10f).coerceIn(0f, 0.70f),
             darkScrim = preferences.getFloat(KeyDarkScrim, 0.24f).coerceIn(0f, 0.80f),
         )

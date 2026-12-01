@@ -28,6 +28,21 @@ object AccountTransfer {
     private fun uriLock(uri: Uri): Any =
         uriLocks.computeIfAbsent(uri.toString()) { Any() }
 
+    /** 最近一次导出的真实失败原因（异常类型 + 消息）；成功或尚未导出为空串。 */
+    @Volatile
+    var lastExportError: String = ""
+        private set
+
+    /** 打开目标写入流：优先 rwt 截断，provider 不支持时回退标准 w。 */
+    private fun openWriteStream(ctx: Context, uri: Uri): java.io.OutputStream {
+        val first = runCatching { ctx.contentResolver.openOutputStream(uri, "rwt") }
+        val stream = first.getOrNull()
+            ?: runCatching { ctx.contentResolver.openOutputStream(uri, "w") }.getOrNull()
+        return stream
+            ?: throw first.exceptionOrNull()
+                ?: java.io.IOException("无法打开导出输出流")
+    }
+
     /** 导入结果。 */
     data class ImportResult(
         val total: Int,
@@ -256,6 +271,7 @@ object AccountTransfer {
         includeDisabled: Boolean = false,
     ): Int {
         return synchronized(uriLock(uri)) {
+        lastExportError = ""
         val accounts = store.snapshot().filter { acc ->
             (provider == null || acc.provider == provider) &&
                 (includeDisabled || acc.enabled)
@@ -312,15 +328,18 @@ object AccountTransfer {
             }
             // 拷入目标；失败时恢复原件，不留半截 zip
             try {
-                ctx.contentResolver.openOutputStream(uri, "rwt")?.use { output ->
+                openWriteStream(ctx, uri).use { output ->
                     staged.inputStream().use { it.copyTo(output) }
-                } ?: throw java.io.IOException("无法打开导出输出流")
+                    output.flush()
+                }
             } catch (writeError: Exception) {
                 if (hadOriginal) {
                     val restored = runCatching {
-                        ctx.contentResolver.openOutputStream(uri, "rwt")?.use { output ->
+                        openWriteStream(ctx, uri).use { output ->
                             backup.inputStream().use { it.copyTo(output) }
-                        } != null
+                            output.flush()
+                        }
+                        true
                     }.getOrDefault(false)
                     if (!restored) {
                         throw java.io.IOException(
@@ -339,8 +358,11 @@ object AccountTransfer {
                 throw java.io.IOException("导出写入失败" + cleanupText, writeError)
             }
             backup.delete()
+            lastExportError = ""
             return accounts.size
         } catch (e: Exception) {
+            // 透出真实异常类型与消息，不写凭据内容
+            lastExportError = e.javaClass.simpleName + ": " + (e.message ?: "未知错误")
             RLog.e("Transfer", "导出失败", e)
             return -1
         } finally {

@@ -143,9 +143,10 @@ private fun WbAppScaffold(
 
     WbToastHost {
         Box(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize().layerBackdrop(wallpaperBackdrop)) {
-                if (wallpaper != null) wallpaper()
-                else Box(Modifier.fillMaxSize().background(colors.bg))
+            Box(
+                Modifier.fillMaxSize().layerBackdrop(wallpaperBackdrop).background(colors.bg),
+            ) {
+                wallpaper?.invoke(this)
             }
             Box(
                 Modifier

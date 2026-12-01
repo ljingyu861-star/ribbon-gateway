@@ -92,7 +92,10 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.Settings, "设置", MorePage()),
                     )
                 }
-                RibbonLaunchTransition(reduceMotion = reduceNow) {
+                RibbonLaunchTransition(
+                    reduceMotion = reduceNow,
+                    showIntro = savedInstanceState == null,
+                ) {
                     WbAppRoot(
                         tabs = pages,
                         pagerState = pagerState,
@@ -112,21 +115,23 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RibbonLaunchTransition(
     reduceMotion: Boolean,
+    showIntro: Boolean,
     content: @Composable () -> Unit,
 ) {
     var visible by rememberSaveable { mutableStateOf(true) }
     val progress = remember { Animatable(0f) }
     LaunchedEffect(reduceMotion) {
-        if (reduceMotion) {
+        if (!showIntro || reduceMotion) {
             visible = false
         } else if (visible) {
-            progress.animateTo(1f, animationSpec = tween(durationMillis = 850))
+            delay(1300)
+            progress.animateTo(1f, animationSpec = tween(durationMillis = 300))
             visible = false
         }
     }
     Box(Modifier.fillMaxSize()) {
         content()
-        if (visible) {
+        if (visible && showIntro) {
             val colors = WbTheme.colors
             val alpha = 1f - progress.value
             Box(

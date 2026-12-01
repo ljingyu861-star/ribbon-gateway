@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.Composable
@@ -55,7 +54,9 @@ private class AutomationTaskRun(
     var allAccounts: List<Account>,
     val allowSavedRetry: Boolean,
     var action: suspend (Account) -> TaskOutcome,
+    var onRunFinished: (TaskProgress) -> Unit,
 ) {
+    private val pendingTerminalRuns = mutableSetOf<String>()
     var runId by mutableStateOf<String?>(null)
     var progress by mutableStateOf<TaskProgress?>(null)
     var results by mutableStateOf<Map<String, TaskAccountResult>>(emptyMap())
@@ -68,11 +69,13 @@ private class AutomationTaskRun(
         if (active != null) {
             runId = active.runId
             progress = active
+            pendingTerminalRuns.add(active.runId)
             retryExhausted = false
         }
     }
 
     private fun show(id: String) {
+        pendingTerminalRuns.add(id)
         runId = id
         results = TaskRunner.savedResults(context, provider, kind)
         progress = TaskRunner.progress(context, id)
@@ -82,6 +85,7 @@ private class AutomationTaskRun(
     fun start(accounts: List<Account>) {
         val active = TaskRunner.activeRun(context, provider, kind)
         if (active != null) {
+            pendingTerminalRuns.add(active.runId)
             runId = active.runId
             progress = active
             results = TaskRunner.savedResults(context, provider, kind) + active.perAccount
@@ -101,8 +105,10 @@ private class AutomationTaskRun(
 
     fun accept(p: TaskProgress) {
         if (p.runId != runId) return
+        if (p.active) pendingTerminalRuns.add(p.runId)
         progress = p
         results = results + p.perAccount
+        if (!p.active && pendingTerminalRuns.remove(p.runId)) onRunFinished(p)
     }
 
     val canRetry: Boolean
@@ -118,19 +124,25 @@ private class AutomationTaskRun(
         }
 }
 
+private val automationTaskRuns = HashMap<String, AutomationTaskRun>()
+
 @Composable
 private fun rememberAutomationTaskRun(
     provider: String,
     kind: String,
     accounts: List<Account>,
     allowSavedRetry: Boolean = false,
+    onRunFinished: (TaskProgress) -> Unit = {},
     action: suspend (Account) -> TaskOutcome,
 ): AutomationTaskRun {
     val context = LocalContext.current
     val state = remember(context, provider, kind) {
-        AutomationTaskRun(context, provider, kind, accounts, allowSavedRetry, action)
+        automationTaskRuns.getOrPut("$provider/$kind") {
+            AutomationTaskRun(context, provider, kind, accounts, allowSavedRetry, action, onRunFinished)
+        }
     }
     state.action = action
+    state.onRunFinished = onRunFinished
     state.allAccounts = accounts
     LaunchedEffect(context, provider, kind) { state.restore() }
     val runId = state.runId
@@ -150,6 +162,8 @@ private data class AccountTask(
     val detail: String,
     val eligible: Boolean,
     val stateLabel: String,
+    val done: Boolean = false,
+    val started: Boolean = false,
     val payload: Any? = null,
 )
 
@@ -179,6 +193,8 @@ private data class AggregateTaskRow(
     val description: String,
     val detail: String,
     val eligibleAccounts: List<Account>,
+    val completedAccounts: Int,
+    val startedAccounts: Int,
     val totalAccounts: Int,
     val queriedAccounts: Int,
 )
@@ -194,6 +210,9 @@ private class AutomationPageState(
     var snapshots by mutableStateOf<Map<String, AccountTaskSnapshot>>(emptyMap())
     var loading by mutableStateOf(false)
     var loadedAtMs by mutableStateOf(0L)
+    var executionVersion by mutableStateOf(0)
+    private var forcedRefreshQueued = false
+    private val handledRunIds = mutableSetOf<String>()
 
     val rows: List<AggregateTaskRow>
         get() {
@@ -209,6 +228,8 @@ private class AutomationPageState(
                     description = first.description,
                     detail = first.detail,
                     eligibleAccounts = accounts.filter { it.uid in eligibleUids },
+                    completedAccounts = entries.count { it.second.done },
+                    startedAccounts = entries.count { it.second.started },
                     totalAccounts = accounts.size,
                     queriedAccounts = snapshots.size,
                 )
@@ -216,7 +237,11 @@ private class AutomationPageState(
         }
 
     fun reload(force: Boolean = false) {
-        if (loading || (!force && loadedAtMs > 0L) || accounts.isEmpty()) return
+        if (loading) {
+            if (force) forcedRefreshQueued = true
+            return
+        }
+        if (!force && loadedAtMs > 0L || accounts.isEmpty()) return
         loading = true
         val currentAccounts = accounts
         val currentUids = currentAccounts.map { it.uid }.toSet()
@@ -249,6 +274,10 @@ private class AutomationPageState(
                 loadedAtMs = System.currentTimeMillis()
             } finally {
                 loading = false
+                if (forcedRefreshQueued) {
+                    forcedRefreshQueued = false
+                    reload(force = true)
+                }
             }
         }
     }
@@ -258,6 +287,64 @@ private class AutomationPageState(
             val old = snapshots[uid] ?: return
             val data = old.extra as? DumateAccountData ?: return
             snapshots = snapshots + (uid to old.copy(extra = data.copy(drawRemaining = remaining)))
+        }
+    }
+
+    /** 批次终态只处理一次：先更新本地状态，再强制回查。 */
+    fun onRunFinished(key: String, progress: TaskProgress) {
+        val first = synchronized(this) { handledRunIds.add(progress.runId) }
+        if (!first) return
+        executionVersion++
+        applyTaskResults(key, progress)
+        reload(force = true)
+    }
+
+    private fun applyTaskResults(key: String, progress: TaskProgress) {
+        synchronized(this) {
+            for ((uid, result) in progress.perAccount) {
+                val old = snapshots[uid] ?: continue
+                val newTasks = old.tasks.map { task ->
+                    if (task.key != key) return@map task
+                    when (result.status) {
+                        TaskStatus.success, TaskStatus.alreadyDone -> {
+                            if (provider == "dumate" && result.status != TaskStatus.success) {
+                                task.copy(stateLabel = "未确认完成：" + result.message)
+                            } else if (provider == "dumate") {
+                                val raw = task.payload as? DumateChannel.ActivityTask
+                                if (raw == null) {
+                                    task.copy(
+                                        eligible = false,
+                                        stateLabel = "已确认，待刷新核对",
+                                        started = true,
+                                    )
+                                } else {
+                                    val newDone = (raw.done + 1).coerceAtMost(raw.repeat)
+                                    task.copy(
+                                        eligible = newDone < raw.repeat,
+                                        stateLabel = (if (newDone < raw.repeat) "部分完成 " else "已完成 ") +
+                                            newDone + "/" + raw.repeat,
+                                        done = newDone >= raw.repeat,
+                                        started = newDone > 0,
+                                        payload = raw.copy(done = newDone),
+                                    )
+                                }
+                            } else {
+                                task.copy(
+                                    eligible = false,
+                                    stateLabel = if (provider == "loomy") "已完成" else "已领取",
+                                    done = true,
+                                    started = true,
+                                )
+                            }
+                        }
+                        TaskStatus.failed, TaskStatus.rateLimited, TaskStatus.invalid,
+                        TaskStatus.cancelled, TaskStatus.interrupted ->
+                            task.copy(stateLabel = "未完成：" + result.message)
+                        TaskStatus.waiting, TaskStatus.running -> task
+                    }
+                }
+                snapshots = snapshots + (uid to old.copy(tasks = newTasks))
+            }
         }
     }
 }
@@ -297,6 +384,8 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                     detail = "到达后可领取",
                     eligible = status.arrived,
                     stateLabel = if (status.arrived) "可领取" else "不可领取",
+                    done = status.dailyLimitReached && !status.arrived,
+                    started = status.arrived || status.dailyLimitReached,
                 ),
             )
             AccountTaskSnapshot(
@@ -329,6 +418,8 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                         stateLabel = if (task.automatable) {
                             "可完成 " + task.done + "/" + task.repeat
                         } else "不可自动完成",
+                        done = task.repeat > 0 && task.done >= task.repeat,
+                        started = task.done > 0,
                         payload = task,
                     )
                 },
@@ -349,6 +440,8 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                     detail = "+" + task.points + " 积分",
                     eligible = !task.claimed,
                     stateLabel = if (task.claimed) "已领取" else "可领取",
+                    done = task.claimed,
+                    started = task.claimed,
                     payload = task,
                 )
             })
@@ -370,6 +463,8 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                         false -> "可领取"
                         null -> "状态未知，可尝试领取"
                     },
+                    done = task.claimed == true,
+                    started = task.claimed == true,
                     payload = task,
                 )
             })
@@ -398,6 +493,8 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                         detail = "",
                         eligible = !entry.second,
                         stateLabel = if (entry.second) "已完成" else "可完成",
+                        done = entry.second,
+                        started = entry.second,
                     )
                 },
                 extra = extra,
@@ -410,7 +507,7 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                 ?: return AccountTaskSnapshot(
                     account.uid, error = ch.lastTaskError.ifEmpty { "任务查询失败" })
             AccountTaskSnapshot(account.uid, tasks = tasks.filter { it.type != "daily" }.map { task ->
-                val done = task.status == "completed"
+                val done = task.status == "completed" || task.status == "claimed"
                 AccountTask(
                     key = task.id,
                     title = task.title,
@@ -422,6 +519,8 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                         !task.clientTriggered -> "需在客户端完成"
                         else -> "可领取"
                     },
+                    done = done,
+                    started = done,
                     payload = task,
                 )
             })
@@ -508,9 +607,10 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
     val kind = state.provider + ".task." + row.key
     val run = rememberAutomationTaskRun(
         state.provider, kind, state.accounts, allowSavedRetry = true,
+        onRunFinished = { state.onRunFinished(row.key, it) },
     ) { account -> executeAccountTask(state, row.key, account) }
     var expanded by remember { mutableStateOf(false) }
-    ChCard {
+    Column(Modifier.fillMaxWidth()) {
         ChText(text = row.title, weight = FontWeight.SemiBold, maxLines = 2)
         if (row.description.isNotEmpty()) {
             ChText(
@@ -533,9 +633,10 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
         }.orEmpty()
         val taskStatus = when {
             run.busy -> "执行中"
-            row.eligibleAccounts.isNotEmpty() -> "可完成"
+            row.totalAccounts > 0 && row.completedAccounts == row.totalAccounts -> "已完成"
+            row.completedAccounts > 0 || row.startedAccounts > 0 -> "部分完成"
             row.queriedAccounts < row.totalAccounts -> "部分查询"
-            else -> "当前无可完成账号"
+            else -> "未完成"
         }
         ChText(
             text = "可完成 " + row.eligibleAccounts.size + " · 账号 ×" + row.totalAccounts +
@@ -586,6 +687,49 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
     }
 }
 
+/** 一个渠道的主任务卡，内部按稳定任务 key 分行。 */
+@Composable
+private fun AggregateTaskCard(state: AutomationPageState) {
+    val failedCount = state.snapshots.values.count { it.error.isNotEmpty() }
+    ChCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                ChText(text = "渠道任务", weight = FontWeight.SemiBold)
+                ChText(
+                    text = "已查询 " + state.snapshots.size + "/" + state.accounts.size +
+                        " 个账号" + if (failedCount > 0) " · 失败 $failedCount" else "",
+                    style = WbTheme.type.caption,
+                    color = WbTheme.colors.textSecondary,
+                )
+                if (state.loading) {
+                    ChText(
+                        text = "后台小批查询中，任务随结果逐步显示",
+                        style = WbTheme.type.caption,
+                        color = WbTheme.colors.textSecondary,
+                    )
+                }
+            }
+            ChTextButton(
+                text = "刷新",
+                enabled = !state.loading,
+                onClick = { state.reload(force = true) },
+            )
+        }
+        val rows = state.rows
+        if (rows.isEmpty() && !state.loading) {
+            Spacer(Modifier.height(WbTheme.dimens.sm))
+            ChText(
+                text = "没有可显示的任务；可点上方刷新重试",
+                color = WbTheme.colors.textSecondary,
+            )
+        }
+        rows.forEach { row ->
+            ChDivider(Modifier.padding(vertical = WbTheme.dimens.sm))
+            AggregateTaskRowView(state, row)
+        }
+    }
+}
+
 /** 执行一个账号的批量抽奖，剩余次数与奖品全部使用渠道返回值。 */
 private suspend fun executeDumateLottery(
     state: AutomationPageState,
@@ -630,6 +774,7 @@ private fun DumateLotteryControls(state: AutomationPageState) {
     val totalRemaining = drawable.sumOf { it.second }
     val run = rememberAutomationTaskRun(
         "dumate", "lottery.all", state.accounts, allowSavedRetry = true,
+        onRunFinished = { state.onRunFinished("", it) },
     ) { account -> executeDumateLottery(state, account) }
     var expanded by remember { mutableStateOf(false) }
     ChCard {
@@ -736,6 +881,7 @@ private fun BuddyDestinationControls(state: AutomationPageState) {
             data.locations.forEach { location ->
                 val run = rememberAutomationTaskRun(
                     "buddy", "travel.depart." + location.id, state.accounts,
+                    onRunFinished = { state.onRunFinished("", it) },
                 ) { a ->
                     val ch = ChannelRegistry.byId("buddy") as? WorkBuddyChannel
                     val result = ch?.travelDepart(a, location.id)
@@ -776,7 +922,10 @@ private fun LoomySingleAccountControls(state: AutomationPageState) {
     var redeemCode by remember { mutableStateOf("") }
     var inviteCode by remember { mutableStateOf("") }
     var inputMessage by remember { mutableStateOf("") }
-    val redeemRun = rememberAutomationTaskRun("loomy", "redeem", state.accounts) { a ->
+    val redeemRun = rememberAutomationTaskRun(
+        "loomy", "redeem", state.accounts,
+        onRunFinished = { state.onRunFinished("", it) },
+    ) { a ->
         val ch = ChannelRegistry.byId("loomy") as? LoomyChannel
         val result = ch?.redeemCode(a, redeemCode)
         when {
@@ -786,7 +935,10 @@ private fun LoomySingleAccountControls(state: AutomationPageState) {
             else -> TaskOutcome.Failed(result.message.ifEmpty { "兑换失败" })
         }
     }
-    val bindRun = rememberAutomationTaskRun("loomy", "activation.bind", state.accounts) { a ->
+    val bindRun = rememberAutomationTaskRun(
+        "loomy", "activation.bind", state.accounts,
+        onRunFinished = { state.onRunFinished("", it) },
+    ) { a ->
         val ch = ChannelRegistry.byId("loomy") as? LoomyChannel
         val result = ch?.activateWithCode(a, inviteCode)
         when {
@@ -895,7 +1047,7 @@ fun AutomationPage(
                 "xfyun" -> "一次性奖励"
                 else -> "活动任务"
             },
-            subtitle = "同一任务跨账号聚合，按可完成账号批量执行",
+            subtitle = "",
             onBack = onBack,
             showImportExport = false,
         )
@@ -903,7 +1055,6 @@ fun AutomationPage(
             EmptyBlock("该渠道没有账号，请先登录")
             return
         }
-        val failedCount = state.snapshots.values.count { it.error.isNotEmpty() }
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(
@@ -914,44 +1065,7 @@ fun AutomationPage(
             ),
             verticalArrangement = Arrangement.spacedBy(WbTheme.dimens.sm),
         ) {
-            item {
-                ChCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            ChText(
-                                text = "已查询 " + state.snapshots.size + "/" + accounts.size +
-                                    " 个账号" + if (failedCount > 0) " · 失败 $failedCount" else "",
-                                weight = FontWeight.Medium,
-                            )
-                            if (state.loading) {
-                                ChText(
-                                    text = "后台小批查询中，任务随结果逐步显示",
-                                    style = WbTheme.type.caption,
-                                    color = WbTheme.colors.textSecondary,
-                                )
-                            }
-                        }
-                        ChTextButton(
-                            text = "刷新",
-                            enabled = !state.loading,
-                            onClick = { state.reload(force = true) },
-                        )
-                    }
-                }
-            }
-            items(state.rows, key = { it.key }) { row ->
-                AggregateTaskRowView(state, row)
-            }
-            if (state.rows.isEmpty() && !state.loading) {
-                item {
-                    ChCard {
-                        ChText(
-                            text = "没有可显示的任务；可点上方刷新重试",
-                            color = WbTheme.colors.textSecondary,
-                        )
-                    }
-                }
-            }
+            item { AggregateTaskCard(state) }
             if (channelId == "dumate") {
                 item { DumateLotteryControls(state) }
             }
