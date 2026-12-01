@@ -27,6 +27,7 @@ import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -283,8 +284,8 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             // 双重检查：等锁期间并发请求可能已换好票
             val pool = com.ribbon.gateway.ui.adapter.UiBridge.pool
             val latest = pool.get(id, account.uid) ?: account
-            if (!force && fresh(latest)) return@synchronized latest.accessToken
-            val (token, expiresAt) = fetchToken(latest) ?: return@synchronized null
+            if (!force && fresh(latest)) return@withLock latest.accessToken
+            val (token, expiresAt) = fetchToken(latest) ?: return@withLock null
             // 原子读-改-写：只更新 token 与有效期，同值不落盘
             pool.update(id, account.uid) { acc ->
                 if (acc.accessToken == token && acc.expiresAtMs == expiresAt) acc
@@ -912,11 +913,13 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             val errors = mutableListOf<String>()
             // 4 端并行，各自独立错误隔离；总超时取消协程（异常向上传播，不伪装成功）
             kotlinx.coroutines.withTimeout(TASKS_FETCH_TIMEOUT_MS) {
-                val results = ActivityTask.DEVICES.map { dev ->
-                    kotlinx.coroutines.async {
-                        dev to activityCall(account, WEB + EP_TASKS + "?device=" + dev, null)
-                    }
-                }.let { kotlinx.coroutines.awaitAll(*it.toTypedArray()) }
+                val results = kotlinx.coroutines.coroutineScope {
+                    ActivityTask.DEVICES.map { dev ->
+                        kotlinx.coroutines.async {
+                            dev to activityCall(account, WEB + EP_TASKS + "?device=" + dev, null)
+                        }
+                    }.let { kotlinx.coroutines.awaitAll(*it.toTypedArray()) }
+                }
                 // 按固定 device 顺序合并，无并发 map 竞态
                 for ((dev, r) in results) {
                     if (r == null) {
@@ -1167,7 +1170,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     private const val DRAW_INTERVAL_MS = 1200L
 
     /** 每账号抽奖互斥锁：同号并发只发一次抽奖请求序列。 */
-    private val drawLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val drawLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
     /** 查剩余抽奖次数；取不到返回 -1。 */
     suspend fun drawRemaining(account: Account): Int = withContext(Dispatchers.IO) {
@@ -1178,8 +1181,8 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
 
     /** 单抽一次；次数、奖品、剩余全部来自上游响应。 */
     suspend fun drawLottery(account: Account): LotteryOutcome = withContext(Dispatchers.IO) {
-        val lock = drawLocks.computeIfAbsent(account.uid) { Any() }
-        synchronized(lock) { drawLotteryLocked(account) }
+        val lock = drawLocks.computeIfAbsent(account.uid) { kotlinx.coroutines.sync.Mutex() }
+        lock.withLock { drawLotteryLocked(account) }
     }
 
     /** 抽奖本体；调用方已持有该账号互斥锁。 */
@@ -1215,13 +1218,13 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
      */
     suspend fun drawLotteryAll(account: Account, max: Int = DRAW_MAX_PER_BATCH): LotteryBatch =
         withContext(Dispatchers.IO) {
-            val lock = drawLocks.computeIfAbsent(account.uid) { Any() }
-            synchronized(lock) {
+            val lock = drawLocks.computeIfAbsent(account.uid) { kotlinx.coroutines.sync.Mutex() }
+            lock.withLock {
                 val left0 = drawRemaining(account)
                 if (left0 < 0) {
-                    return@synchronized LotteryBatch(emptyList(), -1, "查询剩余次数失败：" + lastTaskError)
+                    return@withLock LotteryBatch(emptyList(), -1, "查询剩余次数失败：" + lastTaskError)
                 }
-                if (left0 == 0) return@synchronized LotteryBatch(emptyList(), 0, "抽奖次数已用完")
+                if (left0 == 0) return@withLock LotteryBatch(emptyList(), 0, "抽奖次数已用完")
                 val won = mutableListOf<LotteryResult>()
                 var left = left0
                 var message = ""
@@ -1237,11 +1240,11 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                         }
                         is LotteryOutcome.Blocked -> {
                             message = r.reason
-                            return@synchronized LotteryBatch(won.toList(), left, message)
+                            return@withLock LotteryBatch(won.toList(), left, message)
                         }
                         is LotteryOutcome.Failed -> {
                             message = r.reason
-                            return@synchronized LotteryBatch(won.toList(), left, message)
+                            return@withLock LotteryBatch(won.toList(), left, message)
                         }
                     }
                     if (left > 0 && won.size < max) delay(DRAW_INTERVAL_MS)

@@ -92,9 +92,11 @@ internal fun WallpaperLibPage(onBack: () -> Unit) {
             }
         }
         Spacer(Modifier.height(WbTheme.dimens.sm))
-        StButton("恢复默认壁纸", enabled = current.isCustom) {
-            WallpaperStore.restoreDefault(context)
-        }
+        StButton(
+            text = "恢复默认壁纸",
+            onClick = { WallpaperStore.restoreDefault(context) },
+            enabled = current.isCustom,
+        )
         Spacer(Modifier.height(StSpace.bottomInset))
     }
 }
@@ -124,9 +126,11 @@ internal fun CustomWallpaperPage(onBack: () -> Unit) {
         WallpaperPageHeader("自定义壁纸", onBack)
         WallpaperPreviewCard(current, selected = false, onClick = {})
         Spacer(Modifier.height(WbTheme.dimens.lg))
-        StButton(if (importing) "正在导入…" else "选择图片、GIF 或视频", enabled = !importing) {
-            launcher.launch(arrayOf("image/*", "video/*"))
-        }
+        StButton(
+            text = if (importing) "正在导入" else "选择图片、GIF 或视频",
+            onClick = { launcher.launch(arrayOf("image/*", "video/*")) },
+            enabled = !importing,
+        )
         StNote(
             when {
                 error != null -> error.orEmpty()
