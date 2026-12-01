@@ -54,6 +54,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 class ModelsPage : WbPage {
@@ -547,7 +550,7 @@ private suspend fun probeModels(
     val ch = ChannelRegistry.byId(pid) ?: return
 
     // 每个模型按顺序最多试 3 个账号，账号级错误继续换号，模型级错误直接判不可用
-    val sem = kotlinx.coroutines.sync.Semaphore(3)
+    val sem = Semaphore(3)
     val counter = java.util.concurrent.atomic.AtomicInteger(0)
     kotlinx.coroutines.coroutineScope {
         models.map { item ->
