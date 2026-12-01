@@ -221,9 +221,11 @@ private class AutomationPageState(
             val grouped = snapshots.values.flatMap { snap ->
                 snap.tasks.map { snap.uid to it }
             }.groupBy { it.second.key }
-            return grouped.map { (key, entries) ->
+            return grouped.mapNotNull { (key, entries) ->
                 val first = entries.first().second
                 val eligibleUids = entries.filter { it.second.eligible }.map { it.first }.toSet()
+                // 只展示确实还能自动完成的任务：无可执行账号或不支持自动完成的直接不显示
+                if (eligibleUids.isEmpty()) return@mapNotNull null
                 AggregateTaskRow(
                     key = key,
                     title = first.title,
@@ -438,7 +440,7 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                     AccountTask(
                         key = task.taskId.toString(),
                         title = task.title,
-                        description = task.subTitle,
+                        description = "",
                         detail = task.taskType + " · " + task.rewardPoints + " 积分",
                         eligible = task.automatable,
                         stateLabel = if (task.automatable) {
@@ -633,100 +635,39 @@ private fun AutomationRunDetails(run: AutomationTaskRun, accounts: List<Account>
     }
 }
 
-/** 同一任务跨账号的聚合行。 */
+/** 同一任务跨账号的聚合行：只展示任务，执行统一由卡片顶部的一键完成触发。 */
 @Composable
 private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskRow) {
-    val kind = state.provider + ".task." + row.key
-    val run = rememberAutomationTaskRun(
-        state.provider, kind, state.accounts, allowSavedRetry = true,
-        onRunFinished = { state.onRunFinished(row.key, it) },
-    ) { account -> executeAccountTask(state, row.key, account) }
     var expanded by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
-        ChText(text = row.title, weight = FontWeight.SemiBold, maxLines = 2)
-        if (row.description.isNotEmpty()) {
-            ChText(
-                text = row.description,
-                style = WbTheme.type.caption,
-                color = WbTheme.colors.textSecondary,
-                maxLines = 2,
-            )
-        }
-        if (row.detail.isNotEmpty()) {
-            ChText(
-                text = row.detail,
-                style = WbTheme.type.micro,
-                color = WbTheme.colors.textTertiary,
-                maxLines = 2,
-            )
-        }
-        val batchStatus = run.progress?.let {
-            (if (it.active) " · 执行中 " else " · 本批 ") + it.done + "/" + it.total
-        }.orEmpty()
-        val taskStatus = when {
-            run.busy -> "执行中"
-            row.totalAccounts > 0 && row.completedAccounts == row.totalAccounts -> "已完成"
-            row.completedAccounts > 0 || row.startedAccounts > 0 -> "部分完成"
-            row.queriedAccounts < row.totalAccounts -> "部分查询"
-            else -> "未完成"
-        }
-        val travelSummary = if (state.provider == "buddy") {
-            val statuses = state.snapshots.values.mapNotNull {
-                (it.extra as? BuddyAccountData)?.status
-            }
-            val traveling = statuses.filter { it.state == "traveling" && !it.arrived }
-            val nearest = traveling.map { it.remainingSeconds }.filter { it > 0L }.minOrNull()
-            "可领取 " + statuses.count { it.arrived } + " · 旅行中 " + traveling.size +
-                " · 未开始 " + statuses.count { it.state == "idle" && !it.dailyLimitReached } +
-                nearest?.let { " · 最近到达 " + (it / 3600) + "小时" + ((it % 3600) / 60) + "分" }.orEmpty()
-        } else {
-            "可完成 " + row.eligibleAccounts.size + " · 账号 ×" + row.totalAccounts +
-                " · " + taskStatus + batchStatus
-        }
-        ChText(
-            text = travelSummary,
-            style = WbTheme.type.caption,
-            color = if (row.eligibleAccounts.isNotEmpty()) WbTheme.colors.accent
-            else WbTheme.colors.textSecondary,
-            maxLines = 2,
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(WbTheme.dimens.sm),
+    ) {
+        ChText(text = row.title, weight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        ChTextButton(
+            text = if (expanded) "收起" else "明细",
+            onClick = { expanded = !expanded },
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(WbTheme.dimens.sm)) {
-            ChTextButton(
-                text = if (expanded) "收起明细" else "账号明细",
-                onClick = { expanded = !expanded },
-            )
-            if (row.eligibleAccounts.isNotEmpty() || run.busy) {
-                ChTextButton(
-                    text = if (run.busy) {
-                        "执行中 " + (run.progress?.done ?: 0) + "/" + (run.progress?.total ?: 0)
-                    } else if (state.provider == "buddy") "一键领取" else "一键完成",
-                    tone = ChTone.ACCENT,
-                    enabled = !run.busy,
-                    bold = true,
-                    onClick = { run.start(row.eligibleAccounts) },
+    }
+    if (expanded) {
+        state.accounts.forEach { account ->
+            val snap = state.snapshots[account.uid]
+            val task = snap?.tasks?.firstOrNull { it.key == row.key }
+            if (snap?.error?.isNotEmpty() == true) {
+                ChText(
+                    text = account.nickname.ifEmpty { account.uid } + "：" + snap.error,
+                    style = WbTheme.type.caption,
+                    color = WbTheme.colors.bad,
+                    maxLines = 3,
+                )
+            } else if (task != null) {
+                ChText(
+                    text = account.nickname.ifEmpty { account.uid } + "：" + task.stateLabel,
+                    style = WbTheme.type.caption,
+                    color = WbTheme.colors.textSecondary,
                 )
             }
-        }
-        if (expanded) {
-            state.accounts.forEach { account ->
-                val snap = state.snapshots[account.uid]
-                val task = snap?.tasks?.firstOrNull { it.key == row.key }
-                if (snap?.error?.isNotEmpty() == true) {
-                    ChText(
-                        text = account.nickname.ifEmpty { account.uid } + "：" + snap.error,
-                        style = WbTheme.type.caption,
-                        color = WbTheme.colors.bad,
-                        maxLines = 3,
-                    )
-                } else if (task != null) {
-                    ChText(
-                        text = account.nickname.ifEmpty { account.uid } + "：" + task.stateLabel,
-                        style = WbTheme.type.caption,
-                        color = WbTheme.colors.textSecondary,
-                    )
-                }
-            }
-            AutomationRunDetails(run, state.accounts)
         }
     }
 }
@@ -735,6 +676,30 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
 @Composable
 private fun AggregateTaskCard(state: AutomationPageState) {
     val failedCount = state.snapshots.values.count { it.error.isNotEmpty() }
+    val rows = state.rows
+    val allAccounts = remember(rows) { rows.flatMap { it.eligibleAccounts }.distinctBy { it.uid } }
+    val allRun = rememberAutomationTaskRun(
+        state.provider, state.provider + ".task.__all__", state.accounts, allowSavedRetry = true,
+        onRunFinished = { state.onRunFinished("", it) },
+    ) { account ->
+        // 一个账号把当前可执行的任务全部依次做完
+        val keys = state.rows
+            .filter { row -> row.eligibleAccounts.any { it.uid == account.uid } }
+            .map { it.key }
+        if (keys.isEmpty()) return@rememberAutomationTaskRun TaskOutcome.Failed("没有可完成任务")
+        var done = 0
+        val errors = mutableListOf<String>()
+        for (key in keys) {
+            when (val r = executeAccountTask(state, key, account)) {
+                is TaskOutcome.Success, is TaskOutcome.AlreadyDone -> done++
+                is TaskOutcome.Failed -> errors.add(r.message)
+                is TaskOutcome.RateLimited -> errors.add(r.message)
+                is TaskOutcome.Invalid -> errors.add(r.message)
+            }
+        }
+        if (errors.isEmpty()) TaskOutcome.Success("完成 " + done + " 项")
+        else TaskOutcome.Failed("完成 " + done + " 项，失败 " + errors.size + "：" + errors.first())
+    }
     // 任务行数量不可控，卡片高度会远超背景采样纹理，关闭采样避免整卡绘制成黑块
     ChCard(sampleBackdrop = false) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -760,17 +725,33 @@ private fun AggregateTaskCard(state: AutomationPageState) {
                 onClick = { state.reload(force = true) },
             )
         }
-        val rows = state.rows
+        if (allAccounts.isNotEmpty() || allRun.busy) {
+            Spacer(Modifier.height(WbTheme.dimens.sm))
+            ChTextButton(
+                text = if (allRun.busy) {
+                    "全部完成中 " + (allRun.progress?.done ?: 0) + "/" +
+                        (allRun.progress?.total ?: 0)
+                } else "一键完成全部",
+                tone = ChTone.ACCENT,
+                enabled = !allRun.busy,
+                bold = true,
+                onClick = { allRun.start(allAccounts) },
+            )
+        }
         if (rows.isEmpty() && !state.loading) {
             Spacer(Modifier.height(WbTheme.dimens.sm))
             ChText(
-                text = "没有可显示的任务；可点上方刷新重试",
+                text = "没有可完成的任务；可点上方刷新重试",
                 color = WbTheme.colors.textSecondary,
             )
         }
         rows.forEach { row ->
             ChDivider(Modifier.padding(vertical = WbTheme.dimens.sm))
             AggregateTaskRowView(state, row)
+        }
+        if (allRun.busy || allRun.results.isNotEmpty()) {
+            Spacer(Modifier.height(WbTheme.dimens.sm))
+            AutomationRunDetails(allRun, state.accounts)
         }
     }
 }
