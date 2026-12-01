@@ -30,7 +30,7 @@ Ribbon 把这些账号统一收进来，对外只暴露一个 `http://127.0.0.1:
 按登录方式分组：
 
 - **短信登录**：AutoClaw、Loomy、Raccoon
-- **OAuth 授权**：CodeArts、Trae、Dumate、MiniMax、QwenOffice、
+- **OAuth 授权**：CodeArts（码道云）、Trae、Qoder、Dumate、MiniMax、QwenOffice、
   WorkBuddy、WorkBuddy 国际版
 - **Cookie 登录**：Xfyun（讯飞星辰）、Meoo
 

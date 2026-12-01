@@ -181,6 +181,7 @@ data class Account(
             // 渠道 id 别名归一；已删除渠道保持原 provider，按 orphan 账号展示。
             val provider = when (val p = o.optString("provider")) {
                 "autoclaw" -> "autoclaw-cn"
+                "qoder" -> "qodercn"
                 else -> p
             }
             return Account(

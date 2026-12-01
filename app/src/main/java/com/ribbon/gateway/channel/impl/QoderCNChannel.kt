@@ -1,0 +1,878 @@
+package com.ribbon.gateway.channel.impl
+
+import com.ribbon.gateway.channel.Channel
+import com.ribbon.gateway.channel.ChatChannel
+import com.ribbon.gateway.channel.ChatResult
+import com.ribbon.gateway.channel.CredentialChannel
+import com.ribbon.gateway.channel.Credits
+import com.ribbon.gateway.channel.CreditPackage
+import com.ribbon.gateway.channel.CheckinResult
+import com.ribbon.gateway.channel.ErrorClassifier
+import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.ChannelCapabilities
+import com.ribbon.gateway.channel.ChannelWithCapabilities
+import com.ribbon.gateway.channel.CheckinCapability
+import com.ribbon.gateway.channel.RefreshCapability
+import com.ribbon.gateway.channel.RefreshFailure
+import com.ribbon.gateway.channel.ChannelErrors
+import com.ribbon.gateway.channel.auth.OAuthProtocol
+import com.ribbon.gateway.channel.auth.OAuthStart
+import com.ribbon.gateway.channel.auth.QoderCosy
+import com.ribbon.gateway.core.RLog
+import com.ribbon.gateway.core.TimeSource
+import com.ribbon.gateway.data.ModelCatalog
+import com.ribbon.gateway.net.Http
+import com.ribbon.gateway.net.executeCancellable
+import com.ribbon.gateway.net.readTextCancellable
+import com.ribbon.gateway.net.SseParser
+import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.InputStream
+import java.security.MessageDigest
+
+/**
+ * Qoder 国内版（阿里云）。
+ *
+ * 对话走 cosy 加密信封（Encode=1），登录走 PKCE 设备轮询（qoder.cn/device/selectAccounts
+ * + openapi deviceToken/poll），额度/签到/续期走 openapi SASH 接口。
+ */
+object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, OAuthProtocol {
+
+    override val capabilities = ChannelCapabilities(
+        checkin = CheckinCapability(daily = true, repeatable = true, activityScoped = true),
+        refresh = RefreshCapability(
+            supported = true, oneShot = false,
+            lifespanMs = 2592000000L, renewAtPercent = 50,
+            mode = RefreshCapability.RefreshMode.TOKEN,
+        ),
+        supportsCredits = true,
+        creditUnit = "积分",
+        supportsStreaming = true,
+        stickySession = false,
+    )
+
+    override val id = "qodercn"
+    override val displayName = "Qoder"
+    override val vendor = "阿里云 · 国内"
+    override val brandColor = 0xFF7A6CF0
+    override val iconName = "ic_ch_qoder"
+    override val loginKind = Channel.LoginKind.OAUTH
+    override val defaultModel = "qfmodel"
+
+    private const val OPENAPI = "https://openapi.qoder.com.cn"
+    private const val GATEWAY = "https://gateway.qoder.com.cn"
+    private const val WEBSITE = "https://qoder.cn"
+
+    private const val EP_SELECT_ACCOUNTS = "/device/selectAccounts"
+    private const val EP_DEVICE_POLL = "/api/v1/deviceToken/poll"
+    private const val EP_DEVICE_REFRESH = "/api/v1/deviceToken/refresh"
+    private const val EP_USERINFO = "/api/v1/userinfo"
+    private const val EP_QUOTA = "/api/v2/quota/usage"
+    private const val EP_MODELS = "/algo/api/v2/model/list?Encode=1"
+    private const val EP_CHAT = "/algo/api/v2/service/pro/sse/agent_chat_generation" +
+        "?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
+    private const val EP_CAMPAIGNS = "/sash/api/v1/me/campaigns"
+    private const val EP_CAMPAIGN_CLAIM = "/sash/api/v1/me/campaigns/%s/claim"
+
+    private const val CLIENT_ID_PRIMARY = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
+    private const val CLIENT_ID_FALLBACK = "732aef47-9cf2-46a2-95fe-4cebb5d0d1fa"
+    private const val SIGNIN_CLIENT_TYPE = "10"
+    private const val CHALLENGE_METHOD = "S256"
+    private const val PKCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+
+    private val JSON = "application/json; charset=utf-8".toMediaType()
+
+    // ── cosy 会话 ──────────────────────────────────────────────────────
+
+    private class Session(val info: String, val cosyKey: String)
+
+    private val sessions = java.util.concurrent.ConcurrentHashMap<String, Session>()
+
+    private fun session(acc: Account): Session {
+        sessions.keys.removeIf { it.startsWith(acc.uid + "@") && it != acc.uid + "@" + acc.accessToken }
+        val key = acc.uid + "@" + acc.accessToken
+        return sessions.getOrPut(key) {
+            val tk = QoderCosy.tempKey()
+            val identity = mapOf<String, Any?>(
+                "name" to acc.nickname,
+                "aid" to acc.uid,
+                "uid" to acc.uid,
+                "yx_uid" to "",
+                "organization_id" to acc.enterpriseId.substringBefore('|'),
+                "organization_name" to acc.enterpriseId.substringAfter('|', ""),
+                "user_type" to QoderCosy.DEFAULT_USER_TYPE,
+                "security_oauth_token" to acc.accessToken,
+                "refresh_token" to acc.refreshToken,
+            )
+            Session(QoderCosy.cosyInfo(identity, tk), QoderCosy.cosyKey(tk))
+        }
+    }
+
+    private fun invalidateSession(acc: Account) {
+        sessions.remove(acc.uid + "@" + acc.accessToken)
+    }
+
+    private class CosyRequest(val headers: Headers, val encodedBody: String)
+
+    private fun cosyRequest(
+        acc: Account, rawUrl: String, encodedBody: String,
+        modelKey: String = "", sse: Boolean = true, accept: String = "text/event-stream",
+    ): CosyRequest {
+        val s = session(acc)
+        val fp = QoderCosy.deviceFingerprint(acc.uid)
+        val date = QoderCosy.newDate()
+        val payloadB64 = QoderCosy.cosyPayload(s.info)
+        val bearer = QoderCosy.sign(encodedBody, rawUrl, date, payloadB64, s.cosyKey)
+        val map = QoderCosy.cosyHeaders(acc.uid, fp, s.cosyKey, date, bearer, modelKey, sse, accept)
+        val b = Headers.Builder()
+        map.forEach { (k, v) -> b.add(k, v) }
+        return CosyRequest(b.build(), encodedBody)
+    }
+
+    private fun openApiHeaders(
+        acc: Account, skipAuth: Boolean = false, extra: Map<String, String> = emptyMap(),
+        ua: String = QoderCosy.SASH_UA, withMachine: Boolean = false,
+    ): Headers {
+        val b = Headers.Builder()
+            .add("Content-Type", "application/json")
+            .add("Accept", "application/json, text/plain, */*")
+            .add("User-Agent", ua)
+            .add("X-Request-ID", QoderCosy.openApiRequestId(acc.uid))
+            .add("X-Machine-ID", QoderCosy.deviceFingerprint(acc.uid).cosyMachineId)
+            .add("X-Session-ID", deriveSessionId(acc.uid))
+        if (!skipAuth) b.add("Authorization", "Bearer ${acc.accessToken}")
+        if (withMachine) {
+            val fp = QoderCosy.deviceFingerprint(acc.uid)
+            b.add("Cosy-MachineToken", fp.cosyMachineToken)
+            b.add("Cosy-MachineType", fp.machineType)
+        }
+        extra.forEach { (k, v) -> b.add(k, v) }
+        return b.build()
+    }
+
+    private fun deriveSessionId(uid: String): String =
+        MessageDigest.getInstance("MD5").digest("session:$uid".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }.take(36)
+
+    // ── 对话 ──────────────────────────────────────────────────────────
+
+    override suspend fun chat(account: Account, body: JSONObject): ChatResult = withContext(Dispatchers.IO) {
+        val model = body.optString("model", defaultModel)
+        val raw = runCatching { buildChatBody(body, model).toString() }
+            .getOrElse { return@withContext ChatResult.Failed(-1, ErrorKind.ParamError, it.message ?: "构造请求体失败") }
+        val encoded = runCatching { QoderCosy.qoderEncode(raw.toByteArray(Charsets.UTF_8)) }
+            .getOrElse { return@withContext ChatResult.Failed(-1, ErrorKind.Unknown, it.message ?: "编码失败") }
+        val url = GATEWAY + EP_CHAT
+        val cr = runCatching { cosyRequest(account, url, encoded, modelKey = model, sse = true) }
+            .getOrElse { return@withContext ChatResult.Failed(-1, ErrorKind.Unknown, it.message ?: "签名失败") }
+        val req = Request.Builder().url(url).headers(cr.headers).post(cr.encodedBody.toRequestBody(JSON)).build()
+        try {
+            val resp = Http.chatClient.newCall(req).executeCancellable()
+            if (resp.isSuccessful) {
+                val stream = resp.body?.byteStream()
+                if (stream == null) {
+                    resp.close()
+                    return@withContext ChatResult.Failed(resp.code, ErrorKind.Unknown, "上游返回空响应体")
+                }
+                ChatResult.Streaming(
+                    stream = EnvelopeSseToOpenAi(SseParser().parse(stream).iterator(), stream),
+                    contentType = resp.header("Content-Type"),
+                    headers = resp.headers.toMap(),
+                )
+            } else {
+                val text = resp.readTextCancellable()
+                val code = resp.code
+                ChatResult.Failed(
+                    code = code,
+                    kind = classifyQoder(code, text),
+                    message = briefUpstreamError(code, text),
+                    raw = text,
+                    retryAfter = resp.header("Retry-After"),
+                )
+            }
+        } catch (e: Exception) {
+            RLog.e("QoderCN", "对话请求失败", e)
+            ChatResult.Failed(-1, ErrorKind.Unknown, e.message ?: "网络错误")
+        }
+    }
+
+    /** 错误分类：110/402 额度、10605 排队、403 签名类拒绝判限流不判凭据失效。 */
+    private fun classifyQoder(httpCode: Int, text: String): ErrorKind {
+        val o = runCatching { JSONObject(text) }.getOrNull()
+        val biz = when (val c = o?.opt("code") ?: o?.optJSONObject("error")?.opt("code")) {
+            is Number -> c.toInt()
+            is String -> c.trim().toIntOrNull() ?: -1
+            else -> o?.optInt("statusCodeValue", -1) ?: -1
+        }
+        return when {
+            biz == 110 || biz == 402 || httpCode == 402 -> ErrorKind.Quota
+            biz == 10605 -> ErrorKind.Queued
+            biz == 401 -> ErrorKind.AuthInvalid
+            biz in setOf(418, 500, 502, 503, 504) ||
+                httpCode in setOf(418, 500, 502, 503, 504) -> ErrorKind.Unknown
+            biz == 429 || httpCode == 429 -> ErrorKind.ModelRateLimited
+            biz == 403 || httpCode == 403 -> ErrorKind.RateLimited
+            httpCode == 401 -> ErrorKind.AuthInvalid
+            else -> ErrorClassifier.classify(httpCode, text)
+        }
+    }
+
+    /** 把 OpenAI 请求体转成 cosy agent_chat_generation 形态并净化消息序列。 */
+    private fun buildChatBody(body: JSONObject, model: String): JSONObject {
+        val q = JSONObject()
+        q.put("messages", sanitizeMessages(body.optJSONArray("messages") ?: JSONArray()))
+        q.put("model", model)
+        q.put("stream", true)
+        q.put("agent_id", "agent_common")
+        for (k in listOf("tools", "tool_choice", "temperature", "top_p", "stop",
+            "presence_penalty", "frequency_penalty", "response_format")) {
+            if (body.has(k) && body.opt(k) != null) q.put(k, body.opt(k))
+        }
+        val params = JSONObject()
+        val maxT = if (body.has("max_tokens")) body.optInt("max_tokens") else body.optInt("max_completion_tokens")
+        if (maxT > 0) params.put("max_tokens", maxT)
+        val effort = body.optString("reasoning_effort").ifEmpty {
+            body.optJSONObject("reasoning")?.optString("effort").orEmpty()
+        }
+        if (effort.isNotEmpty()) params.put("reasoning_effort", effort)
+        if (params.length() > 0) q.put("parameters", params)
+        return q
+    }
+
+    private fun hasCalls(m: JSONObject): Boolean = (m.optJSONArray("tool_calls")?.length() ?: 0) > 0
+
+    private fun isBlankMsg(m: JSONObject): Boolean {
+        if (hasCalls(m)) return false
+        return when (val c = m.opt("content")) {
+            is JSONArray -> c.length() == 0
+            is String -> c.isBlank()
+            else -> c == null || c == JSONObject.NULL
+        }
+    }
+
+    private fun flattenTextParts(m: JSONObject): String? {
+        val arr = m.optJSONArray("content") ?: return null
+        if (arr.length() == 0) return null
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: return null
+            if (p.optString("type") != "text") return null
+            sb.append(if (p.isNull("text")) "" else p.optString("text"))
+        }
+        return sb.toString()
+    }
+
+    private fun normalizeToolCalls(m: JSONObject) {
+        val calls = m.optJSONArray("tool_calls") ?: return
+        val kept = JSONArray()
+        for (j in 0 until calls.length()) {
+            val tc = calls.optJSONObject(j) ?: continue
+            val fn = tc.optJSONObject("function") ?: continue
+            if (tc.optString("id").isEmpty() || fn.optString("name").isEmpty()) continue
+            if (fn.optString("arguments").isEmpty()) fn.put("arguments", "{}")
+            kept.put(tc)
+        }
+        if (kept.length() > 0) m.put("tool_calls", kept) else m.remove("tool_calls")
+    }
+
+    private fun mergeContent(a: JSONObject, b: JSONObject) {
+        val ca = a.opt("content"); val cb = b.opt("content")
+        val sa = if (ca is String) ca else ""; val sb = if (cb is String) cb else ""
+        if (ca is JSONArray || cb is JSONArray) {
+            val arr = JSONArray()
+            fun addAll(src: JSONArray?) {
+                if (src == null) return
+                for (i in 0 until src.length()) src.opt(i)?.let { arr.put(it) }
+            }
+            if (ca is JSONArray) addAll(ca) else if (sa.isNotEmpty()) arr.put(JSONObject().put("type", "text").put("text", sa))
+            if (cb is JSONArray) addAll(cb) else if (sb.isNotEmpty()) arr.put(JSONObject().put("type", "text").put("text", sb))
+            a.put("content", arr)
+        } else {
+            a.put("content", when { sa.isEmpty() -> sb; sb.isEmpty() -> sa; else -> sa + "\n\n" + sb })
+        }
+    }
+
+    /** 净化消息序列：合法角色、tool 配对、合并同角色、丢弃空消息。 */
+    private fun sanitizeMessages(src: JSONArray): JSONArray {
+        val norm = ArrayList<JSONObject>(src.length())
+        for (i in 0 until src.length()) {
+            val raw = src.optJSONObject(i) ?: continue
+            val m = runCatching { JSONObject(raw.toString()) }.getOrNull() ?: continue
+            var role = m.optString("role").trim().lowercase()
+            if (role == "developer") role = "system"
+            if (role != "system" && role != "user" && role != "assistant" && role != "tool") continue
+            m.put("role", role)
+            if (!m.has("content") || m.isNull("content")) m.put("content", "")
+            flattenTextParts(m)?.let { m.put("content", it) }
+            if (role == "assistant") normalizeToolCalls(m)
+            if (role != "tool" && isBlankMsg(m)) continue
+            norm.add(m)
+        }
+        val declared = HashSet<String>()
+        val answered = HashSet<String>()
+        val paired = ArrayList<JSONObject>(norm.size)
+        for (m in norm) {
+            when (m.optString("role")) {
+                "assistant" -> {
+                    paired.add(m)
+                    val calls = m.optJSONArray("tool_calls") ?: continue
+                    for (j in 0 until calls.length()) {
+                        val id = calls.optJSONObject(j)?.optString("id").orEmpty()
+                        if (id.isNotEmpty()) declared.add(id)
+                    }
+                }
+                "tool" -> {
+                    val cid = m.optString("tool_call_id")
+                    if (cid.isEmpty() || !declared.contains(cid) || answered.contains(cid)) continue
+                    answered.add(cid); paired.add(m)
+                }
+                else -> paired.add(m)
+            }
+        }
+        val pruned = ArrayList<JSONObject>(paired.size)
+        for (m in paired) {
+            if (m.optString("role") == "assistant") {
+                val calls = m.optJSONArray("tool_calls")
+                if (calls != null && calls.length() > 0) {
+                    val live = JSONArray()
+                    for (j in 0 until calls.length()) {
+                        val tc = calls.optJSONObject(j) ?: continue
+                        if (answered.contains(tc.optString("id"))) live.put(tc)
+                    }
+                    if (live.length() > 0) m.put("tool_calls", live) else m.remove("tool_calls")
+                }
+                if (isBlankMsg(m)) continue
+            }
+            pruned.add(m)
+        }
+        val merged = ArrayList<JSONObject>(pruned.size)
+        for (m in pruned) {
+            val role = m.optString("role")
+            val prev = merged.lastOrNull()
+            if (prev != null && prev.optString("role") == role &&
+                (role == "system" || role == "user" || role == "assistant") &&
+                !hasCalls(prev) && !hasCalls(m)
+            ) {
+                mergeContent(prev, m); continue
+            }
+            merged.add(m)
+        }
+        val out = JSONArray()
+        for (m in merged) out.put(m)
+        return out
+    }
+
+    private fun briefUpstreamError(httpStatus: Int, raw: String): String =
+        briefError(httpStatus, raw)
+
+    // ── 工具函数 ──────────────────────────────────────────────────────
+
+    private fun briefError(httpStatus: Int, raw: String): String {
+        val head = "Qoder $httpStatus"
+        val o = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return head + " " + raw.replace(Regex("\\s+"), " ").trim().take(140)
+        val err = o.optJSONObject("error")
+        fun first(vararg keys: String): String {
+            for (k in keys) {
+                val v = o.opt(k)?.toString()?.trim().orEmpty()
+                if (v.isNotEmpty() && v != "null") return v
+                val n = err?.opt(k)?.toString()?.trim().orEmpty()
+                if (n.isNotEmpty() && n != "null") return n
+            }
+            return ""
+        }
+        val code = first("code", "error_code", "errCode")
+        val msg = first("message", "msg", "error_msg", "detail").replace(Regex("\\s+"), " ")
+        val parts = mutableListOf<String>()
+        if (code.isNotEmpty()) parts.add("code=$code")
+        if (msg.isNotEmpty()) parts.add("msg=${msg.take(90)}")
+        return if (parts.isEmpty()) head else head + " " + parts.joinToString(" ")
+    }
+
+    /** 把 cosy 信封 SSE（statusCodeValue + body 内嵌 OpenAI chunk）逐帧转成 OpenAI SSE。 */
+    private class EnvelopeSseToOpenAi(
+        private val events: Iterator<SseParser.Event>,
+        private val source: InputStream,
+    ) : InputStream() {
+        private var buf = ByteArray(0)
+        private var pos = 0
+        private var finished = false
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            while (pos >= buf.size) {
+                val next = nextFrame() ?: return -1
+                buf = next; pos = 0
+            }
+            val n = minOf(len, buf.size - pos)
+            System.arraycopy(buf, pos, b, off, n)
+            pos += n
+            return n
+        }
+
+        override fun close() { source.close() }
+
+        private fun nextFrame(): ByteArray? {
+            while (events.hasNext()) {
+                val e = events.next()
+                if (e.isDone) break
+                val text = transform(e.data) ?: continue
+                return "data: $text\n\n".toByteArray(Charsets.UTF_8)
+            }
+            if (!finished) {
+                finished = true
+                return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+            }
+            return null
+        }
+
+        private fun transform(data: String): String? {
+            val t = data.trim()
+            if (t.isEmpty() || t == "[DONE]") return null
+            val outer = runCatching { JSONObject(t) }.getOrElse { return null }
+            val status = when (val v = outer.opt("statusCodeValue")) {
+                is Number -> v.toInt()
+                is String -> v.toIntOrNull() ?: 502
+                null -> 200
+                else -> 502
+            }
+            if (status != 200) {
+                val detail = outer.optString("body").ifEmpty { t }
+                val bizCode = runCatching { JSONObject(detail).optInt("code", -1) }.getOrDefault(-1)
+                return JSONObject().put("error", JSONObject()
+                    .put("message", QoderCNChannel.briefError(status, detail))
+                    .put("type", "qoder_upstream_error")
+                    .put("code", if (bizCode > 0) bizCode else status)).toString()
+            }
+            val inner = outer.optString("body")
+            if (inner.isEmpty() || inner == "[DONE]") return null
+            if (inner == "null") return null
+            val io = runCatching { JSONObject(inner) }.getOrElse { return null }
+            if (io.length() == 0) return null
+            io.optJSONArray("choices")?.let { choices ->
+                for (i in 0 until choices.length()) {
+                    val d = choices.optJSONObject(i)?.optJSONObject("delta") ?: continue
+                    for (k in listOf("extra_fields", "refusal", "reasoning_content")) {
+                        val v = d.opt(k)
+                        if (v == null || v == "" || v == false || v == JSONObject.NULL) d.remove(k)
+                    }
+                    val calls = d.optJSONArray("tool_calls")
+                    if (calls != null && calls.length() == 0) d.remove("tool_calls")
+                }
+            }
+            return io.toString()
+        }
+    }
+
+    // ── 模型表 ─────────────────────────────────────────────────────────
+
+    override suspend fun fetchModels(account: Account): List<String> = withContext(Dispatchers.IO) {
+        val url = GATEWAY + EP_MODELS
+        val signBody = QoderCosy.qoderEncode(ByteArray(0))
+        val cr = runCatching { cosyRequest(account, url, signBody, sse = false, accept = "application/json") }
+            .getOrElse {
+                ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS, "签名失败：${it.message}")
+                return@withContext emptyList()
+            }
+        val req = Request.Builder().url(url).headers(cr.headers).get().build()
+        try {
+            Http.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS, "HTTP ${resp.code}")
+                    return@withContext emptyList()
+                }
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val chat = root.optJSONArray("chat") ?: return@withContext emptyList()
+                val out = mutableListOf<JSONObject>()
+                for (i in 0 until chat.length()) {
+                    val m = chat.optJSONObject(i) ?: continue
+                    val key = m.optString("key")
+                    if (key.isEmpty()) continue
+                    val o = JSONObject().put("id", key).put("name", m.optString("display_name", key))
+                    if (m.opt("price_factor") is Number) {
+                        o.put("credits", "x" + m.optDouble("price_factor").toString().removeSuffix(".0"))
+                    }
+                    if (m.optBoolean("is_free", false)) o.put("free", true)
+                    m.optInt("max_input_tokens", 0).takeIf { it > 0 }?.let { o.put("max_input_tokens", it) }
+                    m.optInt("max_output_tokens", 0).takeIf { it > 0 }?.let { o.put("max_output_tokens", it) }
+                    if (m.optBoolean("is_vl", false)) o.put("supports_images", true)
+                    if (m.optBoolean("is_reasoning", false)) o.put("supports_reasoning", true)
+                    if (m.opt("supportsToolCall") == true) o.put("supports_tools", true)
+                    out.add(o)
+                }
+                if (out.isNotEmpty()) {
+                    ModelCatalog.put(ModelCatalog.beginFetch(id), out)
+                    ChannelErrors.clearFor(id, account.uid, ChannelErrors.MODELS)
+                }
+                out.map { it.optString("id") }
+            }
+        } catch (e: Exception) {
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS, e.message ?: "模型列表解析失败")
+            emptyList()
+        }
+    }
+
+    // ── 登录（PKCE 设备轮询）─────────────────────────────────────────────
+
+    private class LoginFlow(val verifier: String, val nonce: String, val machineId: String, val clientId: String)
+
+    @Volatile private var pendingFlow: LoginFlow? = null
+
+    private fun pkcePair(): Pair<String, String> {
+        val bytes = ByteArray(64)
+        java.security.SecureRandom().nextBytes(bytes)
+        val verifier = bytes.joinToString("") { PKCE_ALPHABET[(it.toInt() and 0xFF) % PKCE_ALPHABET.length].toString() }
+        val sha = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        val challenge = android.util.Base64.encodeToString(
+            sha, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+        return verifier to challenge
+    }
+
+    override suspend fun start(): OAuthStart = withContext(Dispatchers.IO) {
+        val (verifier, challenge) = pkcePair()
+        val nonce = java.util.UUID.randomUUID().toString()
+        val machineId = QoderCosy.loginMachineId()
+        pendingFlow = LoginFlow(verifier, nonce, machineId, CLIENT_ID_PRIMARY)
+        val query = listOf(
+            "challenge" to challenge,
+            "challenge_method" to CHALLENGE_METHOD,
+            "nonce" to nonce,
+            "client_id" to CLIENT_ID_PRIMARY,
+            "machine_id" to machineId,
+        ).joinToString("&") { (k, v) -> "$k=${java.net.URLEncoder.encode(v, "UTF-8")}" }
+        OAuthStart(
+            authUrl = "$WEBSITE$EP_SELECT_ACCOUNTS?$query",
+            callbackPrefix = "",
+            waitForCallback = false,
+        )
+    }
+
+    override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
+        val flow = pendingFlow ?: error("登录态丢失，请重新发起")
+        val deadline = TimeSource.millis() + 300_000L
+        var clientId = flow.clientId
+        var triedFallback = false
+        while (TimeSource.millis() < deadline) {
+            when (val r = pollOnce(flow.nonce, flow.verifier, clientId)) {
+                is Poll.Ok -> { pendingFlow = null; return@withContext r.account }
+                is Poll.Pending -> Unit
+                is Poll.Fail -> {
+                    if (!triedFallback && r.message.contains("client", ignoreCase = true)) {
+                        triedFallback = true; clientId = CLIENT_ID_FALLBACK; continue
+                    }
+                    error(r.message)
+                }
+            }
+            delay(5000L)
+        }
+        error("授权超时，请重试")
+    }
+
+    private sealed class Poll {
+        data class Ok(val account: Account) : Poll()
+        data object Pending : Poll()
+        data class Fail(val message: String) : Poll()
+    }
+
+    private fun pollOnce(nonce: String, verifier: String, clientId: String): Poll {
+        val url = "$OPENAPI$EP_DEVICE_POLL?nonce=${enc(nonce)}&verifier=${enc(verifier)}" +
+            "&challenge_method=$CHALLENGE_METHOD"
+        val req = Request.Builder().url(url)
+            .headers(Headers.Builder().add("Accept", "application/json").add("User-Agent", QoderCosy.CLIENT_UA).build())
+            .get().build()
+        return try {
+            Http.client.newCall(req).execute().use { resp ->
+                if (resp.code == 202 || resp.code == 404) return Poll.Pending
+                if (!resp.isSuccessful) return Poll.Fail("clientId 轮询失败 HTTP ${resp.code}")
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val token = root.optString("token").ifEmpty { root.optString("device_token") }
+                    .ifEmpty { root.optString("access_token") }
+                if (token.isEmpty()) return Poll.Pending
+                val refresh = root.optString("refresh_token").ifEmpty { root.optString("refreshToken") }
+                val expiresAtMs = expiryMsOf(root.opt("expires_at") ?: root.opt("expiresAt"))
+                val provisionalUid = root.optString("user_id").ifEmpty { root.optString("userId") }
+                    .ifEmpty { token.take(16) }
+                val provisional = Account(
+                    uid = provisionalUid, provider = id,
+                    nickname = root.optString("user_name").ifEmpty { root.optString("userName") }.ifEmpty { "Qoder" },
+                    accessToken = token, refreshToken = refresh, expiresAtMs = expiresAtMs,
+                )
+                val info = fetchUserinfo(provisional)
+                val uid = info?.optString("user_id")?.ifEmpty { info?.optString("userId") }.orEmpty()
+                    .ifEmpty { provisional.uid }.ifEmpty { token.take(16) }
+                val nick = info?.optString("user_name")?.ifEmpty { info?.optString("userName") }.orEmpty()
+                    .ifEmpty { provisional.nickname }
+                val orgId = info?.optString("organization_id").orEmpty()
+                val orgName = info?.optString("organization_name").orEmpty()
+                Poll.Ok(Account(
+                    uid = uid, provider = id, nickname = nick,
+                    accessToken = token, refreshToken = refresh, expiresAtMs = expiresAtMs,
+                    issuedAtMs = TimeSource.millis(),
+                    enterpriseId = if (orgId.isNotEmpty() || orgName.isNotEmpty()) "$orgId|$orgName" else "",
+                ))
+            }
+        } catch (e: Exception) {
+            Poll.Fail(e.message ?: "网络错误")
+        }
+    }
+
+    private fun enc(v: String): String = java.net.URLEncoder.encode(v, "UTF-8")
+
+    private fun fetchUserinfo(acc: Account): JSONObject? = runCatching {
+        val req = Request.Builder().url(OPENAPI + EP_USERINFO).headers(openApiHeaders(acc)).get().build()
+        Http.client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            JSONObject(resp.body?.string().orEmpty())
+        }
+    }.getOrNull()
+
+    private fun expiryMsOf(v: Any?): Long {
+        when (v) {
+            null, JSONObject.NULL -> return 0L
+            is Number -> {
+                val d = v.toDouble()
+                if (d <= 0) return 0L
+                return if (d < 1e12) (d * 1000).toLong() else d.toLong()
+            }
+            is String -> {
+                val t = v.trim()
+                if (t.isEmpty()) return 0L
+                t.toLongOrNull()?.let { if (it <= 0) return 0L; return if (it < 1e12) it * 1000 else it }
+                runCatching { java.time.Instant.parse(t).toEpochMilli() }.onSuccess { return it }
+                runCatching { java.time.OffsetDateTime.parse(t).toInstant().toEpochMilli() }.onSuccess { return it }
+                return 0L
+            }
+        }
+        return 0L
+    }
+
+    // ── 续期 ──────────────────────────────────────────────────────────
+
+    override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
+        if (account.refreshToken.isEmpty()) return@withContext null
+        val body = JSONObject().put("refresh_token", account.refreshToken)
+        val req = Request.Builder().url(OPENAPI + EP_DEVICE_REFRESH)
+            .headers(openApiHeaders(account, skipAuth = true, ua = QoderCosy.REFRESH_UA))
+            .post(body.toString().toRequestBody(JSON)).build()
+        val resp = try {
+            Http.client.newCall(req).execute()
+        } catch (e: Exception) {
+            throw RefreshFailure.Network(e.message ?: "续期网络错误")
+        }
+        resp.use {
+            if (it.code == 401 || it.code == 403) {
+                throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录")
+            }
+            if (!it.isSuccessful) {
+                throw RefreshFailure.Other("续期 HTTP ${it.code}")
+            }
+            val root = JSONObject(it.body?.string().orEmpty())
+            val token = root.optString("token").ifEmpty { root.optString("access_token") }
+                .ifEmpty { root.optString("device_token") }
+            if (token.isEmpty()) throw RefreshFailure.Other("续期响应缺少 token")
+            val refresh = root.optString("refresh_token").ifEmpty { root.optString("refreshToken") }
+                .ifEmpty { account.refreshToken }
+            val expMs = expiryMsOf(root.opt("expires_at") ?: root.opt("expiresAt"))
+            val rtExpMs = expiryMsOf(root.opt("refresh_token_expires_at"))
+            invalidateSession(account)
+            account.copy(
+                accessToken = token, refreshToken = refresh,
+                expiresAtMs = if (expMs > 0) expMs else account.expiresAtMs,
+                refreshExpiresAtMs = if (rtExpMs > 0) rtExpMs else account.refreshExpiresAtMs,
+                issuedAtMs = TimeSource.millis(),
+            )
+        }
+    }
+
+    // ── 额度 ──────────────────────────────────────────────────────────
+
+    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(OPENAPI + EP_QUOTA).headers(openApiHeaders(account)).get().build()
+        try {
+            Http.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, "HTTP ${resp.code}")
+                    return@withContext null
+                }
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val data = root.optJSONObject("data") ?: root
+                if (data.optString("displayMode") == "enterprise") return@withContext null
+                var cycle = 0.0
+                val pkgs = mutableListOf<CreditPackage>()
+                for ((key, label) in listOf("userQuota" to "基础额度", "addOnQuota" to "赠送额度")) {
+                    val q = data.optJSONObject(key) ?: continue
+                    val remain = looseAmount(q.opt("remaining")) ?: looseAmount(q.opt("available")) ?: continue
+                    cycle += remain
+                    pkgs.add(CreditPackage(label, remain, looseAmount(q.opt("total")) ?: remain,
+                        looseAmount(q.opt("used")) ?: 0.0, "积分"))
+                }
+                data.optJSONArray("dedicatedResourcePackages")?.let { packs ->
+                    for (i in 0 until packs.length()) {
+                        val p = packs.optJSONObject(i) ?: continue
+                        val name = p.optString("name")
+                        val remain = looseAmount(p.opt("remaining"))
+                        if (name.isEmpty() || remain == null) continue
+                        cycle += remain
+                        pkgs.add(CreditPackage(name, remain, looseAmount(p.opt("total")) ?: remain,
+                            looseAmount(p.opt("used")) ?: 0.0, "积分"))
+                    }
+                }
+                if (pkgs.isEmpty()) return@withContext null
+                ChannelErrors.clearFor(id, account.uid, ChannelErrors.CREDITS)
+                Credits(total = cycle, unit = "积分", packages = pkgs)
+            }
+        } catch (e: Exception) {
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, e.message ?: "额度查询失败")
+            null
+        }
+    }
+
+    private fun looseAmount(v: Any?): Double? = when (v) {
+        is Number -> v.toDouble().takeIf { it.isFinite() }
+        is String -> v.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+        else -> null
+    }
+
+    // ── 签到（活动灰度）──────────────────────────────────────────────────
+
+    private fun fetchCampaigns(acc: Account): JSONObject? {
+        val req = Request.Builder().url(OPENAPI + EP_CAMPAIGNS)
+            .headers(openApiHeaders(acc, extra = mapOf("cosy-clienttype" to SIGNIN_CLIENT_TYPE), withMachine = true))
+            .get().build()
+        return try {
+            Http.client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    ChannelErrors.reportFor(id, acc.uid, ChannelErrors.CHECKIN, "HTTP ${resp.code} ${text.take(120)}")
+                    return null
+                }
+                val root = JSONObject(text)
+                ChannelErrors.clearFor(id, acc.uid, ChannelErrors.CHECKIN)
+                root
+            }
+        } catch (e: Exception) {
+            ChannelErrors.reportFor(id, acc.uid, ChannelErrors.CHECKIN, e.message ?: "网络错误")
+            null
+        }
+    }
+
+    private fun campaignArray(root: JSONObject): JSONArray? {
+        root.optJSONArray("campaigns")?.let { return it }
+        root.optJSONArray("data")?.let { return it }
+        return root.optJSONObject("data")?.optJSONArray("campaigns")
+    }
+
+    private fun claimableCampaign(root: JSONObject?): JSONObject? {
+        val arr = root?.let { campaignArray(it) } ?: return null
+        val nowSec = TimeSource.millis() / 1000
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            if (c.optString("actionType") != "CLAIM_BENEFIT") continue
+            if (c.optString("claimStatus") != "CLAIMABLE") continue
+            val endAt = c.optLong("endAt", 0L)
+            if (endAt > 0L && endAt <= nowSec) continue
+            return c
+        }
+        return null
+    }
+
+    /** 只读签到状态：GET campaigns 判 CLAIMED/BLOCKED，不 POST claim。 */
+    override suspend fun checkinStatus(account: Account): com.ribbon.gateway.store.CheckinStatus? =
+        withContext(Dispatchers.IO) {
+            val root = fetchCampaigns(account) ?: return@withContext null
+            val arr = campaignArray(root) ?: return@withContext null
+            val now = TimeSource.millis()
+            var claimed = false
+            var hasActivity = false
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                if (c.optString("actionType") != "CLAIM_BENEFIT") continue
+                hasActivity = true
+                when (c.optString("claimStatus")) {
+                    "CLAIMED" -> claimed = true
+                    "BLOCKED" -> if (c.optString("failureCode") == "SAME_PERSON_ALREADY_CLAIMED") claimed = true
+                }
+            }
+            if (!hasActivity && claimableCampaign(root) == null) {
+                return@withContext com.ribbon.gateway.store.CheckinStatus(
+                    active = false, todayCheckedIn = false, atMs = now)
+            }
+            com.ribbon.gateway.store.CheckinStatus(
+                active = true, todayCheckedIn = claimed, atMs = now)
+        }
+
+    override suspend fun checkin(account: Account): CheckinResult = withContext(Dispatchers.IO) {
+        val root = fetchCampaigns(account)
+            ?: return@withContext CheckinResult.Failed(
+                "签到状态获取失败：" + (ChannelErrors.lastFor(id, account.uid, ChannelErrors.CHECKIN) ?: "网络错误"))
+        val arr = campaignArray(root)
+            ?: return@withContext CheckinResult.Failed("签到状态获取失败：响应缺少 campaigns 数组")
+        var claimed = false
+        var samePersonClaimed = false
+        var blockedReason = ""
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            if (c.optString("actionType") != "CLAIM_BENEFIT") continue
+            when (c.optString("claimStatus")) {
+                "CLAIMED" -> claimed = true
+                "BLOCKED" -> {
+                    val reason = c.optString("failureCode")
+                    if (reason == "SAME_PERSON_ALREADY_CLAIMED") samePersonClaimed = true
+                    else if (reason.isNotEmpty()) blockedReason = reason
+                }
+            }
+        }
+        val campaign = claimableCampaign(root)
+        if (campaign == null) {
+            return@withContext when {
+                claimed || samePersonClaimed -> CheckinResult.AlreadyClaimed
+                blockedReason.isNotEmpty() -> CheckinResult.NotEligible("当前签到不可领取（$blockedReason）")
+                else -> CheckinResult.NotEligible("本期无进行中的签到活动")
+            }
+        }
+        val cid = campaign.optString("campaignId").ifEmpty { campaign.optString("id") }
+        if (cid.isEmpty()) return@withContext CheckinResult.Failed("活动缺少 campaignId")
+        val req = Request.Builder().url(OPENAPI + EP_CAMPAIGN_CLAIM.format(cid))
+            .headers(openApiHeaders(account, extra = mapOf("cosy-clienttype" to SIGNIN_CLIENT_TYPE), withMachine = true))
+            .post(JSONObject().toString().toRequestBody(JSON)).build()
+        try {
+            Http.client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    ChannelErrors.reportFor(id, account.uid, ChannelErrors.CHECKIN, "领取 HTTP ${resp.code} ${text.take(120)}")
+                    return@withContext CheckinResult.Failed("领取失败：HTTP ${resp.code}")
+                }
+                val d = JSONObject(text)
+                val status = d.optString("status")
+                val reward = d.optJSONObject("benefit")?.let { b ->
+                    val kind = b.optString("kind")
+                    if (kind.isEmpty() || kind == "CREDITS") looseAmount(b.opt("amount")) else null
+                } ?: d.optDouble("credit", d.optDouble("rewardCredits", 0.0))
+                val result = when {
+                    d.optBoolean("replayed", false) -> CheckinResult.AlreadyClaimed
+                    status == "BLOCKED" && d.optString("failureCode") == "SAME_PERSON_ALREADY_CLAIMED" -> CheckinResult.AlreadyClaimed
+                    status == "BLOCKED" -> CheckinResult.Failed("领取被拒（${d.optString("failureCode", "BLOCKED")}）")
+                    else -> CheckinResult.Claimed(reward ?: 0.0, "积分")
+                }
+                ChannelErrors.clearFor(id, account.uid, ChannelErrors.CHECKIN)
+                result
+            }
+        } catch (e: Exception) {
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.CHECKIN, "领取 ${e.message ?: "网络错误"}")
+            CheckinResult.Failed("领取失败：${e.message ?: "网络错误"}")
+        }
+    }
+}

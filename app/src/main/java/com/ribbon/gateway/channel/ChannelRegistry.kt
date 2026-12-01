@@ -23,6 +23,7 @@ object ChannelRegistry {
         register(com.ribbon.gateway.channel.impl.LoomyChannel)
         register(com.ribbon.gateway.channel.impl.MiniMaxChannel)
         register(com.ribbon.gateway.channel.impl.AutoClawCNChannel)
+        register(com.ribbon.gateway.channel.impl.QoderCNChannel)
         register(com.ribbon.gateway.channel.impl.QwenOfficeChannel)
         register(com.ribbon.gateway.channel.impl.DumateChannel)
         register(com.ribbon.gateway.channel.impl.XfyunChannel)

@@ -244,7 +244,7 @@ grep -n 'register(' channel/ChannelRegistry.kt
 | 文件 | 是什么 | 谁用 |
 |---|---|---|
 | [SmsProtocol.kt](./channel/auth/SmsProtocol.kt) | 发码 + 提交换账号 | AutoClaw、AutoClawCN、Loomy、Raccoon |
-| [OAuthProtocol.kt](./channel/auth/OAuthLoopback.kt) | `start()` 拿授权地址，`complete(payload)` 换票 | CodeArts、Trae、Dumate、MiniMax、QwenOffice、WorkBuddy |
+| [OAuthProtocol.kt](./channel/auth/OAuthLoopback.kt) | `start()` 拿授权地址，`complete(payload)` 换票 | CodeArts（码道云）、Trae、QoderCN、Dumate、MiniMax、QwenOffice、WorkBuddy |
 | [DeviceCodeProtocol.kt](./channel/auth/DeviceCodeProtocol.kt) | 生成码 + 轮询换账号 | MiniMax |
 | [CookieLoginChannel.kt](./channel/auth/CookieCredential.kt) | 从 cookie 换票（定义在 CookieCredential.kt 内） | 登录方式是 COOKIE 的渠道；SMS / OAUTH 渠道也常保留一份作兜底入口 |
 | [OAuthLoopback.kt](./channel/auth/OAuthLoopback.kt) | loopback 端口 / 回调前缀 / 换票通用件 | OAUTH 渠道 |
