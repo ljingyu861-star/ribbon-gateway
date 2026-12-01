@@ -308,6 +308,9 @@ private sealed class LoadResult {
     class Failed(val detail: String) : LoadResult()
 }
 
+/** 单次同步最多用几个账号确认渠道模型表，避免多账号全并行。 */
+private const val MODELS_FETCH_ACCOUNTS = 6
+
 private data class AccountFetch(
     val account: com.ribbon.gateway.store.Account,
     val models: List<String>,
@@ -325,23 +328,30 @@ private suspend fun fetchModels(ctx: android.content.Context, store: AccountStor
         }.thenByDescending { it.credits })
     if (candidates.isEmpty()) return LoadResult.NoAccount
 
-    // 同渠道账号并行拉取，目录内部按 id 合并；每个账号单独保留成功/失败结果。
+    // 同渠道账号拉取要限流：账号多时全并行会打出几十路请求，直接拖死进程。
+    // 只用少量账号确认可用模型集合即可，成功一个就够拼出渠道模型表。
+    val sem = Semaphore(3)
+    val probeSet = candidates.take(MODELS_FETCH_ACCOUNTS)
     val results = coroutineScope {
-        candidates.map { acc ->
-            async {
-                var thrown: Throwable? = null
-                val got = runCatching { store.fetchAndCacheModels(acc) }
-                    .onFailure { thrown = it }
-                    .getOrDefault(emptyList())
-                val detail = thrown?.let { it.message ?: it.javaClass.simpleName }
-                    ?: if (got.isEmpty()) {
-                        ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS)
-                            ?: "上游返回空列表"
-                    } else null
-                if (detail != null && ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS) == null) {
-                    ChannelErrors.reportFor(pid, acc.uid, ChannelErrors.MODELS, detail)
+        probeSet.map { acc ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    var thrown: Throwable? = null
+                    val got = runCatching { store.fetchAndCacheModels(acc) }
+                        .onFailure { thrown = it }
+                        .getOrDefault(emptyList())
+                    val detail = thrown?.let { it.message ?: it.javaClass.simpleName }
+                        ?: if (got.isEmpty()) {
+                            ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS)
+                                ?: "上游返回空列表"
+                        } else null
+                    if (detail != null &&
+                        ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS) == null
+                    ) {
+                        ChannelErrors.reportFor(pid, acc.uid, ChannelErrors.MODELS, detail)
+                    }
+                    AccountFetch(acc, got, detail)
                 }
-                AccountFetch(acc, got, detail)
             }
         }.awaitAll()
     }
