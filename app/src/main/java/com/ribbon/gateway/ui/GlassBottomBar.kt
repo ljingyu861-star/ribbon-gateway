@@ -432,7 +432,8 @@ fun GlassBottomBar(
                                         pressedIdx.value = i
                                     }
                                 }
-                                onTap(targetIdx)
+                                // 点击已由各个 tab 的 selectable onClick 触发，这里只处理拖动
+                                if (dragging) onTap(targetIdx)
                             } finally {
                                 pressing.value = false
                                 dragPos.value = null
