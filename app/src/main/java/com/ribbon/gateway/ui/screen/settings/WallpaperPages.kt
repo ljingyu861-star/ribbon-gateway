@@ -145,6 +145,7 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
     val context = LocalContext.current
     val revision by WallpaperPreferences.revision.collectAsState()
     val appearance = remember(context, revision) { WallpaperPreferences.read(context) }
+    val dark = WbTheme.colors.isDark
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = WbTheme.dimens.pageMargin),
@@ -171,11 +172,11 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
             StRowGap()
             WallpaperSlider(
                 title = "壁纸遮罩",
-                value = if (WbTheme.colors.isDark) appearance.darkScrim else appearance.lightScrim,
+                value = if (dark) appearance.darkScrim else appearance.lightScrim,
                 range = 0f..0.70f,
                 onChange = { value ->
                     WallpaperPreferences.update(context) {
-                        if (WbTheme.colors.isDark) it.copy(darkScrim = value)
+                        if (dark) it.copy(darkScrim = value)
                         else it.copy(lightScrim = value)
                     }
                 },

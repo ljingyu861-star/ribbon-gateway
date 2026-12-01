@@ -44,6 +44,7 @@ import com.ribbon.gateway.ui.screen.console.ModelsPage
 import com.ribbon.gateway.ui.screen.logs.LogsPage
 import com.ribbon.gateway.ui.screen.settings.MorePage
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
 
