@@ -11,10 +11,10 @@ interface Channel {
     /** 稳定标识。落盘、路由、日志都用它，改了等于换一个渠道。 */
     val id: String
 
-    /** 界面显示名，如「CodeArts」。 */
+    /** 界面显示名。 */
     val displayName: String
 
-    /** 厂商名，如「华为云」。 */
+    /** 厂商名。 */
     val vendor: String
 
     /** 品牌色，0 表示不指定。 */

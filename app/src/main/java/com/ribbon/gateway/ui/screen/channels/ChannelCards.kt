@@ -131,13 +131,6 @@ internal fun ChannelCard(
                     weight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
-                Spacer(Modifier.height(WbTheme.dimens.xxs))
-                ChText(
-                    text = channel.vendor,
-                    style = WbTheme.type.micro,
-                    color = WbTheme.colors.textTertiary,
-                    maxLines = 1,
-                )
             }
             if (stats.creditKnown > 0) {
                 Column(horizontalAlignment = Alignment.End) {

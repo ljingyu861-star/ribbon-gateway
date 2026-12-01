@@ -29,6 +29,7 @@ import com.ribbon.gateway.data.StrategyPrefs
 import com.ribbon.gateway.server.GatewayServer
 import com.ribbon.gateway.ui.core.WbPage
 import com.ribbon.gateway.ui.core.WbTheme
+import com.ribbon.gateway.ui.core.wallpaper.WallpaperStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -54,12 +55,18 @@ class MorePage : WbPage {
                 SettingsSub.Access -> AccessPage(onBack = back)
                 SettingsSub.KeepAlive -> KeepAliveScreen(onBack = back)
                 SettingsSub.DailyLog -> DailyLogPage(onBack = back)
+                SettingsSub.WallpaperLib -> WallpaperLibPage(onBack = back)
+                SettingsSub.CustomWallpaper -> CustomWallpaperPage(onBack = back)
+                SettingsSub.WallpaperAppearance -> WallpaperAppearancePage(onBack = back)
             }
         }
     }
 }
 
-internal enum class SettingsSub { Strategy, Resilience, Access, KeepAlive, DailyLog }
+internal enum class SettingsSub {
+    Strategy, Resilience, Access, KeepAlive, DailyLog,
+    WallpaperLib, CustomWallpaper, WallpaperAppearance,
+}
 
 @Composable
 internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
@@ -165,6 +172,27 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
                 onClick = { onOpen(SettingsSub.Resilience) },
             )
 
+        }
+
+        StSection(title = "外观") {
+            StRow(
+                title = "壁纸库",
+                hint = "选择已导入的壁纸",
+                value = if (WallpaperStore.current(context).isCustom) "自定义" else "默认",
+                onClick = { onOpen(SettingsSub.WallpaperLib) },
+            )
+            StRowGap()
+            StRow(
+                title = "自定义壁纸",
+                hint = "导入图片、GIF 或视频",
+                onClick = { onOpen(SettingsSub.CustomWallpaper) },
+            )
+            StRowGap()
+            StRow(
+                title = "外观与配色",
+                hint = "壁纸取色、表面和明暗遮罩",
+                onClick = { onOpen(SettingsSub.WallpaperAppearance) },
+            )
         }
 
         StNote("设置改动立即生效；端口与局域网开关需要重启网关。")

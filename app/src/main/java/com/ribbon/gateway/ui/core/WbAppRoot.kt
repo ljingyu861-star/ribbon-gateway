@@ -1,5 +1,9 @@
 package com.ribbon.gateway.ui.core
 
+import android.app.Activity
+import android.os.Build
+import android.view.View
+import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
@@ -7,12 +11,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -20,29 +23,29 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.colorResource
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.platform.LocalResources
-import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import com.kyant.backdrop.Backdrop
 import com.ribbon.gateway.ui.compose.GlassBottomBar
+import com.ribbon.gateway.ui.core.wallpaper.WallpaperMedia
+import com.ribbon.gateway.ui.core.wallpaper.WallpaperPreferences
+import com.ribbon.gateway.ui.core.wallpaper.WallpaperStore
+import com.ribbon.gateway.ui.core.wallpaper.wallpaperColors
 import kotlinx.coroutines.launch
 
-/** 页面背景层：卡片等玻璃材质通过它采样下层内容。无页面背景时为 null，组件走降级。 */
+/** 卡片等玻璃材质采样独立的壁纸层。 */
 val LocalGlassBackdrop = androidx.compose.runtime.staticCompositionLocalOf<Backdrop?> { null }
 
 class WbTabItem(
@@ -60,11 +63,44 @@ fun WbAppRoot(
     wallpaper: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     WbTheme(darkTheme = darkTheme) {
-        WbAppScaffold(
-            tabs = tabs,
-            pagerState = pagerState,
-            wallpaper = wallpaper,
-        )
+        val context = LocalContext.current
+        val storeRevision by WallpaperStore.revision.collectAsState()
+        val preferenceRevision by WallpaperPreferences.revision.collectAsState()
+        val selection = remember(context, storeRevision) { WallpaperStore.current(context) }
+        val tone = remember(context, storeRevision) { WallpaperStore.tone(context) }
+        val appearance = remember(context, preferenceRevision) { WallpaperPreferences.read(context) }
+        val base = WbTheme.colors
+        val colors = remember(base, selection, tone, appearance) {
+            if (selection.isCustom) wallpaperColors(
+                if (tone.dark) WbWallpaperDark else WbWallpaperLight,
+                tone,
+                appearance,
+            ) else base
+        }
+        val view = LocalView.current
+        DisposableEffect(view, colors.isDark) {
+            runCatching {
+                val window = (view.context as? Activity)?.window
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    window?.insetsController?.setSystemBarsAppearance(if (colors.isDark) 0 else mask, mask)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    @Suppress("DEPRECATION")
+                    window?.decorView?.systemUiVisibility = if (colors.isDark) {
+                        view.systemUiVisibility and flags.inv()
+                    } else {
+                        view.systemUiVisibility or flags
+                    }
+                }
+            }
+            onDispose { }
+        }
+        CompositionLocalProvider(LocalWbColors provides colors) {
+            WbAppScaffold(tabs, pagerState, wallpaper)
+        }
     }
 }
 
@@ -78,11 +114,8 @@ private fun WbAppScaffold(
     val colors = WbTheme.colors
     val dimens = WbTheme.dimens
     val reduceMotion = WbTheme.reduceMotion
-    val backdrop = rememberLayerBackdrop()
-    // 壁纸独立层：玻璃卡片采样它；backdrop 是整页层，卡片在层内采样会自引用导致渲染栈溢出
     val wallpaperBackdrop = rememberLayerBackdrop()
     val scope = rememberCoroutineScope()
-
     val pageSpec: AnimationSpec<Float> = if (reduceMotion) {
         snap()
     } else {
@@ -91,76 +124,49 @@ private fun WbAppScaffold(
 
     fun goTo(index: Int) {
         scope.launch {
-            if (reduceMotion) {
-                pagerState.scrollToPage(index)
-            } else {
-                pagerState.animateScrollToPage(index, animationSpec = pageSpec)
-            }
+            if (reduceMotion) pagerState.scrollToPage(index)
+            else pagerState.animateScrollToPage(index, animationSpec = pageSpec)
         }
     }
 
-    BackHandler(enabled = pagerState.currentPage != 0) {
-        goTo(0)
-    }
-
-    val pageOffset = {
-        pagerState.currentPage + pagerState.currentPageOffsetFraction
-    }
+    BackHandler(enabled = pagerState.currentPage != 0) { goTo(0) }
+    val pageOffset = { pagerState.currentPage + pagerState.currentPageOffsetFraction }
     val scrolling = pagerState.isScrollInProgress
     val dragPress by animateFloatAsState(
         targetValue = if (scrolling) 1f else 0f,
-        animationSpec = if (scrolling || reduceMotion) {
-            snap()
-        } else {
-            spring(dampingRatio = BarPressDamping, stiffness = BarPressStiffness)
-        },
+        animationSpec = if (scrolling || reduceMotion) snap() else spring(
+            dampingRatio = BarPressDamping,
+            stiffness = BarPressStiffness,
+        ),
         label = "wbBarPress",
     )
 
     WbToastHost {
         Box(Modifier.fillMaxSize()) {
-            // 壁纸画进独立层，玻璃卡片采样 wallpaperBackdrop，不采样包含卡片自己的整页层
             Box(Modifier.fillMaxSize().layerBackdrop(wallpaperBackdrop)) {
-                if (wallpaper != null) {
-                    wallpaper()
-                } else {
-                    Box(Modifier.fillMaxSize().background(colors.bg))
-                }
+                if (wallpaper != null) wallpaper()
+                else Box(Modifier.fillMaxSize().background(colors.bg))
             }
-
             Box(
                 Modifier
                     .fillMaxSize()
-                    .layerBackdrop(backdrop),
+                    .windowInsetsPadding(WindowInsets.statusBars),
             ) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.statusBars)
-                ) {
-                androidx.compose.runtime.CompositionLocalProvider(
-                    LocalGlassBackdrop provides wallpaperBackdrop,
-                ) {
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
-                    beyondViewportPageCount = 1,
-                ) { index ->
-                    val tab = tabs.getOrNull(index) ?: return@HorizontalPager
-                    Box(Modifier.fillMaxSize()) {
-                        WbPageHost(
-                            page = tab.page,
-                            active = pagerState.currentPage == index,
-                        )
+                CompositionLocalProvider(LocalGlassBackdrop provides wallpaperBackdrop) {
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize(),
+                        beyondViewportPageCount = 0,
+                    ) { index ->
+                        val tab = tabs.getOrNull(index) ?: return@HorizontalPager
+                        Box(Modifier.fillMaxSize()) {
+                            WbPageHost(tab.page, active = pagerState.currentPage == index)
+                        }
                     }
                 }
-                }
-                }
             }
-
             GlassBottomBar(
-                // 性能模式（关闭动效）采静态壁纸层：只录一次，不再每帧重录整页
-                pageBackdrop = if (reduceMotion) wallpaperBackdrop else backdrop,
+                pageBackdrop = wallpaperBackdrop,
                 items = tabs.map { it.icon to it.label },
                 selectedIndex = pagerState.currentPage,
                 pageOffset = pageOffset,
@@ -180,88 +186,33 @@ private fun WbAppScaffold(
 }
 
 @Composable
-private fun rememberWallpaperBitmap(): ImageBitmap? {
-    val resources = LocalResources.current
-    val windowInfo = LocalWindowInfo.current
-    val targetW = windowInfo.containerSize.width
-    val targetH = windowInfo.containerSize.height
-
-    return remember(targetW, targetH) {
-        runCatching {
-            val bounds = android.graphics.BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            android.graphics.BitmapFactory.decodeResource(
-                resources, com.ribbon.gateway.R.drawable.bg_hero, bounds)
-
-            var sample = 1
-            if (bounds.outWidth > 0 && bounds.outHeight > 0 && targetW > 0 && targetH > 0) {
-                while (sample < MaxWallpaperSample &&
-                        bounds.outWidth / (sample * 2) >= targetW &&
-                        bounds.outHeight / (sample * 2) >= targetH) {
-                    sample *= 2
-                }
-            }
-
-            val opts = android.graphics.BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
-            }
-            android.graphics.BitmapFactory.decodeResource(
-                resources, com.ribbon.gateway.R.drawable.bg_hero, opts
-            )?.asImageBitmap()
-        }.getOrNull()
-    }
-}
-
-@Composable
 fun WbDefaultWallpaper(modifier: Modifier = Modifier, light: Boolean = false) {
+    val context = LocalContext.current
+    val storeRevision by WallpaperStore.revision.collectAsState()
+    val preferenceRevision by WallpaperPreferences.revision.collectAsState()
+    val selection = remember(context, storeRevision) { WallpaperStore.current(context) }
+    val appearance = remember(context, preferenceRevision) { WallpaperPreferences.read(context) }
     Box(modifier.fillMaxSize()) {
-        if (light) {
-            val lighten = ColorFilter.colorMatrix(
-                ColorMatrix(
-                    floatArrayOf(
-                        0.32f, 0f, 0f, 0f, 168f,
-                        0f, 0.32f, 0f, 0f, 168f,
-                        0f, 0f, 0.32f, 0f, 168f,
-                        0f, 0f, 0f, 1f, 0f,
-                    )
-                )
-            )
-            rememberWallpaperBitmap()?.let { bmp ->
-                Image(
-                    bitmap = bmp,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    colorFilter = lighten,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } ?: Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0xFF0E1216)))
-        } else {
-            rememberWallpaperBitmap()?.let { bmp ->
-                Image(
-                    bitmap = bmp,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } ?: Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0xFF0E1216)))
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to androidx.compose.ui.graphics.Color.Transparent,
-                            0.72f to androidx.compose.ui.graphics.Color.Transparent,
-                            1f to androidx.compose.ui.graphics.Color(0x2E8FA8D0),
-                        ),
+        WallpaperMedia(
+            selection = selection,
+            modifier = Modifier.fillMaxSize(),
+            animate = !WbTheme.reduceMotion,
+        )
+        if (selection.isCustom) {
+            val scrim = if (WbTheme.colors.isDark) appearance.darkScrim else appearance.lightScrim
+            if (scrim > 0f) {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        (if (WbTheme.colors.isDark) Color.Black else Color.White).copy(alpha = scrim),
                     ),
-            )
+                )
+            }
+        } else if (light) {
+            Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.12f)))
         }
     }
 }
 
-private const val MaxWallpaperSample = 4096
 private const val PageSpringDamping = 0.86f
 private const val PageSpringStiffness = Spring.StiffnessMediumLow
 private const val BarPressDamping = 0.9f

@@ -36,7 +36,6 @@ object CookieCredential {
     private val TOKEN_KEYS = mapOf(
         "raccoon" to listOf("xhx_token", "raccoon_token", "access_token"),
         "qwen_office" to listOf("access_token", "qwenwork_token"),
-        "codearts" to listOf("snap_access_token", "access_token"),
     )
 
     /** 各渠道 cookie 所在域（带 scheme）。未列出的按登录页 host 推导。 */
@@ -47,7 +46,6 @@ object CookieCredential {
         "loomy" to "https://loomyad.xunfei.cn",
         "raccoon" to "https://xiaohuanxiong.com",
         "qodercn" to "https://qoder.com.cn",
-        "codearts" to "https://www.huaweicloud.com",
         "minimax" to "https://www.minimaxi.com",
         "dumate" to "https://console.bce.baidu.com",
         "xfyun" to "https://agent.xfyun.cn",

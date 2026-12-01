@@ -604,7 +604,6 @@ private fun labelOf(col: Int, key: String, rows: List<FlowRow>): String = when (
 
 private fun shortProviderName(full: String): String = when {
     full.startsWith("WorkBuddy") -> "WorkBuddy"
-    full.startsWith("CodeArts") -> "CodeArts"
     full.startsWith("Trae", true) -> "TRAE"
     full.startsWith("Loomy") -> "Loomy"
     full.startsWith("MiniMax") -> "MiniMax"

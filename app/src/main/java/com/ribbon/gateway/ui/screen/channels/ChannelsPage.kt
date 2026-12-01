@@ -427,15 +427,6 @@ private fun ChannelListScreen(
             }
         }
 
-        item(key = "footer") {
-            ChText(
-                text = "账号包按渠道自动归档；导入不会覆盖已有账号的开关与优先级。",
-                modifier = Modifier.padding(top = WbTheme.dimens.md),
-                style = WbTheme.type.micro,
-                color = WbTheme.colors.textTertiary,
-                maxLines = 3,
-            )
-        }
     }
 
     importResult?.let { msg ->

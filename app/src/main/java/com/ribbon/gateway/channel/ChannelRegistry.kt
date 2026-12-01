@@ -19,7 +19,6 @@ object ChannelRegistry {
     init {
         // 渠道按字母序排列，方便查找。
         // 加新渠道时插到正确位置，不要追加到末尾。
-        register(com.ribbon.gateway.channel.impl.CodeArtsChannel)
         register(com.ribbon.gateway.channel.impl.LoomyChannel)
         register(com.ribbon.gateway.channel.impl.MiniMaxChannel)
         register(com.ribbon.gateway.channel.impl.AutoClawCNChannel)

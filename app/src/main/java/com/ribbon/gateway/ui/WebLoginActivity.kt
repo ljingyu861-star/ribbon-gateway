@@ -52,9 +52,6 @@ class WebLoginActivity : android.app.Activity() {
         const val EXTRA_COOKIE_EVIDENCE_HOST = "cookie_evidence_host"
         const val EXTRA_CALLER_LISTENS = "caller_listens"
 
-        /** 上游会覆盖 state 的渠道（华为 CAS 系）置 true，见 callbackBindingOk。 */
-        const val EXTRA_STATE_OVERWRITTEN = "state_overwritten_by_upstream"
-
         const val COOKIE_EVIDENCE_PREFIX = "trae-cookie:"
 
         private const val COOKIE_EVIDENCE_MAX_TRIES = 6
@@ -202,7 +199,6 @@ class WebLoginActivity : android.app.Activity() {
             ssoTicketKeys: String = "",
             cookieEvidenceHost: String = "",
             callerListens: Boolean = false,
-            stateOverwrittenByUpstream: Boolean = false,
             pollOnly: Boolean = false,
             onResult: (String?) -> Unit
         ) {
@@ -242,7 +238,6 @@ class WebLoginActivity : android.app.Activity() {
                     .putExtra(EXTRA_SSO_TICKET_KEYS, ssoTicketKeys)
                     .putExtra(EXTRA_COOKIE_EVIDENCE_HOST, cookieEvidenceHost)
                     .putExtra(EXTRA_CALLER_LISTENS, callerListens)
-                    .putExtra(EXTRA_STATE_OVERWRITTEN, stateOverwrittenByUpstream)
                     .putExtra(EXTRA_POLL_ONLY, pollOnly))
             }.onFailure { deliver(null) }
         }
@@ -468,13 +463,6 @@ class WebLoginActivity : android.app.Activity() {
 
     private var expectState = ""
 
-    /**
-     * 上游会覆盖 state 的渠道（华为 CAS 系）置 true。
-     * 见 [callbackBindingOk] 的注释：这类渠道不能按 state 相等判定归属，
-     * 但也不能整个关掉校验，改用 code 归属 + state 包裹两条替代判据。
-     */
-    private var stateOverwrittenByUpstream = false
-
     private var expectTrace = ""
 
     private var mirrorLog = false
@@ -655,31 +643,7 @@ class WebLoginActivity : android.app.Activity() {
             if (expectState.isNotEmpty() || expectTrace.isNotEmpty()) " · 会话绑定已启用" else "")
     }
 
-    /**
-     * 回调归属校验：确认这个 code 是本次登录会话的，而不是本机别的 App 往
-     * 127.0.0.1:<port>/oauth/callback 注入的伪造凭据（会污染账号池）。
-     *
-     * [stateOverwrittenByUpstream]：华为 CAS 会在 `authui/v1/oauth2/authorize`
-     * 这一跳**重新生成 state**，把我们传的 16 字节(32 字符)换成它自己的
-     * 36 字节(72 字符)并原样带到 loopback：
-     *
-     *   portal/authorize            state=32   ← 我们传的
-     *   auth.huaweicloud.com        state=34
-     *   oauth-login1.cloud.huawei   state=32
-     *   id1.cloud.huawei CAS        state=32
-     *   authui/v1/oauth2/authorize  state=72   ← 上游替换点
-     *   127.0.0.1 callback          state=72   ← 原样带回
-     *
-     * 于是 `state == expectState` 必然为 false，登录卡在「正在完成上游跳转」。
-     * 但**不能因此就把校验整个关掉**——那正是伪造注入的入口。
-     *
-     * 这类渠道改用两层替代判据（任一成立即放行）：
-     *   1) code 存在且长度合理（≥16）：上游签发的授权码，伪造者要猜到有效 code
-     *      才能换到票，难度远高于注入任意字符串；
-     *   2) 上游把我们的 state 包进了它自己的 state 里（endsWith/contains 命中）：
-     *      说明这确实是承接我们请求的那条链路。
-     * 两者都不成立时仍拒绝。
-     */
+    /** 回调归属校验：state 或 trace 必须与本次登录会话一致。 */
     private fun callbackBindingOk(uri: android.net.Uri): Boolean {
         if (expectState.isEmpty() && expectTrace.isEmpty()) return true
         val state = runCatching { uri.getQueryParameter("state").orEmpty() }.getOrDefault("")
@@ -689,18 +653,6 @@ class WebLoginActivity : android.app.Activity() {
                 .ifEmpty { uri.getQueryParameter("loginTraceId").orEmpty() }
         }.getOrDefault("")
         if (expectTrace.isNotEmpty() && trace.isNotEmpty() && trace == expectTrace) return true
-        if (!stateOverwrittenByUpstream) return false
-        // 上游会覆盖 state 的渠道：退化为「这是本次链路签发的 code」。
-        if (expectState.isNotEmpty() && state.isNotEmpty() &&
-            (state.contains(expectState) || state.endsWith(expectState))) {
-            appendDiag("CB state 被上游包裹后匹配（length=${state.length}）")
-            return true
-        }
-        val code = runCatching { uri.getQueryParameter("code").orEmpty() }.getOrDefault("")
-        if (code.length >= 16) {
-            appendDiag("CB state 被上游替换，改按 code 归属放行（code长度=${code.length}）")
-            return true
-        }
         return false
     }
 
@@ -858,7 +810,6 @@ class WebLoginActivity : android.app.Activity() {
         desktopUa = extras?.getBooleanExtra(EXTRA_DESKTOP_UA, false) == true
         callerListens = extras?.getBooleanExtra(EXTRA_CALLER_LISTENS, false) == true
         expectState = extras?.getStringExtra(EXTRA_EXPECT_STATE).orEmpty()
-        stateOverwrittenByUpstream = extras?.getBooleanExtra(EXTRA_STATE_OVERWRITTEN, false) ?: false
         expectTrace = extras?.getStringExtra(EXTRA_EXPECT_TRACE).orEmpty()
         mirrorLog = extras?.getBooleanExtra(EXTRA_MIRROR_LOG, false) == true
         ssoHopHost = extras?.getStringExtra(EXTRA_SSO_HOP_HOST).orEmpty()
@@ -1155,7 +1106,6 @@ class WebLoginActivity : android.app.Activity() {
                 startStateProbe()
                 startCookieEvidenceProbe()
                 startCookieLoginProbe()
-                preferSmsLoginTab(url.orEmpty())
             }
 
             override fun onReceivedError(
@@ -1757,26 +1707,6 @@ class WebLoginActivity : android.app.Activity() {
 
     private var loginProbeLeft = 0
 
-    /** 华为云登录页默认密码 tab：自动切到「手机号登录」，用户要的是短信验证。 */
-    private fun preferSmsLoginTab(url: String) {
-        if (!url.contains("auth.huaweicloud.com")) return
-        val js = """
-(function(){
-  var els = document.querySelectorAll('.switch-item-text, [class*=switch-item]');
-  for (var i = 0; i < els.length; i++) {
-    var t = (els[i].textContent || '').trim();
-    if ((t === '手机号登录' || t === 'Mobile Number Login') &&
-        !els[i].className.contains('selectedType')) {
-      els[i].click();
-      return 'switched';
-    }
-  }
-  return 'none';
-})();
-""".trimIndent()
-        runCatching { web.evaluateJavascript(js, null) }
-    }
-
     private fun startLoginProbe() {
         loginProbeLeft = 10
         probeTick()
@@ -2089,12 +2019,6 @@ class WebLoginActivity : android.app.Activity() {
                 "loomyad.xunfei.cn", "www.xunfei.cn", "xunfei.cn",
                 "sso.xfyun.cn", "agent.xfyun.cn", "www.xfyun.cn", "xfyun.cn",
                 "account.xfinfr.com",
-            ),
-            // 华为云：登录在 huaweicloud.com，STS 在 myhuaweicloud.com
-            "huaweicloud.com" to listOf(
-                "www.huaweicloud.com", "auth.huaweicloud.com", "console.huaweicloud.com",
-                "huaweicloud.com", "snap-access.cn-north-4.myhuaweicloud.com",
-                "sts.cn-north-4.myhuaweicloud.com",
             ),
             // 百度：登录在 passport.baidu.com，控制台在 console.bce.baidu.com
             "baidu.com" to listOf(

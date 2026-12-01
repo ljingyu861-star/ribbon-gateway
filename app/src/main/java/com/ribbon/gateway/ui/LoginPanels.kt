@@ -61,8 +61,6 @@ fun BrowserLoginPanel(
     errorText: String = "",
     /** 授权 URL 的 state，WebView 回调归属校验用。 */
     expectState: String = "",
-    /** 上游会重写 state：校验放宽为包含/后缀匹配。 */
-    stateOverwrittenByUpstream: Boolean = false,
     /** true = poll 型：只开网页，禁止 hook/自动点击/头捕获，关页由渠道自己轮询换票。 */
     pollOnly: Boolean = false,
 ) {
@@ -104,7 +102,6 @@ fun BrowserLoginPanel(
                         title = channel.displayName,
                         callbackPrefix = callbackPrefix,
                         expectState = expectState,
-                        stateOverwrittenByUpstream = stateOverwrittenByUpstream,
                         onResult = { result ->
                             if (result != null) {
                                 status = "正在完成登录"

@@ -47,7 +47,6 @@ core/              基础设施
 net/               网络
 ├── Http.kt                OkHttp 单例
 ├── Crypto.kt              SHA256/HMAC/pctEncode
-├── HuaweiSigner.kt        华为云签名
 └── SseParser.kt           SSE 拆帧（全渠道共用）
 
 server/            网关
@@ -84,7 +83,7 @@ ui/                界面
 | 登录方式 | 渠道 |
 |---|---|
 | **SMS** | AutoClaw、Loomy、Raccoon |
-| **OAUTH** | CodeArts、Trae、Dumate、MiniMax、QwenOffice、WorkBuddy、WorkBuddy 国际版 |
+| **OAUTH** | Trae、Dumate、MiniMax、QwenOffice、WorkBuddy、WorkBuddy 国际版 |
 | **COOKIE** | Xfyun（讯飞星辰）、Meoo |
 
 **在册渠道全部有真实登录，没有 BROWSER 兜底。**

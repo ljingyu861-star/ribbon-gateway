@@ -244,7 +244,6 @@ fun StLoginDialog(
                     busy = busy,
                     errorText = finishError,
                     expectState = s.expectState,
-                    stateOverwrittenByUpstream = s.stateOverwrittenByUpstream,
                     // poll 型：面板给「完成登录」按钮与复制链接入口
                     pollOnly = !s.waitForCallback &&
                         com.ribbon.gateway.channel.auth.CookieLoginChannel.of(channel) == null,
