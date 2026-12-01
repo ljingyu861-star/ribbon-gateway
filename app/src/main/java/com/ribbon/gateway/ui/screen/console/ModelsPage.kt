@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import com.ribbon.gateway.channel.Channel
 import com.ribbon.gateway.channel.ChannelErrors
 import com.ribbon.gateway.channel.ChannelRegistry
 import com.ribbon.gateway.store.AccountStore
@@ -571,7 +572,7 @@ private suspend fun probeModels(
 
 /** 单模型探测：返回 true 表示上游确实能返回内容。 */
 private suspend fun probeOne(
-    ch: com.ribbon.gateway.channel.Channel,
+    ch: Channel,
     accounts: List<com.ribbon.gateway.store.Account>,
     modelId: String,
 ): Boolean {
@@ -586,9 +587,13 @@ private suspend fun probeOne(
                     org.json.JSONObject().put("role", "user").put("content", "hi"),
                 ),
             )
-        val result: com.ribbon.gateway.channel.ChatResult? =
-            runCatching { ch.chat(acc, body) }.getOrNull()
-        if (result == null) continue
+        val result: com.ribbon.gateway.channel.ChatResult = try {
+            ch.chat(acc, body)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            continue
+        }
         when (result) {
             is com.ribbon.gateway.channel.ChatResult.Streaming -> {
                 // 读到任意字节即认为模型可正常返回；读不到算失败
