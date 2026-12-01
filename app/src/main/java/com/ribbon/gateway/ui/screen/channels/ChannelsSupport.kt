@@ -681,7 +681,7 @@ internal fun rememberImportLauncher(
     return rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         chToast(context, "正在解析")
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             val r = runCatching {
                 com.ribbon.gateway.data.AccountTransfer.import(context, store, uri)
             }.getOrElse { e ->
@@ -711,7 +711,7 @@ internal fun rememberExportLauncher(
     return rememberLauncherForActivityResult(CreateZipDocumentContract()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         chToast(context, "正在导出")
-        scopeCtx.launch {
+        scopeCtx.launch(Dispatchers.IO) {
             val n = runCatching {
                 val chosen = latestScope()
                 val includeDisabled = chosen == ExportScope.ALL

@@ -166,10 +166,8 @@ object AccountTransfer {
             return ImportResult(0, 0, 0, 0, emptyMap(), "文件里没有账号条目")
         }
 
-        var added = 0
-        var updated = 0
         var failed = 0
-        val channels = mutableMapOf<String, Int>()
+        val pending = LinkedHashMap<String, Account>()
 
         // 拿 pool 做实际写入。AccountStore 只是 UI 兼容层，真正落盘在 AccountPool。
         val app = ctx.applicationContext as? com.ribbon.gateway.RibbonApp
@@ -183,7 +181,6 @@ object AccountTransfer {
                 failed++
                 continue
             }
-            // 坏票（含控制字符）不入池
             val at = cleanImportToken(parsed.accessToken)
             val rt = cleanImportToken(parsed.refreshToken)
             if (at == null || rt == null) {
@@ -191,27 +188,22 @@ object AccountTransfer {
                 continue
             }
             val acc = parsed.copy(accessToken = at, refreshToken = rt)
-            val existing = pool.get(acc.provider, acc.uid)
-            if (existing != null) {
-                // 只在池内最新记录上合并凭据字段；本机开关、优先级与运行态全部保留
-                val merged = pool.update(acc.provider, acc.uid) { cur ->
-                    cur.copy(
-                        nickname = acc.nickname.ifEmpty { cur.nickname },
-                        accessToken = acc.accessToken,
-                        refreshToken = acc.refreshToken,
-                        expiresAtMs = acc.expiresAtMs,
-                        issuedAtMs = acc.issuedAtMs,
-                        refreshExpiresAtMs = acc.refreshExpiresAtMs,
-                        enterpriseId = acc.enterpriseId.ifEmpty { cur.enterpriseId },
-                        extra = if (acc.extra.length() > 0) acc.extra else cur.extra,
-                    )
-                }
-                if (merged != null) updated++ else failed++
-            } else {
-                pool.put(acc)
-                added++
-            }
-            channels[acc.provider] = (channels[acc.provider] ?: 0) + 1
+            pending[acc.provider + "/" + acc.uid] = acc
+        }
+        val added = pending.values.count { pool.get(it.provider, it.uid) == null }
+        val updated = pending.size - added
+        val channels = pending.values.groupingBy { it.provider }.eachCount()
+        pool.putAll(pending.values.toList()) { cur, acc ->
+            cur.copy(
+                nickname = acc.nickname.ifEmpty { cur.nickname },
+                accessToken = acc.accessToken,
+                refreshToken = acc.refreshToken,
+                expiresAtMs = acc.expiresAtMs,
+                issuedAtMs = acc.issuedAtMs,
+                refreshExpiresAtMs = acc.refreshExpiresAtMs,
+                enterpriseId = acc.enterpriseId.ifEmpty { cur.enterpriseId },
+                extra = if (acc.extra.length() > 0) acc.extra else cur.extra,
+            )
         }
 
         // 导入的号统一挂上自动续期调度，并把 knownModels 灌进模型目录供裸名路由。

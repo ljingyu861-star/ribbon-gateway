@@ -143,6 +143,23 @@ class AccountPool(private val file: File) {
         return updated
     }
 
+    /** 批量导入：逐键原子合并，但只重建一次快照、落盘一次。 */
+    fun putAll(
+        batch: List<Account>,
+        merge: (existing: Account, incoming: Account) -> Account = { _, incoming -> incoming },
+    ) {
+        if (batch.isEmpty()) return
+        synchronized(saveLock) {
+            for (incoming in batch) {
+                accounts.compute(keyOf(incoming.provider, incoming.uid)) { _, existing ->
+                    if (existing == null) incoming else merge(existing, incoming)
+                }
+            }
+            rebuildSnapshots()
+            save()
+        }
+    }
+
     /** 删除账号。 */
     fun remove(provider: String, uid: String) {
         accounts.remove(keyOf(provider, uid))
