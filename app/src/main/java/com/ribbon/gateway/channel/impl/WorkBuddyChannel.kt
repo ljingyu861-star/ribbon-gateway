@@ -478,8 +478,10 @@ open class WorkBuddyBase(
         for ((mid, rate) in modelRates) {
             if (hiddenModel(mid, null)) continue
             ids.add(mid)
-            meta.putIfAbsent(mid, JSONObject().put("id", mid)
-                .put("name", prettyModelName(mid)).put("credits", rate))
+            if (rate.isNotEmpty()) {
+                meta.putIfAbsent(mid, JSONObject().put("id", mid)
+                    .put("name", prettyModelName(mid)).put("credits", rate))
+            }
         }
         if (meta.isNotEmpty()) {
             com.ribbon.gateway.data.ModelCatalog.put(
@@ -942,16 +944,7 @@ object WorkBuddyIntlChannel : WorkBuddyBase(
         "hy4", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro",
         "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra",
     ),
-    // 国际站无倍率接口；同 id 按国内站实测倍率展示，未测到的留空不臆造。
-    modelRates = mapOf(
-        "auto" to "x0.15", "fast-model" to "x0.15", "balanced-model" to "x0.50",
-        "hy4std" to "x0.29", "hy4flash" to "x0.03", "hy4flash-free" to "x0.00",
-        "hy4-preview-x" to "x0.29", "glm-5.4" to "x0.69", "glm-5.3" to "x0.69",
-        "glm-5.3-flash" to "x0.08", "glm-5.2" to "x0.79",
-        "deepseek-v4.1-flash" to "x0.11", "kimi-k2.5" to "x0.45",
-        "kimi-k2.8-preview" to "x0.77", "minimax-m3.1-flash" to "x0.08",
-        "space-bunny" to "x0.08", "step-5" to "x0.33",
-    ),
+    // 国际站没有模型清单与倍率接口，倍率不臆造，只由上游返回时展示。
     requireSystemFirst = true,
     refreshLifespanMs = 31_536_000_000L,
     refreshMode = RefreshCapability.RefreshMode.FIXED,
