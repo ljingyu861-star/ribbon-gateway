@@ -43,6 +43,8 @@ open class WorkBuddyBase(
     private val base: String,
     private val modelPaths: List<String>,
     private val extraModelIds: List<String> = emptyList(),
+    /** 国际站没有模型清单接口，用实测可用 id 与已知倍率补齐。 */
+    private val modelRates: Map<String, String> = emptyMap(),
     private val requireSystemFirst: Boolean,
     refreshLifespanMs: Long,
     refreshMode: RefreshCapability.RefreshMode,
@@ -473,6 +475,12 @@ open class WorkBuddyBase(
         for (extra in extraModelIds) {
             if (!hiddenModel(extra, null)) ids.add(extra)
         }
+        for ((mid, rate) in modelRates) {
+            if (hiddenModel(mid, null)) continue
+            ids.add(mid)
+            meta.putIfAbsent(mid, JSONObject().put("id", mid)
+                .put("name", prettyModelName(mid)).put("credits", rate))
+        }
         if (meta.isNotEmpty()) {
             com.ribbon.gateway.data.ModelCatalog.put(
                 com.ribbon.gateway.data.ModelCatalog.beginFetch(id), meta.values.toList())
@@ -519,10 +527,31 @@ open class WorkBuddyBase(
         }
     }
 
+    /** 没有上游显示名时把 id 还原成可读名称。 */
+    private fun prettyModelName(id: String): String {
+        val brands = mapOf("gpt" to "GPT", "glm" to "GLM", "hy4" to "Hy4", "kimi" to "Kimi",
+            "deepseek" to "DeepSeek", "minimax" to "MiniMax", "step" to "Step",
+            "space" to "Space", "auto" to "Auto", "fast" to "Fast", "balanced" to "Balanced")
+        val parts = id.split('-')
+        val sb = StringBuilder()
+        for (p in parts) {
+            val low = p.lowercase()
+            val hit = brands.entries.firstOrNull { low == it.key || low.startsWith(it.key) }
+            val piece = when {
+                hit != null && low == hit.key -> hit.value
+                hit != null -> hit.value + p.substring(hit.key.length)
+                p.contains('.') || p.all { it.isDigit() } -> p
+                else -> p.replaceFirstChar { it.uppercase() }
+            }
+            if (sb.isNotEmpty()) sb.append('-')
+            sb.append(piece)
+        }
+        return sb.toString()
+    }
+
     /** 内部路由名与图像/视频模型不进列表。 */
-    private fun hiddenModel(id: String, m: JSONObject?): Boolean {
-        val low = id.lowercase()
-        if (low in setOf("auto", "default", "deep-model", "nes-gf")) return true
+    private fun hiddenModel(id: String, m: JSONObject?): Boolean {        val low = id.lowercase()
+        if (low in setOf("default", "deep-model", "nes-gf")) return true
         if (listOf("codewise-", "nes-", "completion-").any { low.startsWith(it) }) return true
         if (listOf("image", "video", "seedance").any { low.contains(it) }) return true
         if (m == null) return false
@@ -908,6 +937,20 @@ object WorkBuddyIntlChannel : WorkBuddyBase(
         "hy4flash", "hy4flash-free", "hy4std",
         "deepseek-v4.1-flash", "kimi-k2.5", "kimi-k2.8-preview",
         "minimax-m3.1-flash", "space-bunny",
+        // 用真实国际版账号逐个实测确认存在（含免费号无权限的 GPT 系列）
+        "auto", "default-model", "fast-model", "balanced-model",
+        "hy4", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra",
+    ),
+    // 国际站无倍率接口；同 id 按国内站实测倍率展示，未测到的留空不臆造。
+    modelRates = mapOf(
+        "auto" to "x0.15", "fast-model" to "x0.15", "balanced-model" to "x0.50",
+        "hy4std" to "x0.29", "hy4flash" to "x0.03", "hy4flash-free" to "x0.00",
+        "hy4-preview-x" to "x0.29", "glm-5.4" to "x0.69", "glm-5.3" to "x0.69",
+        "glm-5.3-flash" to "x0.08", "glm-5.2" to "x0.79",
+        "deepseek-v4.1-flash" to "x0.11", "kimi-k2.5" to "x0.45",
+        "kimi-k2.8-preview" to "x0.77", "minimax-m3.1-flash" to "x0.08",
+        "space-bunny" to "x0.08", "step-5" to "x0.33",
     ),
     requireSystemFirst = true,
     refreshLifespanMs = 31_536_000_000L,
