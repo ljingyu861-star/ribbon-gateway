@@ -144,12 +144,14 @@ internal fun ChCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     padding: Dp = WbTheme.dimens.cardPadding,
+    sampleBackdrop: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     com.ribbon.gateway.ui.core.components.WbCard(
         modifier = modifier,
         onClick = onClick,
         contentPadding = padding,
+        sampleBackdrop = sampleBackdrop,
         content = content,
     )
 }

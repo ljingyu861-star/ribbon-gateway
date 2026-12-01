@@ -39,6 +39,8 @@ fun WbCard(
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     material: WbCardMaterial = WbCardMaterial.Translucent,
+    /** 超高卡片关闭背景采样，避免采样纹理超限直接绘制成黑块。 */
+    sampleBackdrop: Boolean = true,
     contentPadding: Dp = WbTheme.dimens.cardPadding,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -51,7 +53,9 @@ fun WbCard(
         WbCardMaterial.Translucent -> colors.cardTranslucent
     }
     GlassSurface(
-        backdrop = com.ribbon.gateway.ui.core.LocalGlassBackdrop.current,
+        backdrop = if (sampleBackdrop) {
+            com.ribbon.gateway.ui.core.LocalGlassBackdrop.current
+        } else null,
         shape = shape,
         tint = fill,
         modifier = modifier.fillMaxWidth(),

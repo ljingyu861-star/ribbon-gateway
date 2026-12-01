@@ -716,7 +716,8 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
 @Composable
 private fun AggregateTaskCard(state: AutomationPageState) {
     val failedCount = state.snapshots.values.count { it.error.isNotEmpty() }
-    ChCard {
+    // 任务行数量不可控，卡片高度会远超背景采样纹理，关闭采样避免整卡绘制成黑块
+    ChCard(sampleBackdrop = false) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 ChText(text = "渠道任务", weight = FontWeight.SemiBold)
@@ -802,7 +803,7 @@ private fun DumateLotteryControls(state: AutomationPageState) {
         onRunFinished = { state.onRunFinished("", it) },
     ) { account -> executeDumateLottery(state, account) }
     var expanded by remember { mutableStateOf(false) }
-    ChCard {
+    ChCard(sampleBackdrop = false) {
         ChText(text = "成长计划抽奖", weight = FontWeight.SemiBold)
         ChText(
             text = "可抽账号 " + drawable.size + " · 剩余次数合计 " + totalRemaining +
@@ -918,6 +919,49 @@ private fun BuddyDestinationControls(state: AutomationPageState) {
                 color = WbTheme.colors.textSecondary,
             )
         } else {
+            // 一键出发：所有空闲账号自动选第一个目的地出发，旅行中/已到达的跳过
+            val idleAccounts = state.accounts.filter { acc ->
+                val st = (state.snapshots[acc.uid]?.extra as? BuddyAccountData)?.status
+                st != null && st.state == "idle" && !st.dailyLimitReached
+            }
+            val firstLocation = data.locations.firstOrNull()
+            val allRun = rememberAutomationTaskRun(
+                "buddy", "travel.depart.all", state.accounts,
+                onRunFinished = { state.onRunFinished("", it) },
+            ) { a ->
+                val ch = ChannelRegistry.byId("buddy") as? WorkBuddyChannel
+                when {
+                    ch == null -> TaskOutcome.Failed("渠道不可用")
+                    else -> {
+                        val st = ch.travelStatus(a)
+                        val target = ch.travelLocations(a).orEmpty().firstOrNull() ?: firstLocation
+                        when {
+                            st == null -> TaskOutcome.Failed(
+                                ch.lastTravelError.ifEmpty { "旅行状态查询失败" })
+                            st.state != "idle" || st.dailyLimitReached -> TaskOutcome.AlreadyDone(
+                                if (st.arrived) "已到达，无需出发" else "已在旅行中")
+                            target == null -> TaskOutcome.Failed("没有可用目的地")
+                            else -> {
+                                val result = ch.travelDepart(a, target.id)
+                                if (result != null) TaskOutcome.Success("已出发前往 " + target.name)
+                                else TaskOutcome.Failed(ch.lastTravelError.ifEmpty { "出发失败" })
+                            }
+                        }
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(WbTheme.dimens.sm)) {
+                ChTextButton(
+                    text = if (allRun.busy) {
+                        "出发中 " + (allRun.progress?.done ?: 0) + "/" + (allRun.progress?.total ?: 0)
+                    } else "一键出发 " + idleAccounts.size + " 个账号",
+                    tone = ChTone.ACCENT,
+                    bold = true,
+                    enabled = idleAccounts.isNotEmpty() && !allRun.busy,
+                    onClick = { allRun.start(idleAccounts) },
+                )
+            }
+            if (allRun.runId != null) AutomationRunDetails(allRun, idleAccounts)
             data.locations.forEach { location ->
                 val run = rememberAutomationTaskRun(
                     "buddy", "travel.depart." + location.id, state.accounts,
