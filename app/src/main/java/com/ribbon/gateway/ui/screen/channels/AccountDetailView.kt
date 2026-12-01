@@ -183,7 +183,10 @@ private fun AccountWorkbench(
     }
     var loginChannel by remember(provider, uid) { mutableStateOf<Channel?>(null) }
 
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = WbTheme.dimens.pageMargin,
@@ -550,6 +553,7 @@ private fun AccountWorkbench(
                 )
             }
         }
+    }
     }
 
     dialog?.let { dlg ->

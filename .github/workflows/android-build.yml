@@ -68,10 +68,41 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
+      - name: Resolve next version
+        id: version
+        env:
+          PUBLISHED_LATEST_URL: https://raw.githubusercontent.com/ljingyu861-star/ribbon-gateway/gh-pages/latest.json
+        run: |
+          VERSION_CODE=1
+          VERSION_NAME=0.1.0
+          if curl --fail --silent --show-error --location --max-time 20 \
+            "$PUBLISHED_LATEST_URL" --output published-latest.json; then
+            read -r VERSION_CODE VERSION_NAME < <(python3 - <<'PY'
+          import json
+          import re
+
+          with open("published-latest.json", encoding="utf-8") as f:
+              latest = json.load(f)
+          code = int(latest.get("versionCode", 0)) + 1
+          name = str(latest.get("versionName", "0.1.0"))
+          match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", name)
+          name = f"{match[1]}.{match[2]}.{int(match[3]) + 1}" if match else f"0.1.{code}"
+          print(code, name)
+          PY
+            )
+          else
+            echo "latest.json 不存在或暂不可读，使用基线版本"
+          fi
+          echo "versionCode=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "versionName=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "构建版本：$VERSION_NAME ($VERSION_CODE)"
+
       - name: Build Debug APK
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace --parallel --build-cache \
+            -PversionCode="${{ steps.version.outputs.versionCode }}" \
+            -PversionName="${{ steps.version.outputs.versionName }}" \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" > build.log 2>&1 || true
           grep -q 'BUILD SUCCESSFUL' build.log || {
             echo "=== 错误摘要 ==="

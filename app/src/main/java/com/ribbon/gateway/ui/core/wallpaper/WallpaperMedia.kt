@@ -10,15 +10,18 @@ import android.view.Surface
 import android.view.TextureView
 import android.widget.ImageView
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -46,9 +49,16 @@ internal fun WallpaperMedia(
         } else when (selection.kind) {
             WallpaperKind.VIDEO -> {
                 DefaultWallpaperImage(Modifier.fillMaxSize())
-                VideoWallpaper(file, animate, Modifier.fillMaxSize())
+                key(file.absolutePath, file.lastModified(), file.length(), animate) {
+                    VideoWallpaper(file, animate, Modifier.fillMaxSize())
+                }
             }
-            WallpaperKind.GIF -> GifWallpaper(file, animate, Modifier.fillMaxSize())
+            WallpaperKind.GIF -> {
+                DefaultWallpaperImage(Modifier.fillMaxSize())
+                key(file.absolutePath, file.lastModified(), file.length(), animate) {
+                    GifWallpaper(file, animate, Modifier.fillMaxSize())
+                }
+            }
             WallpaperKind.IMAGE -> StaticWallpaper(file, Modifier.fillMaxSize())
             WallpaperKind.NONE -> DefaultWallpaperImage(Modifier.fillMaxSize())
         }
@@ -86,23 +96,40 @@ private fun StaticWallpaper(file: java.io.File, modifier: Modifier) {
     val window = LocalWindowInfo.current
     val width = window.containerSize.width
     val height = window.containerSize.height
-    val bitmap by produceState<ImageBitmap?>(null, file.absolutePath, file.lastModified(), width, height) {
-        value = withContext(Dispatchers.IO) {
-            WallpaperStore.preview(
-                context,
-                WallpaperSelection(WallpaperKind.IMAGE, file),
-                maxSize = maxOf(width, height).coerceAtLeast(720),
-            )?.asImageBitmap()
+    val requestKey = file.absolutePath + "@" + file.lastModified()
+    var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var bitmapKey by remember { mutableStateOf<String?>(null) }
+    var loading by remember(requestKey) { mutableStateOf(true) }
+    LaunchedEffect(file.absolutePath, file.lastModified(), file.length(), width, height) {
+        if (bitmapKey != requestKey) {
+            bitmap = null
+            bitmapKey = requestKey
         }
+        loading = true
+        val decoded = runCatching {
+            withContext(Dispatchers.IO) {
+                WallpaperStore.preview(
+                    context,
+                    WallpaperSelection(WallpaperKind.IMAGE, file),
+                    maxSize = maxOf(width, height).coerceAtLeast(720),
+                )?.asImageBitmap()
+            }
+        }.getOrNull()
+        bitmap = decoded
+        bitmapKey = requestKey
+        loading = false
     }
-    bitmap?.let {
-        Image(
-            bitmap = it,
+    val current = bitmap.takeIf { bitmapKey == requestKey }
+    when {
+        current != null -> Image(
+            bitmap = current,
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = modifier,
         )
-    } ?: DefaultWallpaperImage(modifier)
+        loading -> Box(modifier.background(com.ribbon.gateway.ui.core.WbTheme.colors.bg))
+        else -> DefaultWallpaperImage(modifier)
+    }
 }
 
 @Composable
@@ -131,23 +158,26 @@ private fun GifWallpaper(file: java.io.File, animate: Boolean, modifier: Modifie
             updatePlayback()
         },
     )
-    LaunchedEffect(file) {
+    LaunchedEffect(file.absolutePath, file.lastModified(), file.length(), animate) {
         imageView.value?.setImageDrawable(null)
         val decoded = withContext(Dispatchers.IO) {
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val source = ImageDecoder.createSource(file)
-                    ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    fun decode(allocator: Int) = ImageDecoder.decodeDrawable(
+                        ImageDecoder.createSource(file),
+                    ) { decoder, info, _ ->
+                        decoder.allocator = allocator
                         val largest = maxOf(info.size.width, info.size.height)
-                        if (largest > 2560) {
-                            val ratio = 2560f / largest
+                        if (largest > 1280) {
+                            val ratio = 1280f / largest
                             decoder.setTargetSize(
-                                (info.size.width * ratio).toInt(),
-                                (info.size.height * ratio).toInt(),
+                                (info.size.width * ratio).toInt().coerceAtLeast(1),
+                                (info.size.height * ratio).toInt().coerceAtLeast(1),
                             )
                         }
                     }
+                    runCatching { decode(ImageDecoder.ALLOCATOR_HARDWARE) }
+                        .getOrElse { decode(ImageDecoder.ALLOCATOR_SOFTWARE) }
                 } else {
                     WallpaperStore.preview(context, WallpaperSelection(WallpaperKind.GIF, file))
                         ?.let { android.graphics.drawable.BitmapDrawable(context.resources, it) }

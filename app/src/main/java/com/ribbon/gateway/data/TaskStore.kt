@@ -76,6 +76,10 @@ object TaskStore {
     @Volatile
     private var appContext: Context? = null
 
+    /** 损坏内容未留档时阻止覆盖原偏好。 */
+    @Volatile
+    private var writeBlocked = false
+
     /** 加载结果，并把上次进程里未完成的账号标为中断。 */
     fun attach(context: Context) {
         synchronized(lock) {
@@ -104,7 +108,9 @@ object TaskStore {
             checkAttached()
             var changed = false
             for (result in results) {
-                records[keyOf(result.provider, result.uid, result.kind)] = result
+                val key = keyOf(result.provider, result.uid, result.kind)
+                if (records[key] == result) continue
+                records[key] = result
                 changed = true
             }
             if (changed) persistLocked()
@@ -145,18 +151,27 @@ object TaskStore {
             }
         }.onFailure {
             records.clear()
-            RLog.e("TaskStore", "任务结果读取失败: ${it.message}")
+            val backup = java.io.File(
+                appContext!!.filesDir,
+                "$FILE.corrupt-${System.currentTimeMillis()}.json",
+            )
+            val backedUp = runCatching { backup.writeText(text, Charsets.UTF_8) }.isSuccess
+            if (!backedUp) writeBlocked = true
+            RLog.e("TaskStore", "任务结果读取失败，损坏内容留档=$backedUp: ${it.message}")
         }
     }
 
     private fun persistLocked() {
+        if (writeBlocked) {
+            RLog.e("TaskStore", "损坏任务结果尚未留档，本次保存已跳过")
+            return
+        }
         val arr = JSONArray()
         records.values.forEach { arr.put(it.toJson()) }
-        val ok = appContext!!.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        appContext!!.getSharedPreferences(FILE, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_RESULTS, arr.toString())
-            .commit()
-        if (!ok) RLog.e("TaskStore", "任务结果保存失败")
+            .apply()
     }
 
     private fun checkAttached() {

@@ -257,7 +257,10 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
         }
     }
 
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = WbTheme.dimens.pageMargin,
@@ -575,10 +578,14 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                 } else {
                     ChDivider(Modifier.padding(vertical = WbTheme.dimens.xs))
                     val displayLines = logLines.take(LOG_SHOWN)
+                    val logScrollState = rememberScrollState()
+                    com.ribbon.gateway.ui.core.WbGlassScrollEffects(
+                        scrolling = logScrollState.isScrollInProgress,
+                    ) {
                     Column(
                         Modifier
                             .heightIn(max = WbTheme.dimens.logWindowMaxHeight)
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(logScrollState)
                     ) {
                         for (line in displayLines) {
                             ChText(
@@ -591,6 +598,7 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                                     .padding(vertical = WbTheme.dimens.xxs),
                             )
                         }
+                    }
                     }
                     if (logLines.size > LOG_SHOWN) {
                         ChText(
@@ -613,6 +621,7 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                 maxLines = 2,
             )
         }
+    }
     }
 
     if (clearLogConfirm) {

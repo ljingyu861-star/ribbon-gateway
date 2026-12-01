@@ -172,8 +172,8 @@ internal fun ChannelCard(
             }
             // 熔断标识：熔断器按账号计（key = provider/uid），
             // 渠道卡聚合本渠道所有账号的 OPEN/HALF_OPEN 状态。
-            val now = com.ribbon.gateway.core.TimeSource.millis()
-            val breakerOpen = remember(channel.id, stats.total, now) {
+            val breakerTick = com.ribbon.gateway.core.TimeSource.millis() / 15_000L
+            val breakerOpen = remember(channel.id, stats.total, breakerTick) {
                 com.ribbon.gateway.data.Breakers.default.snapshot().any { (k, st, _) ->
                     st != com.ribbon.gateway.data.BreakerState.CLOSED &&
                         k.startsWith(channel.id + "/")

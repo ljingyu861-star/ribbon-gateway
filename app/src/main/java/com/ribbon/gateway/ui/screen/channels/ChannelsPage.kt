@@ -297,6 +297,7 @@ private fun ChannelListScreen(
     val sortedChannels = remember(channels, channelStats) {
         channels.sortedByDescending { channelStats[it.id]?.creditSum ?: -1.0 }
     }
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -412,6 +413,7 @@ private fun ChannelListScreen(
             }
         }
 
+    }
     }
 
     importResult?.let { msg ->
@@ -587,6 +589,7 @@ private fun ChannelDetailScreen(
 
     val detailState = androidx.compose.foundation.lazy.rememberLazyListState()
 
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = detailState.isScrollInProgress) {
     LazyColumn(
         state = detailState,
         modifier = Modifier.fillMaxSize(),
@@ -919,6 +922,7 @@ private fun ChannelDetailScreen(
                 )
             }
         }
+    }
     }
 
     dialog?.let { d ->

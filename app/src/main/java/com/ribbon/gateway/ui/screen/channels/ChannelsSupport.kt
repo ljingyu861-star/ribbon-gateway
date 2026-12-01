@@ -510,10 +510,11 @@ internal fun rememberNow(intervalMs: Long = 15_000L, active: Boolean = true): Lo
         intervalMs,
         active,
     ) {
-        if (active) value = System.currentTimeMillis()
-        while (true) {
+        if (!active) return@produceState
+        value = System.currentTimeMillis()
+        while (active) {
             delay(intervalMs)
-            if (active) value = System.currentTimeMillis()
+            value = System.currentTimeMillis()
         }
     }
     return now

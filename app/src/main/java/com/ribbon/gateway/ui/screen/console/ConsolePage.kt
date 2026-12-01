@@ -48,14 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.vibrancy
-import com.kyant.backdrop.highlight.Highlight
-import com.kyant.backdrop.shadow.Shadow
+import com.ribbon.gateway.ui.core.WbGlassScrollEffects
 import com.ribbon.gateway.GatewayService
 import com.ribbon.gateway.server.RequestRecord
 import com.ribbon.gateway.channel.ChannelRegistry
@@ -116,7 +109,7 @@ class ConsolePage(
         val context = LocalContext.current
         val tokens = consoleTokens()
         val store = remember { AccountStore.get(context) }
-        val backdrop = rememberLayerBackdrop()
+        val scrollState = rememberScrollState()
         val reduceMotion = WbTheme.reduceMotion
         val offsetPx = with(LocalDensity.current) { tokens.gapSm.toPx() }
 
@@ -127,8 +120,9 @@ class ConsolePage(
         }
 
         val now by produceState(initialValue = System.currentTimeMillis(), visible) {
-            while (true) {
-                if (visible) value = System.currentTimeMillis()
+            if (!visible) return@produceState
+            while (visible) {
+                value = System.currentTimeMillis()
                 delay(15_000L)
             }
         }
@@ -155,11 +149,10 @@ class ConsolePage(
         val localEndpoint = "127.0.0.1:" + port + "/v1"
         // 网卡枚举在 IO 线程做，可见时每 15s 复查一次（切换 WiFi/流量会换地址）。
         val lanIp by produceState(initialValue = "", context, visible) {
-            while (true) {
-                if (visible) {
-                    value = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        com.ribbon.gateway.data.LanAddress.realIp()
-                    }
+            if (!visible) return@produceState
+            while (visible) {
+                value = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.ribbon.gateway.data.LanAddress.realIp()
                 }
                 delay(15_000L)
             }
@@ -242,14 +235,13 @@ class ConsolePage(
         var creditsProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
         Box(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-                CcAmbientBackdrop(tokens)
-            }
+            CcAmbientBackdrop(tokens)
 
+            WbGlassScrollEffects(scrolling = scrollState.isScrollInProgress) {
             Column(
                 Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(
                         start = tokens.pageMargin,
                         end = tokens.pageMargin,
@@ -378,6 +370,7 @@ class ConsolePage(
                             portLabel = currentPortLabel(context),
                             modifier = Modifier.fillMaxWidth(),
                             extra = flowExtra,
+                            active = visible,
                         )
                     }
                 }
@@ -387,6 +380,7 @@ class ConsolePage(
                     Spacer(Modifier.height(tokens.cardGap))
                     RecentCard(tokens, introModifier(7, reduceMotion, offsetPx), recent)
                 }
+            }
             }
         }
 
@@ -962,7 +956,10 @@ private fun GuideClientCard(
             if (modelsExpanded) {
                 // 展开区用限高 LazyColumn：几百个模型时只组合可见行，不整列表全部组合
                 val sorted = remember(modelKeys) { modelKeys.sorted() }
+                val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
                 androidx.compose.foundation.lazy.LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 360.dp),
@@ -973,6 +970,7 @@ private fun GuideClientCard(
                         }
                         GuideModelRow(tokens, key)
                     }
+                }
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.ribbon.gateway.ui.core
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,20 +24,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Outline
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.hypot
 
@@ -82,17 +77,24 @@ private fun SplashForeground(progress: Float, modifier: Modifier) {
     }
     val reveal = (progress / 0.44f).coerceIn(0f, 1f)
     val title = ((progress - 0.46f) / 0.26f).coerceIn(0f, 1f)
-    Box(modifier.background(Color(0xFF071019))) {
-        Box(
-            Modifier.fillMaxSize()
-                .clip(IrisRevealShape(reveal))
-                .graphicsLayer {
-                    alpha = reveal
-                    scaleX = 1.08f - reveal * 0.08f
-                    scaleY = scaleX
-                },
-        ) {
-            WbDefaultWallpaper()
+    Box(modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }) {
+        Canvas(Modifier.fillMaxSize()) {
+            drawRect(Color(0xFF071019))
+            if (reveal >= 1f) {
+                drawRect(Color.Black, blendMode = BlendMode.Clear)
+            } else {
+                val center = Offset(size.width * 0.5f, size.height * 0.46f)
+                val radius = hypot(
+                    maxOf(center.x, size.width - center.x),
+                    maxOf(center.y, size.height - center.y),
+                ) * reveal
+                drawCircle(
+                    color = Color.Black,
+                    radius = radius,
+                    center = center,
+                    blendMode = BlendMode.Clear,
+                )
+            }
         }
         Box(
             Modifier.fillMaxSize().background(
@@ -126,23 +128,5 @@ private fun SplashForeground(progress: Float, modifier: Modifier) {
                 Text("v$version", style = WbTheme.type.caption, color = Color.White.copy(alpha = 0.58f))
             }
         }
-    }
-}
-
-private class IrisRevealShape(private val fraction: Float) : Shape {
-    override fun createOutline(
-        size: Size,
-        layoutDirection: LayoutDirection,
-        density: Density,
-    ): Outline {
-        if (fraction <= 0f) return Outline.Rectangle(Rect.Zero)
-        if (fraction >= 1f) return Outline.Rectangle(Rect(Offset.Zero, size))
-        val center = Offset(size.width * 0.5f, size.height * 0.46f)
-        val radius = hypot(size.width.toDouble(), size.height.toDouble()).toFloat() * 0.5f * fraction
-        return Outline.Generic(
-            Path().apply {
-                addOval(Rect(center, radius.coerceAtLeast(0.01f)))
-            },
-        )
     }
 }

@@ -43,6 +43,51 @@ object AccountTransfer {
                 ?: java.io.IOException("无法打开导出输出流")
     }
 
+    /** 读取 SAF 目标当前长度；provider 不报 statSize 时重读内容计数。 */
+    private fun targetLength(ctx: Context, uri: Uri): Long {
+        val statSize = runCatching {
+            ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        }.getOrDefault(-1L)
+        if (statSize >= 0L) return statSize
+        val input = ctx.contentResolver.openInputStream(uri)
+            ?: throw java.io.IOException("无法打开导出长度校验流")
+        return input.use { source ->
+            val buffer = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val count = source.read(buffer)
+                if (count < 0) break
+                total += count
+            }
+            total
+        }
+    }
+
+    /** 覆盖写入并校验长度；w 回退留下旧尾部时再用 rwt 重写一次。 */
+    private fun writeVerified(ctx: Context, uri: Uri, sourceFile: java.io.File) {
+        val expected = sourceFile.length()
+        openWriteStream(ctx, uri).use { output ->
+            sourceFile.inputStream().use { it.copyTo(output) }
+            output.flush()
+        }
+        if (targetLength(ctx, uri) == expected) return
+
+        val retry = runCatching {
+            val output = ctx.contentResolver.openOutputStream(uri, "rwt")
+                ?: throw java.io.IOException("无法以截断模式重写给定文件")
+            output.use { stream ->
+                sourceFile.inputStream().use { it.copyTo(stream) }
+                stream.flush()
+            }
+            targetLength(ctx, uri)
+        }.getOrElse { error ->
+            throw java.io.IOException("导出长度校验失败，截断重写未完成", error)
+        }
+        if (retry != expected) {
+            throw java.io.IOException("导出长度校验失败：目标 $retry 字节，应为 $expected 字节")
+        }
+    }
+
     /** 导入结果。 */
     data class ImportResult(
         val total: Int,
@@ -183,7 +228,7 @@ object AccountTransfer {
             }
             val at = cleanImportToken(parsed.accessToken)
             val rt = cleanImportToken(parsed.refreshToken)
-            if (at == null || rt == null) {
+            if (at == null || rt == null || (at.isEmpty() && rt.isEmpty())) {
                 failed++
                 continue
             }
@@ -316,19 +361,13 @@ object AccountTransfer {
             } catch (readError: Exception) {
                 throw java.io.IOException("无法备份原导出文件，已停止覆盖", readError)
             }
-            // 拷入目标；失败时恢复原件，不留半截 zip
+            // 拷入目标并核对长度；失败时恢复原件，不留半截 zip 或旧 ZIP 尾部
             try {
-                openWriteStream(ctx, uri).use { output ->
-                    staged.inputStream().use { it.copyTo(output) }
-                    output.flush()
-                }
+                writeVerified(ctx, uri, staged)
             } catch (writeError: Exception) {
                 if (hadOriginal) {
                     val restored = runCatching {
-                        openWriteStream(ctx, uri).use { output ->
-                            backup.inputStream().use { it.copyTo(output) }
-                            output.flush()
-                        }
+                        writeVerified(ctx, uri, backup)
                         true
                     }.getOrDefault(false)
                     if (!restored) {

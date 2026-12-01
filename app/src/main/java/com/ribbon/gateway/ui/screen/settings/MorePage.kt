@@ -101,10 +101,12 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
     }
     val batteryOk = remember(refresh) { ignoringBatteryOptimizations(context) }
 
+    val scrollState = rememberScrollState()
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = scrollState.isScrollInProgress) {
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = WbTheme.dimens.pageMargin),
     ) {
         Spacer(Modifier.height(StSpace.pageTop))
@@ -190,6 +192,7 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
 
         StNote("设置改动立即生效；端口与局域网开关需要重启网关。")
         Spacer(Modifier.height(StSpace.bottomInset))
+    }
     }
 
     StDialogHost(spec = dialog, onDismiss = { dialog = null })

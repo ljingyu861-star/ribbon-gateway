@@ -52,6 +52,13 @@ import kotlinx.coroutines.withContext
 val LocalGlassBackdrop = androidx.compose.runtime.staticCompositionLocalOf<Backdrop?> { null }
 val LocalGlassEffectsEnabled = androidx.compose.runtime.compositionLocalOf { true }
 
+/** 列表滚动期间沿用父级开关，并临时停用液态玻璃重采样。 */
+@Composable
+fun WbGlassScrollEffects(scrolling: Boolean, content: @Composable () -> Unit) {
+    val enabled = LocalGlassEffectsEnabled.current && !scrolling
+    CompositionLocalProvider(LocalGlassEffectsEnabled provides enabled, content = content)
+}
+
 class WbTabItem(
     val icon: ImageVector,
     val label: String,

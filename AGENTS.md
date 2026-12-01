@@ -17,7 +17,7 @@
 
 ### 0.1 登录一律是真登录，不许造假
 
-**要什么**：27 个渠道的 `loginKind` 必须与真源（旧项目或参考项目）的实现一致。
+**要什么**：12 个在册渠道的 `loginKind` 必须与真源（旧项目或参考项目）的实现一致。
 渠道类里必须真的实现对应协议，UI 必须真的调用它。
 
 **为什么**：用户明确说过「登录全是假的，没有一个渠道能登录，别再写假的功能给我了」。
@@ -94,7 +94,7 @@
 
 | 你在做什么 | 必读（按顺序） | 做完的判据 |
 |---|---|---|
-| **还没开工**，手上只有这个仓库 | [README.md](./README.md) → 本文件 → [PROJECT_STATUS.md](./PROJECT_STATUS.md) | 能说清「网关是什么、27 个渠道怎么接、真源在哪」 |
+| **还没开工**，手上只有这个仓库 | [README.md](./README.md) → 本文件 → [PROJECT_STATUS.md](./PROJECT_STATUS.md) | 能说清「网关是什么、12 个渠道怎么接、真源在哪」 |
 | **要加一个新渠道** | `channel/Channel.kt`（三接口）→ `channel/ChannelRegistry.kt` → 任意一个已有渠道的实现 | 渠道出现在 `ChannelsPage` 的列表里，登录入口能点 |
 | **要改某个渠道的登录** | `channel/auth/` 下对应的协议接口 → `ui/LoginDialog.kt` 的分支 → 该渠道文件 | 登录走的是真协议，存的账号有真实 uid / refresh_token |
 | **要改某个渠道的额度/签到** | 该渠道文件的 `credits()` / `checkin()` → `channel/Channel.kt` 的 `Credits` / `CheckinResult` | 返回值字段与真源一致，缺字段不编造 |
@@ -218,7 +218,7 @@ grep -n 'register(' channel/ChannelRegistry.kt
 
 ## 五、渠道怎么复刻
 
-27 个渠道，**每个渠道一个文件**：`channel/impl/XxxChannel.kt`。
+12 个在册渠道，**每个渠道一个文件**：`channel/impl/XxxChannel.kt`。
 
 ### 加渠道的两步
 
@@ -243,10 +243,10 @@ grep -n 'register(' channel/ChannelRegistry.kt
 
 | 文件 | 是什么 | 谁用 |
 |---|---|---|
-| [SmsProtocol.kt](./channel/auth/SmsProtocol.kt) | 发码 + 提交换账号 | AutoClaw、AutoClawCN、Loomy、Raccoon |
-| [OAuthProtocol.kt](./channel/auth/OAuthLoopback.kt) | `start()` 拿授权地址，`complete(payload)` 换票 | Trae、QoderCN、Dumate、MiniMax、QwenOffice、WorkBuddy |
-| [DeviceCodeProtocol.kt](./channel/auth/DeviceCodeProtocol.kt) | 生成码 + 轮询换账号 | MiniMax |
-| [CookieLoginChannel.kt](./channel/auth/CookieCredential.kt) | 从 cookie 换票（定义在 CookieCredential.kt 内） | 登录方式是 COOKIE 的渠道；SMS / OAUTH 渠道也常保留一份作兜底入口 |
+| [SmsProtocol.kt](./channel/auth/SmsProtocol.kt) | 发码 + 提交换账号 | AutoClaw、Loomy |
+| [OAuthProtocol.kt](./channel/auth/OAuthLoopback.kt) | `start()` 拿授权地址，`complete(payload)` 换票 | TRAE、Qoder、Dumate、千问办公、WorkBuddy、WorkBuddy 国际版 |
+| [DeviceCodeProtocol.kt](./channel/auth/DeviceCodeProtocol.kt) | 生成码 + 轮询换账号 | MiniMax Code |
+| [CookieLoginChannel.kt](./channel/auth/CookieCredential.kt) | 从 cookie 换票（定义在 CookieCredential.kt 内） | Raccoon、Xfyun、Meoo 等 COOKIE 渠道 |
 | [OAuthLoopback.kt](./channel/auth/OAuthLoopback.kt) | loopback 端口 / 回调前缀 / 换票通用件 | OAUTH 渠道 |
 | [Pkce.kt](./channel/auth/Pkce.kt) | PKCE 与 base64url 工具 | MiniMax / BrowserLogin |
 | [TraeLogin.kt](./channel/auth/TraeLogin.kt) / [BuddyLogin.kt](./channel/auth/BuddyLogin.kt) / [LoomyLogin.kt](./channel/auth/LoomyLogin.kt) | 渠道专属登录流程 | 对应渠道 |

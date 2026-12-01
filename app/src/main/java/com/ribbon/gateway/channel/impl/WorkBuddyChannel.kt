@@ -321,7 +321,8 @@ open class WorkBuddyBase(
             biz == 11140 -> ErrorKind.PolicyBlocked
             biz == 11128 -> ErrorKind.ClientFingerprint
             biz == 6004 || biz == 14003 -> ErrorKind.ModelRateLimited
-            biz == 11102 -> ErrorKind.ModelGone
+            // 模型存在但当前账号类型无权限：只冷却/剔除该模型，不封禁整号。
+            biz == 11158 || biz == 11102 -> ErrorKind.ModelGone
             biz == 11101 -> ErrorKind.ParamError
             httpCode == 401 -> ErrorKind.AuthInvalid
             httpCode == 403 || httpCode == 429 -> ErrorKind.RateLimited
@@ -483,11 +484,25 @@ open class WorkBuddyBase(
                     .put("name", prettyModelName(mid)).put("credits", rate))
             }
         }
-        if (meta.isNotEmpty()) {
-            com.ribbon.gateway.data.ModelCatalog.put(
-                com.ribbon.gateway.data.ModelCatalog.beginFetch(id), meta.values.toList())
+        // default-model 是国际版唯一自动入口；auto 仅保留为路由别名，不单独展示。
+        if (defaultModel == "default-model") {
+            ids.remove("auto")
+            meta.remove("auto")
         }
-        ids.toList()
+        // ids 与目录写入集合严格一致：agents / extra ids 也必须有目录项。
+        val rows = ids.map { mid ->
+            meta[mid] ?: JSONObject()
+                .put("id", mid)
+                .put("name", prettyModelName(mid))
+        }
+        if (rows.isNotEmpty()) {
+            com.ribbon.gateway.data.ModelCatalog.put(
+                com.ribbon.gateway.data.ModelCatalog.beginFetch(id), rows)
+        }
+        if (defaultModel == "default-model") {
+            com.ribbon.gateway.data.ModelCatalog.removeAlias(id, "auto")
+        }
+        rows.map { it.optString("id") }
     }
 
     /** 模型接口 GET：code=0 取 data，失败返回 null 并记错误。 */

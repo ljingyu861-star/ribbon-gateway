@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
@@ -73,6 +74,14 @@ private val LensStretchSpeed = 600.dp
 private val LensArriveDistance = 4.dp
 private val LensArriveSpeed = 60.dp
 private val LensDragSlop = 7.dp
+
+private data class NavMotorInput(
+    val pageOffset: Float,
+    val pressedIndex: Int?,
+    val dragPosition: Float?,
+    val live: Boolean,
+    val pressing: Boolean,
+)
 
 private class NavLensMotor {
     var posValue by mutableFloatStateOf(0f)
@@ -281,14 +290,14 @@ fun GlassBottomBar(
 
             launch {
                 snapshotFlow {
-                    listOf(
-                        pageOffset(),
-                        pressedIdx.value?.toFloat() ?: -1f,
-                        dragPos.value ?: -1f,
-                        if (live()) 1f else 0f,
-                        if (pressing.value) 1f else 0f,
+                    NavMotorInput(
+                        pageOffset = pageOffset(),
+                        pressedIndex = pressedIdx.value,
+                        dragPosition = dragPos.value,
+                        live = live(),
+                        pressing = pressing.value,
                     )
-                }.collect { motor.wake.trySend(Unit) }
+                }.distinctUntilChanged().collect { motor.wake.trySend(Unit) }
             }
 
             var last = 0L

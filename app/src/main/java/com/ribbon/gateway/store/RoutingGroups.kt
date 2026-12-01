@@ -99,6 +99,10 @@ data class GroupMember(
  */
 class RoutingGroupStore(private val file: File) {
     private val groups = java.util.concurrent.ConcurrentHashMap<String, RoutingGroup>()
+    private val writeLock = Any()
+
+    @Volatile
+    private var writeBlocked = false
 
     init { load() }
 
@@ -111,20 +115,31 @@ class RoutingGroupStore(private val file: File) {
                 groups[g.id] = g
             }
         }.onFailure {
-            com.ribbon.gateway.core.RLog.w("Groups", "路由组加载失败: ${it.message}")
+            groups.clear()
+            val backup = File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}")
+            val backedUp = runCatching {
+                if (!file.renameTo(backup)) file.copyTo(backup, overwrite = false)
+                true
+            }.getOrDefault(false)
+            if (!backedUp) writeBlocked = true
+            com.ribbon.gateway.core.RLog.w(
+                "Groups", "路由组加载失败，损坏原件留档=$backedUp: ${it.message}")
         }
     }
 
-    /** 原子写（tmp + rename，rename 失败回退 copy）；返回是否真实写成功。 */
+    /** 原子写（tmp + rename）；rename 失败保留 tmp，不截断主文件。 */
     private fun save(): Boolean {
+        if (writeBlocked) {
+            com.ribbon.gateway.core.RLog.e("Groups", "损坏原件尚未留档，本次保存已跳过")
+            return false
+        }
         return runCatching {
             val arr = JSONArray()
             groups.values.forEach { arr.put(it.toJson()) }
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeText(arr.toString(2), Charsets.UTF_8)
             if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+                throw java.io.IOException("路由组文件重命名失败，临时文件已保留")
             }
             true
         }.onFailure {
@@ -136,19 +151,19 @@ class RoutingGroupStore(private val file: File) {
     fun find(id: String): RoutingGroup? = groups[id]?.takeIf { it.enabled }
 
     /** 写成功返回 true；失败回滚内存并返回 false。 */
-    fun put(group: RoutingGroup): Boolean {
+    fun put(group: RoutingGroup): Boolean = synchronized(writeLock) {
         val prev = groups.put(group.id, group)
-        if (save()) return true
+        if (save()) return@synchronized true
         if (prev == null) groups.remove(group.id) else groups[group.id] = prev
-        return false
+        false
     }
 
     /** 删除成功返回 true；写盘失败回滚内存。组不存在无需写盘，返回 true。 */
-    fun remove(id: String): Boolean {
-        val prev = groups.remove(id) ?: return true
-        if (save()) return true
+    fun remove(id: String): Boolean = synchronized(writeLock) {
+        val prev = groups.remove(id) ?: return@synchronized true
+        if (save()) return@synchronized true
         groups[id] = prev
-        return false
+        false
     }
 
     companion object {

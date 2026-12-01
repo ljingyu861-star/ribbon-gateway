@@ -67,9 +67,10 @@ class RibbonApp : Application() {
         runCatching {
             for (acc in pool.all()) {
                 if (acc.knownModels.isEmpty()) continue
-                com.ribbon.gateway.data.ModelCatalog.putIds(
-                    com.ribbon.gateway.data.ModelCatalog.beginFetch(acc.provider),
+                com.ribbon.gateway.data.ModelCatalog.mergeIds(
+                    acc.provider,
                     acc.knownModels,
+                    accountUid = acc.uid,
                 )
             }
         }.onFailure { RLog.w("App", "模型目录预热失败: ${it.message}") }

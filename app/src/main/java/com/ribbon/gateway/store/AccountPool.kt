@@ -3,6 +3,9 @@ package com.ribbon.gateway.store
 import com.ribbon.gateway.core.TimeSource
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -18,12 +21,16 @@ class AccountPool(private val file: File) {
     /** 快照重建锁；保证 accounts 变更与不可变快照一致。 */
     private val snapshotLock = Any()
 
-    /** 不可变排序快照；读路径不排序、不清理、不分配列表。 */
+    /** 不可变排序快照；版本未变时读取不重复排序、清理或分配列表。 */
     @Volatile
     private var allSnapshot: List<Account> = emptyList()
 
     @Volatile
     private var providerSnapshot: Map<String, List<Account>> = emptyMap()
+
+    /** 已生成快照对应的数据版本；与 revision 不同则在下一次读取时重建。 */
+    @Volatile
+    private var snapshotRevision: Long = -1L
 
     /** 数据版本，put/remove/update 后递增；路由索引按它失效。 */
     @Volatile
@@ -32,6 +39,13 @@ class AccountPool(private val file: File) {
 
     /** 写盘串行锁：保护 tmp 写入 + rename 整段。 */
     private val saveLock = Any()
+
+    /** 健康状态等高频修改共用的延迟写任务。 */
+    private val saveExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "ribbon-account-save").apply { isDaemon = true }
+    }
+    private val saveScheduleLock = Any()
+    private var scheduledSave: ScheduledFuture<*>? = null
 
     /** 最近一次写盘是否失败。写成功即复位。 */
     @Volatile
@@ -44,12 +58,20 @@ class AccountPool(private val file: File) {
 
     init {
         load()
-        rebuildSnapshots()
+        ensureSnapshots()
     }
 
-    /** 重建排序快照；顺带把过期冷却条目从内存清掉（不触发落盘）。 */
-    private fun rebuildSnapshots() {
+    /** 数据变更只推进版本，排序快照延迟到下一次读取时构建。 */
+    private fun markChanged() {
+        synchronized(snapshotLock) { revision++ }
+    }
+
+    /** 按需重建排序快照；顺带把过期冷却条目从内存清掉（不触发落盘）。 */
+    private fun ensureSnapshots() {
+        if (snapshotRevision == revision) return
         synchronized(snapshotLock) {
+            val buildingRevision = revision
+            if (snapshotRevision == buildingRevision) return
             val now = TimeSource.millis()
             val sorted = accounts.keys.toList().mapNotNull { key ->
                 var latest: Account? = null
@@ -60,7 +82,7 @@ class AccountPool(private val file: File) {
             }.sortedWith(compareBy({ it.provider }, { it.uid }))
             allSnapshot = sorted
             providerSnapshot = sorted.groupBy { it.provider }
-            revision++
+            snapshotRevision = buildingRevision
         }
     }
 
@@ -94,8 +116,20 @@ class AccountPool(private val file: File) {
         }
     }
 
-    /** 保存到磁盘：串行锁内原子写（tmp + rename）；rename 失败保留 tmp，不 copy 截断主文件。 */
+    /** 合并 500ms 内的高频修改；任务执行时总是序列化最新内存状态。 */
+    private fun scheduleSave() {
+        synchronized(saveScheduleLock) {
+            if (scheduledSave?.isDone == false) return
+            scheduledSave = saveExecutor.schedule({ save() }, SAVE_DELAY_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** 立即保存到磁盘，并取消尚未执行的延迟写；原子写失败时保留 tmp。 */
     fun save() {
+        synchronized(saveScheduleLock) {
+            scheduledSave?.cancel(false)
+            scheduledSave = null
+        }
         synchronized(saveLock) {
             if (writeBlocked) {
                 isDegraded = true
@@ -119,11 +153,16 @@ class AccountPool(private val file: File) {
         }
     }
 
-    /** 添加或更新账号。 */
+    /** 添加或更新账号；compute 与并发 update 形成统一的逐键修改顺序。 */
     fun put(account: Account) {
-        accounts[keyOf(account.provider, account.uid)] = account
-        rebuildSnapshots()
-        save()
+        var changed = false
+        accounts.compute(keyOf(account.provider, account.uid)) { _, current ->
+            if (current == account) current else account.also { changed = true }
+        }
+        if (changed) {
+            markChanged()
+            scheduleSave()
+        }
     }
 
     /**
@@ -137,8 +176,8 @@ class AccountPool(private val file: File) {
             else transform(cur).also { changed = it !== cur }
         }
         if (updated != null && changed) {
-            rebuildSnapshots()
-            save()
+            markChanged()
+            scheduleSave()
         }
         return updated
     }
@@ -155,31 +194,37 @@ class AccountPool(private val file: File) {
                     if (existing == null) incoming else merge(existing, incoming)
                 }
             }
-            rebuildSnapshots()
+            markChanged()
+            ensureSnapshots()
             save()
         }
     }
 
     /** 删除账号。 */
     fun remove(provider: String, uid: String) {
-        accounts.remove(keyOf(provider, uid))
-        rebuildSnapshots()
-        save()
+        accounts.remove(keyOf(provider, uid)) ?: return
+        markChanged()
+        scheduleSave()
     }
 
     /** 查询单个账号。 */
     fun get(provider: String, uid: String): Account? = accounts[keyOf(provider, uid)]
 
     /** 按渠道列出账号，直接读不可变排序快照。 */
-    fun byProvider(provider: String): List<Account> =
-        providerSnapshot[provider] ?: emptyList()
+    fun byProvider(provider: String): List<Account> {
+        ensureSnapshots()
+        return providerSnapshot[provider] ?: emptyList()
+    }
 
     /** 列出所有账号，直接读不可变排序快照。 */
-    fun all(): List<Account> = allSnapshot
+    fun all(): List<Account> {
+        ensureSnapshots()
+        return allSnapshot
+    }
 
     /** 列出可用账号（凭据有效 + 启用），不重复排序。 */
     fun usable(nowMs: Long = TimeSource.millis()): List<Account> =
-        allSnapshot.filter { it.isUsable(nowMs) }
+        all().filter { it.isUsable(nowMs) }
 
     /**
      * 凭据是否可用于发请求（只判凭据，不判 enabled/风控/限流）。
@@ -196,6 +241,8 @@ class AccountPool(private val file: File) {
     private fun keyOf(provider: String, uid: String): String = "$provider/$uid"
 
     companion object {
+        private const val SAVE_DELAY_MS = 500L
+
         /** 在 filesDir 下创建账号池。 */
         fun create(dir: File): AccountPool = AccountPool(File(dir, "accounts.json"))
     }

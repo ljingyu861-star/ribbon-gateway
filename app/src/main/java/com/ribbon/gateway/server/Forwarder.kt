@@ -6,6 +6,7 @@ import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.SseParser
+import kotlinx.coroutines.ensureActive
 import com.ribbon.gateway.store.Account
 import java.io.BufferedOutputStream
 import org.json.JSONArray
@@ -16,6 +17,27 @@ import org.json.JSONObject
  * 提取 usage 计数随结果回传；失败返回结构化结果，错误响应由调用方写。
  */
 class Forwarder {
+
+    /** 非流式聚合上限：整段 JSON 与 SSE 聚合正文共用 32MB，超出即中止防 OOM。 */
+    private val maxAggregateBytes = 32L * 1024L * 1024L
+
+    /** 上游响应超过聚合上限。 */
+    private class ResponseTooLarge : java.io.IOException("上游响应超过大小上限")
+
+    /** 有界读取：累计超过 [maxBytes] 立即抛 [ResponseTooLarge]，由调用方关流中止。 */
+    private fun readBounded(stream: java.io.InputStream, maxBytes: Long): ByteArray {
+        val sink = java.io.ByteArrayOutputStream(16 * 1024)
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            total += n.toLong()
+            if (total > maxBytes) throw ResponseTooLarge()
+            sink.write(buf, 0, n)
+        }
+        return sink.toByteArray()
+    }
 
     /** 首帧超时看门狗：到期主动关流，解除底层阻塞读取。 */
     private val timeoutScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
@@ -99,7 +121,13 @@ class Forwarder {
             }
         } else null
         if (errObj == null && errorCode == null && bizCode == null) return null
-        val kind = ErrorClassifier.classify(200, raw)
+        // Qoder 10605 = 上游排队：必须保留 Queued 分类，对外 429 而不是 200
+        val qoderQueued = bizCode == 10605 ||
+            (errObj?.opt("code") as? Number)?.toInt() == 10605 ||
+            errObj?.optString("code")?.trim() == "10605" ||
+            errorCode == "10605"
+        val kind = if (qoderQueued) com.ribbon.gateway.channel.ErrorKind.Queued
+            else ErrorClassifier.classify(200, raw)
         val msg = errObj?.optString("message")?.takeIf { it.isNotEmpty() }
             ?: o.optString("error_msg").takeIf { it.isNotEmpty() }
             ?: o.optString("message").takeIf { it.isNotEmpty() }
@@ -159,11 +187,15 @@ class Forwarder {
                     val text = try {
                         if (wantStream && firstFrameTimeoutMs > 0L) {
                             kotlinx.coroutines.withTimeoutOrNull(left.coerceAtLeast(1L)) {
-                                result.stream.readBytes().toString(Charsets.UTF_8)
+                                readBounded(result.stream, maxAggregateBytes).toString(Charsets.UTF_8)
                             }
                         } else {
-                            result.stream.readBytes().toString(Charsets.UTF_8)
+                            readBounded(result.stream, maxAggregateBytes).toString(Charsets.UTF_8)
                         }
+                    } catch (e: ResponseTooLarge) {
+                        runCatching { result.stream.close() }
+                        RLog.w("Forwarder", "上游非流式响应超过 32MB 上限，已中止")
+                        return ForwardOutcome(false, 502, reason = "上游响应超过大小上限（32MB），已中止")
                     } catch (e: Exception) {
                         runCatching { result.stream.close() }
                         if (wantStream && firstFrameTimeoutMs > 0L &&
@@ -192,7 +224,19 @@ class Forwarder {
                     }
                     val usage = parsed.optJSONObject("usage")?.let { Usage.from(it) }
                     try {
-                        writeJsonResponse(out, text)
+                        if (wantStream) {
+                            // 客户端要 SSE 但上游回普通 JSON：转成标准 chunk + [DONE]
+                            val head = ("HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: text/event-stream; charset=utf-8\r\n" +
+                                "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+                                .toByteArray(Charsets.US_ASCII)
+                            out.write(head)
+                            out.write(toSseFrame(completionToStreamChunk(parsed).toString()))
+                            out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        } else {
+                            writeJsonResponse(out, text)
+                        }
                     } catch (io: java.io.IOException) {
                         RLog.w("Forwarder", "客户端断开，停止转发")
                         return clientAbortOutcome(usage)
@@ -217,8 +261,12 @@ class Forwarder {
 
                 // 逐帧转发；带 usage 的帧顺手提取 token 计数。
                 // 首帧前先判错：还没写响应头时错误可换号重试；写出后只能透传并标失败。
+                // 活动时间在 parser 之前声明：注释/空行心跳也刷新，长思考不被 idle 误杀。
+                val lastActivity = java.util.concurrent.atomic.AtomicLong(TimeSource.millis())
                 val parser = SseParser()
-                val events = parser.parse(result.stream).iterator()
+                val events = parser.parse(result.stream) {
+                    lastActivity.set(TimeSource.millis())
+                }.iterator()
                 val firstLeft = firstFrameTimeoutMs - (TimeSource.millis() - startedAt)
                 val firstCloseTask = if (firstFrameTimeoutMs > 0L)
                     scheduleStreamClose(result.stream, firstLeft) else null
@@ -255,12 +303,28 @@ class Forwarder {
                 var failReason = ""
                 var contentAfterError = false
                 var usage: Usage? = null
+                // 首帧后的 idle 看门狗：上游静默超过预算即关流，解除阻塞读；
+                // 客户端断开由写失败分支关流。预算实时读偏好，0 = 关闭看门狗。
+                val idleMs = runCatching {
+                    com.ribbon.gateway.data.StrategyPrefs.requestTimeoutMs
+                }.getOrNull() ?: 120_000L
+                val idleWatchdog = if (idleMs > 0L) timeoutScheduler.scheduleWithFixedDelay(
+                    {
+                        if (TimeSource.millis() - lastActivity.get() > idleMs) {
+                            RLog.w("Forwarder", "上游流静默超过 ${idleMs}ms，主动关流")
+                            runCatching { result.stream.close() }
+                        }
+                    },
+                    idleMs, (idleMs / 2L).coerceAtLeast(1_000L),
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                ) else null
                 try {
                     val eventSequence = sequence {
                         if (firstEvent != null) yield(firstEvent)
                         while (events.hasNext()) yield(events.next())
                     }
                     for (event in eventSequence) {
+                        lastActivity.set(TimeSource.millis())
                         if (event.isDone) {
                             doneSeen = true
                             if (!headWritten) {
@@ -298,7 +362,7 @@ class Forwarder {
                                     out.flush()
                                     headWritten = true
                                 }
-                                out.write("data: ${event.data}\n\n".toByteArray(Charsets.UTF_8))
+                                out.write(toSseFrame(event.data))
                                 out.flush()
                             } catch (io: java.io.IOException) {
                                 RLog.w("Forwarder", "客户端断开，停止转发")
@@ -311,6 +375,7 @@ class Forwarder {
                     RLog.e("Forwarder", "流式转发中断", e)
                     interrupted = true
                 } finally {
+                    idleWatchdog?.cancel(false)
                     runCatching { result.stream.close() }
                 }
                 if (!headWritten) {
@@ -327,24 +392,25 @@ class Forwarder {
                         committed = true, aborted = true,
                     )
                 }
-                // 上游没发 [DONE] 就断流：补一个终止标记，客户端不用干等
-                if (!interrupted && !doneSeen) {
-                    runCatching {
-                        out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
-                        out.flush()
-                    }
+                // 干净 EOF 但没 [DONE] = 上游截断：不补 DONE、不记成功。
+                // 标本地未完成（errorKind=null），committed=true，由调用方只收口不重试。
+                var truncatedReason = ""
+                if (!interrupted && !doneSeen && !clientGone) {
+                    truncatedReason = "上游流截断（未收到 [DONE]）"
+                    RLog.w("Forwarder", truncatedReason)
                 }
                 // 中途错误但后续有正常内容并正常结束：视为恢复，不写账号健康
                 if (doneSeen && contentAfterError) {
                     failKind = null
                     failReason = ""
                 }
-                val ok = !interrupted && failKind == null
+                val ok = !interrupted && failKind == null && truncatedReason.isEmpty()
                 return ForwardOutcome(
                     ok, 200,
                     errorKind = failKind,
                     reason = when {
                         interrupted -> "流式转发中断"
+                        truncatedReason.isNotEmpty() -> truncatedReason
                         failKind != null -> failReason
                         else -> ""
                     },
@@ -373,27 +439,46 @@ class Forwarder {
      * 把上游 SSE 帧聚合成一个 OpenAI chat.completion JSON 写给客户端。
      * content 逐帧拼接，usage 取最后一个带 usage 的帧。
      */
-    private fun aggregate(
+    private suspend fun aggregate(
         result: ChatResult.Streaming,
         body: JSONObject,
         out: BufferedOutputStream,
     ): ForwardOutcome {
         val parser = SseParser()
-        val content = StringBuilder()
-        val reasoning = StringBuilder()
-        // tool_calls 增量按 index 合并：id/name 取首个非空，arguments 逐段拼接。
-        val toolIds = LinkedHashMap<Int, String>()
-        val toolNames = LinkedHashMap<Int, String>()
-        val toolArgs = LinkedHashMap<Int, StringBuilder>()
+        // 每个 choice 独立聚合；工具调用按 (choiceIndex, index) 分组，
+        // 同一 index 出现新 id 即开始新调用段，避免拼出非法 JSON。
+        class ToolAcc {
+            var id = ""
+            var name = ""
+            val args = StringBuilder()
+        }
+        class ChoiceAcc {
+            var role = "assistant"
+            val content = StringBuilder()
+            val reasoning = StringBuilder()
+            var finishReason = ""
+            val tools = LinkedHashMap<Int, MutableList<ToolAcc>>()
+        }
+        val choices = LinkedHashMap<Int, ChoiceAcc>()
+        // 聚合字节预算（UTF-8 字节）：content/reasoning/tool arguments 合计超 32MB 即中止
+        var aggregateBytes = 0L
+        fun charge(part: String) {
+            if (part.isNotEmpty()) aggregateBytes += part.toByteArray(Charsets.UTF_8).size.toLong()
+        }
         var id = ""
         var model = body.optString("model")
         var created = 0L
-        var role = "assistant"
-        var finishReason = "stop"
         var usage: JSONObject? = null
+        var doneSeen = false
         try {
             for (event in parser.parse(result.stream)) {
-                if (event.isDone) break
+                // 总时限取消（withTimeoutOrNull）时尽快让出：Job 绑定的关流
+                // 负责解除底层阻塞读；每个事件边界再主动检查取消状态。
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (event.isDone) {
+                    doneSeen = true
+                    break
+                }
                 if (event.isEmpty) continue
                 val frame = runCatching { JSONObject(event.data) }.getOrNull() ?: continue
                 // 流里夹带的错误帧（error / error_code / 非 0 code）按失败返回，
@@ -406,73 +491,113 @@ class Forwarder {
                 frame.optString("model").takeIf { it.isNotEmpty() }?.let { model = it }
                 if (created == 0L) created = frame.optLong("created")
                 frame.optJSONObject("usage")?.let { usage = it }
-                val choice = frame.optJSONArray("choices")?.optJSONObject(0) ?: continue
-                val delta = choice.optJSONObject("delta") ?: choice.optJSONObject("message")
-                if (delta != null) {
-                    delta.optString("role").takeIf { it.isNotEmpty() }?.let { role = it }
-                    content.append(delta.optString("content"))
-                    reasoning.append(delta.optString("reasoning_content"))
-                    delta.optJSONArray("tool_calls")?.let { calls ->
-                        for (i in 0 until calls.length()) {
-                            val tc = calls.optJSONObject(i) ?: continue
-                            val idx = tc.optInt("index", i)
-                            tc.optString("id").takeIf { it.isNotEmpty() }
-                                ?.let { toolIds.putIfAbsent(idx, it) }
-                            val fn = tc.optJSONObject("function")
-                            fn?.optString("name")?.takeIf { it.isNotEmpty() }
-                                ?.let { toolNames.putIfAbsent(idx, it) }
-                            val argPart = fn?.optString("arguments").orEmpty()
-                            if (argPart.isNotEmpty()) {
-                                toolArgs.getOrPut(idx) { StringBuilder() }.append(argPart)
-                            } else {
-                                toolArgs.putIfAbsent(idx, StringBuilder())
+                val frameChoices = frame.optJSONArray("choices")
+                if (frameChoices != null) {
+                    for (ci in 0 until frameChoices.length()) {
+                        val choice = frameChoices.optJSONObject(ci) ?: continue
+                        val choiceIndex = choice.optInt("index", ci)
+                        val acc = choices.getOrPut(choiceIndex) { ChoiceAcc() }
+                        val delta = choice.optJSONObject("delta") ?: choice.optJSONObject("message")
+                        if (delta != null) {
+                            delta.optString("role").takeIf { it.isNotEmpty() }?.let { acc.role = it }
+                            val contentPart = delta.optString("content")
+                            val reasoningPart = delta.optString("reasoning_content")
+                            acc.content.append(contentPart)
+                            acc.reasoning.append(reasoningPart)
+                            charge(contentPart)
+                            charge(reasoningPart)
+
+                            delta.optJSONArray("tool_calls")?.let { calls ->
+                                for (i in 0 until calls.length()) {
+                                    val tc = calls.optJSONObject(i) ?: continue
+                                    val idx = tc.optInt("index", i)
+                                    val segments = acc.tools.getOrPut(idx) { mutableListOf() }
+                                    val newId = tc.optString("id")
+                                    // 新 id = 新调用段；同段只续拼 arguments
+                                    if (segments.isEmpty() ||
+                                        (newId.isNotEmpty() && segments.last().id.isNotEmpty())
+                                    ) {
+                                        segments.add(ToolAcc())
+                                    }
+                                    val seg = segments.last()
+                                    if (newId.isNotEmpty()) seg.id = newId
+                                    val fn = tc.optJSONObject("function")
+                                    fn?.optString("name")?.takeIf { it.isNotEmpty() }
+                                        ?.let { seg.name = it }
+                                    val argPart = fn?.optString("arguments").orEmpty()
+                                    if (argPart.isNotEmpty()) {
+                                        seg.args.append(argPart)
+                                        charge(argPart)
+                                    }
+                                }
                             }
                         }
+                        choice.optString("finish_reason")
+                            .takeIf { it.isNotEmpty() && it != "null" }?.let { acc.finishReason = it }
                     }
                 }
-                choice.optString("finish_reason")
-                    .takeIf { it.isNotEmpty() && it != "null" }?.let { finishReason = it }
+                if (aggregateBytes > maxAggregateBytes) {
+                    RLog.w("Forwarder", "上游 SSE 聚合超过 32MB 上限，已中止")
+                    return ForwardOutcome(false, 502, reason = "上游响应超过大小上限（32MB），已中止")
+                }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取消（总时限/客户端断开）不是账号故障：交给外层 504/中止口径
+            throw e
         } catch (e: Exception) {
             RLog.e("Forwarder", "聚合读取上游流失败", e)
             return ForwardOutcome(false, 502, reason = "读取上游响应失败")
         } finally {
             runCatching { result.stream.close() }
         }
-        if (content.isEmpty() && reasoning.isEmpty() && usage == null && toolArgs.isEmpty()) {
+        // EOF 但没 [DONE] = 截断：不算成功；聚合尚未写客户端，可 failover
+        if (!doneSeen) {
+            return ForwardOutcome(false, 502, reason = "上游流截断（未收到 [DONE]）")
+        }
+        val hasContent = choices.values.any {
+            it.content.isNotEmpty() || it.reasoning.isNotEmpty() || it.tools.isNotEmpty()
+        }
+        if (!hasContent && usage == null) {
             return ForwardOutcome(false, 502, reason = "上游未返回内容")
         }
-        val message = JSONObject().put("role", role)
-        // 有 tool_calls 时 content 按 OpenAI 惯例置 null，无内容时给空串
-        if (toolArgs.isNotEmpty()) {
-            message.put("content", JSONObject.NULL)
-        } else {
-            message.put("content", content.toString())
-        }
-        if (reasoning.isNotEmpty()) message.put("reasoning_content", reasoning.toString())
-        if (toolArgs.isNotEmpty()) {
-            val calls = JSONArray()
-            toolArgs.keys.sorted().forEach { idx ->
-                calls.put(JSONObject()
-                    .put("id", toolIds[idx] ?: ("call_" + idx))
-                    .put("type", "function")
-                    .put("function", JSONObject()
-                        .put("name", toolNames[idx].orEmpty())
-                        .put("arguments", toolArgs[idx]?.toString().orEmpty())))
+        val outChoices = JSONArray()
+        choices.keys.sorted().forEach { choiceIndex ->
+            val acc = choices.getValue(choiceIndex)
+            // content 与 tool_calls 并存，不再互相吞掉
+            val message = JSONObject()
+                .put("role", acc.role)
+                .put("content", acc.content.toString())
+            if (acc.reasoning.isNotEmpty()) {
+                message.put("reasoning_content", acc.reasoning.toString())
             }
-            message.put("tool_calls", calls)
-            // 上游没给 finish_reason 时按工具调用收尾
-            if (finishReason == "stop") finishReason = "tool_calls"
+            var finishReason = acc.finishReason.ifEmpty { "stop" }
+            if (acc.tools.isNotEmpty()) {
+                val calls = JSONArray()
+                acc.tools.keys.sorted().forEach { idx ->
+                    acc.tools.getValue(idx).forEachIndexed { segIdx, seg ->
+                        calls.put(JSONObject()
+                            .put("id", seg.id.ifEmpty { "call_${choiceIndex}_${idx}_$segIdx" })
+                            .put("type", "function")
+                            .put("function", JSONObject()
+                                .put("name", seg.name)
+                                .put("arguments", seg.args.toString())))
+                    }
+                }
+                message.put("tool_calls", calls)
+                // 上游没给 finish_reason 时按工具调用收尾
+                if (acc.finishReason.isEmpty()) finishReason = "tool_calls"
+            }
+            outChoices.put(JSONObject()
+                .put("index", choiceIndex)
+                .put("message", message)
+                .put("finish_reason", finishReason))
         }
         val completion = JSONObject()
             .put("id", id.ifEmpty { "chatcmpl-" + java.util.UUID.randomUUID() })
             .put("object", "chat.completion")
             .put("created", if (created > 0L) created else TimeSource.millis() / 1000)
             .put("model", model)
-            .put("choices", JSONArray().put(
-                JSONObject().put("index", 0).put("message", message)
-                    .put("finish_reason", finishReason)
-            ))
+            .put("choices", outChoices)
         usage?.let { completion.put("usage", it) }
         val u = usage?.let { Usage.from(it) }
         try {
@@ -499,6 +624,29 @@ class Forwarder {
         totalTokens = usage?.total ?: 0L,
         committed = true, aborted = true,
     )
+
+    /** SSE 帧序列化：多行 data 每个物理行都带 `data: ` 前缀。 */
+    private fun toSseFrame(data: String): ByteArray =
+        (data.split('\n').joinToString("") { "data: $it\n" } + "\n")
+            .toByteArray(Charsets.UTF_8)
+
+    /** 普通 chat.completion JSON → chat.completion.chunk（message 改 delta）。 */
+    private fun completionToStreamChunk(o: JSONObject): JSONObject {
+        val chunk = JSONObject(o.toString())
+        chunk.put("object", "chat.completion.chunk")
+        val choices = chunk.optJSONArray("choices")
+        if (choices != null) {
+            for (i in 0 until choices.length()) {
+                val c = choices.optJSONObject(i) ?: continue
+                val msg = c.optJSONObject("message")
+                if (msg != null) {
+                    c.remove("message")
+                    c.put("delta", msg)
+                }
+            }
+        }
+        return chunk
+    }
 
     /** 写一个 200 JSON 响应。 */
     private fun writeJsonResponse(out: BufferedOutputStream, text: String) {

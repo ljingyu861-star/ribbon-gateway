@@ -5,7 +5,7 @@
 ## 规模
 
 - **约 123 个 Kotlin 文件**
-- 渠道注册见 `channel/ChannelRegistry.kt`
+- **12 个在册渠道**，注册见 `channel/ChannelRegistry.kt`（含 WorkBuddy 国际版）
 - 渠道调参模块已整体删除（用户裁决），参数一律裸常量
 
 ## 构建
@@ -65,7 +65,6 @@ store/             存储
 
 data/              数据层
 ├── ModelCatalog.kt        模型目录
-├── ModelProbe*.kt         模型探测
 ├── DailyLogStore.kt       每日统计
 ├── CircuitBreaker.kt      熔断器
 └── ConcurrencyGate.kt     并发限流
@@ -82,9 +81,10 @@ ui/                界面
 
 | 登录方式 | 渠道 |
 |---|---|
-| **SMS** | AutoClaw、Loomy、Raccoon |
-| **OAUTH** | Trae、Dumate、MiniMax、QwenOffice、WorkBuddy、WorkBuddy 国际版 |
-| **COOKIE** | Xfyun（讯飞星辰）、Meoo |
+| **SMS** | AutoClaw、Loomy |
+| **DEVICE_CODE** | MiniMax Code |
+| **OAUTH** | TRAE、Qoder、Dumate 搭子、千问办公、WorkBuddy、WorkBuddy 国际版 |
+| **COOKIE** | Raccoon、Xfyun（讯飞星辰）、Meoo |
 
 **在册渠道全部有真实登录，没有 BROWSER 兜底。**
 

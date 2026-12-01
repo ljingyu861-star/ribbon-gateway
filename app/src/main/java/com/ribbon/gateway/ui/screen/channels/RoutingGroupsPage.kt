@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -45,6 +46,7 @@ import com.ribbon.gateway.store.GroupMember
 import com.ribbon.gateway.data.ModelCatalog
 import com.ribbon.gateway.store.RoutingGroup
 import com.ribbon.gateway.data.RoutingGroups
+import com.ribbon.gateway.ui.core.WbGlassScrollEffects
 import com.ribbon.gateway.ui.core.WbPage
 import com.ribbon.gateway.ui.core.WbTheme
 import kotlinx.coroutines.Dispatchers
@@ -98,8 +100,11 @@ private fun GroupListScreen(
     val context = LocalContext.current
     var creating by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
 
+    WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = WbTheme.dimens.pageMargin,
@@ -197,6 +202,7 @@ private fun GroupListScreen(
             }
         }
     }
+    }
 
     if (creating) {
         ChDialog(
@@ -293,8 +299,11 @@ private fun GroupDetailScreen(
     val currentMembers = group.members.associateBy { it.key }
     // previewed 是模型 key 字符串列表，直接当 map 键
     val ordered = previewed.mapNotNull { currentMembers[it] }
+    val listState = rememberLazyListState()
 
+    WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = WbTheme.dimens.pageMargin,
@@ -499,6 +508,7 @@ private fun GroupDetailScreen(
                 )
             }
         }
+    }
     }
 
     capPicker?.let { picker ->
@@ -983,70 +993,86 @@ private fun AddMembersDialog(
             return@ChDialog
         }
 
-        for (entryOfChannel in channels) {
-            val chName = entryOfChannel.first
-            val models = entryOfChannel.second
-            val provider = providerOf(chName)
-            val isOpen = expandedChannel == chName
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    // 热区≥44dp：heightIn 在 clickable 之前。
-                    .heightIn(min = WbTheme.dimens.touchMin)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { expandedChannel = if (isOpen) null else chName }
-                    .padding(vertical = WbTheme.dimens.sm),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ChChevron(modifier = Modifier.width(WbTheme.dimens.lg), down = isOpen)
-                ChText(
-                    text = chName + " · " + models.size + " 个模型",
-                    modifier = Modifier.weight(1f),
-                    style = WbTheme.type.caption,
-                    color = WbTheme.colors.textSecondary,
-                    maxLines = 1,
-                )
-            }
-            if (isOpen) {
-                for ((model, entry) in models) {
-                    val already = group.members.any {
-                        it.provider == provider && it.model == model
+        val selectedKeys = remember(group.members) {
+            group.members.mapTo(hashSetOf()) { it.key }
+        }
+        val chosenKeys = remember(pending) {
+            pending.mapTo(hashSetOf()) { it.key }
+        }
+        val pickerState = rememberLazyListState()
+        WbGlassScrollEffects(scrolling = pickerState.isScrollInProgress) {
+        LazyColumn(Modifier.fillMaxWidth().height(360.dp), state = pickerState) {
+            channels.forEach { entryOfChannel ->
+                val chName = entryOfChannel.first
+                val models = entryOfChannel.second
+                val provider = providerOf(chName)
+                val isOpen = expandedChannel == chName
+                item(key = "channel:$provider") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = WbTheme.dimens.touchMin)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { expandedChannel = if (isOpen) null else chName }
+                            .padding(vertical = WbTheme.dimens.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ChChevron(modifier = Modifier.width(WbTheme.dimens.lg), down = isOpen)
+                        ChText(
+                            text = chName + " · " + models.size + " 个模型",
+                            modifier = Modifier.weight(1f),
+                            style = WbTheme.type.caption,
+                            color = WbTheme.colors.textSecondary,
+                            maxLines = 1,
+                        )
                     }
-                    val chosen = pending.any { it.provider == provider && it.model == model }
-                    ModelPickRow(
-                        displayName = entry.name,
-                        rawId = model,
-                        rate = rateText(entry),
-                        already = already,
-                        chosen = chosen,
-                        onClick = {
-                            if (!already) {
-                                val m = GroupMember(provider, model, priority = 100, weight = 1)
-                                pending = if (chosen) {
-                                    pending.filterNot { it.provider == provider && it.model == model }
-                                } else {
-                                    pending + m
+                }
+                if (isOpen) {
+                    val entries = models.entries.toList()
+                    items(count = entries.size, key = { "model:$provider/${entries[it].key}" }) { index ->
+                        val (model, entry) = entries[index]
+                        val key = "$provider/$model"
+                        val already = key in selectedKeys
+                        val chosen = key in chosenKeys
+                        ModelPickRow(
+                            displayName = entry.name,
+                            rawId = model,
+                            rate = rateText(entry),
+                            already = already,
+                            chosen = chosen,
+                            onClick = {
+                                if (!already) {
+                                    val member = GroupMember(provider, model, priority = 100, weight = 1)
+                                    pending = if (chosen) {
+                                        pending.filterNot { it.key == key }
+                                    } else {
+                                        pending + member
+                                    }
                                 }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    }
+                }
+            }
+            if (failures.isNotEmpty()) {
+                item(key = "failures") {
+                    Column {
+                        Spacer(Modifier.height(WbTheme.dimens.md))
+                        ChText(
+                            text = "以下渠道没读到模型：" +
+                                    failures.joinToString("；") { it.first + " " + it.second } +
+                                    "\n\n可先在「渠道」页点「刷新」确认账号可用，再回来重试；" +
+                                    "凭据失效的号需要重新登录。",
+                            style = WbTheme.type.micro,
+                            color = WbTheme.colors.warn,
+                            maxLines = 8,
+                        )
+                    }
                 }
             }
         }
-
-        if (failures.isNotEmpty()) {
-            Spacer(Modifier.height(WbTheme.dimens.md))
-            ChText(
-                text = "以下渠道没读到模型：" +
-                        failures.joinToString("；") { it.first + " " + it.second } +
-                        "\n\n可先在「渠道」页点「刷新」确认账号可用，再回来重试；" +
-                        "凭据失效的号需要重新登录。",
-                style = WbTheme.type.micro,
-                color = WbTheme.colors.warn,
-                maxLines = 8,
-            )
         }
     }
 }

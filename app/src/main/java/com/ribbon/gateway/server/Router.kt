@@ -19,6 +19,18 @@ class Router(
     /** 粘性总开关：每次选号读最新值，设置页关掉后立即生效。 */
     private val stickyEnabled: () -> Boolean = { true },
 ) {
+    /** WorkBuddyIntl 的 auto 只是 default-model 的输入别名，所有路由路径统一归一。 */
+    private fun routedModel(provider: String, model: String): String =
+        if (provider == "buddy_intl" && model.equals("auto", ignoreCase = true)) {
+            "default-model"
+        } else model
+
+    /** 返回该账号缓存中的真实 id；国际版 auto 查 default-model。 */
+    private fun cachedModel(account: Account, model: String): String? {
+        val target = routedModel(account.provider, model)
+        return account.knownModels.firstOrNull { it.equals(target, ignoreCase = true) }
+    }
+
     /** 轮询计数器：groupKey → 已发次数。ROUND_ROBIN 用它取模。 */
     private val roundRobinCounters = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
 
@@ -78,7 +90,8 @@ class Router(
             offer(acc.rateLimitedUntilMs)
             if (acc.riskActive(nowMs)) offer(acc.riskClearAt)
             val models = when {
-                group != null -> group.members.filter { it.provider == acc.provider }.map { it.model }
+                group != null -> group.members.filter { it.provider == acc.provider }
+                    .map { cachedModel(acc, it.model) ?: routedModel(it.provider, it.model) }
                 requestedModel.isNotEmpty() -> listOf(requestedModel)
                 else -> emptyList()
             }
@@ -137,19 +150,20 @@ class Router(
         val groupName = if (explicitGroup) raw.removePrefix("group/") else raw
         val group = com.ribbon.gateway.data.RoutingGroups.findAny(groupName)
         if (group != null && group.enabled && group.members.isNotEmpty()) {
-            // 组成员是 provider/model 对，逐个找对应账号
-            val memberKeys = group.members.map { it.key }.toSet()
+            // 组成员是 provider/model 对；国际版 auto 按 default-model 查账号缓存。
             val accounts = pool.usable().filter { acc ->
-                memberKeys.any { k ->
-                    val slash = k.indexOf('/')
-                    if (slash <= 0) return@any false
-                    k.substring(0, slash) == acc.provider &&
-                        acc.knownModels.any { m -> m.equals(k.substring(slash + 1), ignoreCase = true) }
+                group.members.any { member ->
+                    member.provider == acc.provider && cachedModel(acc, member.model) != null
                 }
             }
             // 组内一个号都没有时不退回 provider 解析，报「组内无可用号」。
             // model 兜底取第一个成员；实际发送时按选中账号用 [modelFor] 取对应成员的 model。
-            val fallbackModel = group.members.firstOrNull()?.model.orEmpty()
+            val fallbackMember = group.members.firstOrNull()
+            val fallbackModel = fallbackMember?.let { member ->
+                pool.byProvider(member.provider).asSequence()
+                    .mapNotNull { cachedModel(it, member.model) }
+                    .firstOrNull()
+            } ?: fallbackMember?.let { routedModel(it.provider, it.model) }.orEmpty()
             return Resolution(
                 provider = group.members.firstOrNull()?.provider,
                 model = fallbackModel,
@@ -169,16 +183,25 @@ class Router(
             val model = raw.substring(idx + 1)
             if (ChannelRegistry.byId(provider) != null) {
                 val accounts = pool.byProvider(provider).filter { it.isUsable() }
-                return Resolution(provider, model, accounts)
+                val target = routedModel(provider, model)
+                val actual = accounts.asSequence().mapNotNull { cachedModel(it, target) }
+                    .firstOrNull() ?: target
+                return Resolution(provider, actual, accounts)
             }
         }
 
-        // ② 裸名：查小写模型名索引，多渠道同名时返回全部候选供故障转移
-        val bare = raw.substringAfterLast('/')
-        val hits = candidatesForModel(bare)
+        // ② 裸名：注册 provider 前缀已在上面处理；其它含斜杠 id 整体查索引。
+        val autoAlias = raw.equals("auto", ignoreCase = true)
+        val lookup = if (autoAlias) "default-model" else raw
+        val hits = candidatesForModel(lookup).let { found ->
+            if (autoAlias) found.filter { it.provider == "buddy_intl" } else found
+        }
         if (hits.isNotEmpty()) {
-            // provider 取第一个命中的（候选里可能跨渠道，调用方按 account.provider 区分）
-            return Resolution(hits.first().provider, bare, hits)
+            // 回写 knownModels 中的真实大小写与完整 id，不把用户裸名原样发给上游。
+            val actual = hits.asSequence()
+                .flatMap { it.knownModels.asSequence() }
+                .firstOrNull { it.equals(lookup, ignoreCase = true) } ?: lookup
+            return Resolution(hits.first().provider, actual, hits)
         }
 
         // ③ 找不到
@@ -212,7 +235,12 @@ class Router(
         // 均衡策略中 weight=0 的成员不参与分配；全为 0 时无可用成员
         if (group != null && strategy == com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED) {
             val activeKeys = group.members.filter { it.weight > 0 }
-                .map { it.provider + "/" + it.model.lowercase() }.toSet()
+                .flatMap {
+                    listOf(
+                        it.provider + "/" + it.model.lowercase(),
+                        it.provider + "/" + routedModel(it.provider, it.model).lowercase(),
+                    )
+                }.toSet()
             alive = alive.filter { acc ->
                 acc.knownModels.any { m ->
                     (acc.provider + "/" + m.lowercase()) in activeKeys
@@ -226,8 +254,8 @@ class Router(
                 val targets = when {
                     group != null -> membersByProvider?.get(acc.provider).orEmpty().filter { m ->
                         (strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0) &&
-                            acc.knownModels.any { it.equals(m.model, ignoreCase = true) }
-                    }.map { it.model }
+                            cachedModel(acc, m.model) != null
+                    }.map { cachedModel(acc, it.model) ?: routedModel(it.provider, it.model) }
                     requestedModel.isNotEmpty() -> listOf(requestedModel)
                     else -> acc.knownModels
                 }
@@ -288,14 +316,16 @@ class Router(
         fun eligible(m: com.ribbon.gateway.store.GroupMember): Boolean =
             m.provider == account.provider &&
                 (group.strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0) &&
-                account.knownModels.any { it.equals(m.model, ignoreCase = true) }
+                cachedModel(account, m.model) != null
         val usable = group.members.filter { m ->
-            eligible(m) && !account.modelCooling(m.model, now)
+            eligible(m) && !account.modelCooling(
+                cachedModel(account, m.model) ?: routedModel(m.provider, m.model), now)
         }
         // 全部成员都在冷却时退回优先级最小者，让上游返回真实错误而不是本地空转
         val member = usable.minByOrNull { it.priority }
             ?: group.members.filter { eligible(it) }.minByOrNull { it.priority }
-        return member?.model ?: resolution.model
+        return member?.let { selected -> cachedModel(account, selected.model) }
+            ?: resolution.model
     }
 
     /** 账号的唯一键。与 [com.ribbon.gateway.store.StickySessionStore] 的存储格式一致。 */
@@ -319,7 +349,7 @@ class Router(
             group?.members?.filter { m ->
                 m.provider == acc.provider &&
                     (strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0) &&
-                    acc.knownModels.any { it.equals(m.model, ignoreCase = true) }
+                    cachedModel(acc, m.model) != null
             }?.minByOrNull { it.priority }
         return when (strategy) {
             com.ribbon.gateway.store.RoutingGroup.Strategy.ROUND_ROBIN -> {

@@ -391,8 +391,11 @@ internal fun CcMissingAccountsDialog(
         confirmText = "知道了",
         onConfirm = onDismiss,
     ) {
+        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
         LazyColumn(
-            Modifier.heightIn(
+            state = listState,
+            modifier = Modifier.heightIn(
                 max = with(LocalDensity.current) {
                     LocalWindowInfo.current.containerSize.height.toDp()
                 } * 0.45f,
@@ -427,6 +430,7 @@ internal fun CcMissingAccountsDialog(
                     )
                 }
             }
+        }
         }
     }
 }

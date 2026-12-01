@@ -31,10 +31,12 @@ internal fun StSubScaffold(
     onBack: (() -> Unit)?,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val scrollState = rememberScrollState()
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = scrollState.isScrollInProgress) {
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = WbTheme.dimens.pageMargin),
     ) {
         if (onBack != null) {
@@ -56,6 +58,7 @@ internal fun StSubScaffold(
         content()
 
         Spacer(Modifier.height(StSpace.bottomInset))
+    }
     }
 }
 

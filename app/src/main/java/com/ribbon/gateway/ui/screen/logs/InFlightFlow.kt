@@ -92,6 +92,7 @@ fun InFlightFlowView(
     portLabel: String,
     modifier: Modifier = Modifier,
     extra: Int = 0,
+    active: Boolean = true,
 ) {
     if (rows.isEmpty()) return
     val tokens = logTokens()
@@ -111,8 +112,13 @@ fun InFlightFlowView(
         FlowMetrics.rowH * rowCount + FlowMetrics.labelRoom +
         (if (extra > 0 || failNote.isNotEmpty()) FlowMetrics.noteH else 0.dp)
 
-    // 动画相位（0..1 循环），与 row.phase（请求阶段枚举）无关
-    val animPhase = if (WbTheme.reduceMotion) FLOW_STILL_PHASE else flowPhase()
+    // 动画相位：组合阶段只持有 State，读值移到 draw 阶段；
+    // 隐藏页（active=false）不启动无限动画，回到可见页才重建相位。
+    val animPhase = if (active && !WbTheme.reduceMotion) {
+        flowPhase()
+    } else {
+        remember { androidx.compose.runtime.mutableFloatStateOf(FLOW_STILL_PHASE) }
+    }
 
     val spoken = remember(rows, extra, portLabel) {
         buildString {
@@ -129,16 +135,20 @@ fun InFlightFlowView(
             if (extra > 0) append("，还有 ").append(extra).append(" 条未展开")
         }
     }
+    val textCache = remember { FlowTextCache() }
+    val pathCache = remember { FlowPathCache() }
     Canvas(modifier.fillMaxWidth().height(height).semantics { contentDescription = spoken }) {
         drawFlow(
             topo = topo,
             rows = rows,
             extra = extra,
             portLabel = portLabel,
-            phase = animPhase,
+            phase = animPhase.value,
             measurer = measurer,
             tokens = tokens,
             failNote = failNote,
+            textCache = textCache,
+            pathCache = pathCache,
         )
     }
 }
@@ -148,9 +158,9 @@ private const val PHASE_MS = 2400
 private const val FLOW_STILL_PHASE = 0.42f
 
 @Composable
-private fun flowPhase(): Float {
+private fun flowPhase(): androidx.compose.runtime.State<Float> {
     val transition = rememberInfiniteTransition(label = "inflight")
-    val phase by transition.animateFloat(
+    return transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -159,7 +169,6 @@ private fun flowPhase(): Float {
         ),
         label = "phase",
     )
-    return phase
 }
 
 internal class FlowTopology(
@@ -256,10 +265,112 @@ private fun DrawScope.drawColumnHead(
     edgePad: Float,
     style: TextStyle,
     measurer: TextMeasurer,
+    cache: FlowTextCache,
 ) {
-    val tw = measureWidth(text, style, measurer)
+    val tw = cache.width(text, style, measurer)
     val x = (columnX - tw / 2f).coerceIn(edgePad, (canvasW - tw - edgePad).coerceAtLeast(edgePad))
     drawText(textMeasurer = measurer, text = text, topLeft = Offset(x, y), style = style)
+}
+
+/** 文本测量与裁剪结果按内容/样式/宽度复用，动画帧只读缓存。 */
+private class FlowTextCache {
+    private data class WidthKey(val text: String, val style: TextStyle)
+    private data class FitKey(val text: String, val style: TextStyle, val width: Float)
+    private val widths = LinkedHashMap<WidthKey, Float>()
+    private val fits = LinkedHashMap<FitKey, Pair<String, TextStyle>>()
+
+    fun width(text: String, style: TextStyle, measurer: TextMeasurer): Float {
+        if (text.isEmpty()) return 0f
+        val key = WidthKey(text, style)
+        widths[key]?.let { return it }
+        return measurer.measure(AnnotatedString(text), style, maxLines = 1)
+            .size.width.toFloat().also {
+                if (widths.size >= 256) widths.remove(widths.keys.first())
+                widths[key] = it
+            }
+    }
+
+    fun fit(text: String, style: TextStyle, maxW: Float, measurer: TextMeasurer): Pair<String, TextStyle> {
+        val key = FitKey(text, style, maxW)
+        fits[key]?.let { return it }
+        return fitLabelUncached(text, style, maxW, measurer, this).also {
+            if (fits.size >= 256) fits.remove(fits.keys.first())
+            fits[key] = it
+        }
+    }
+}
+
+private class FlowPathCache {
+    data class Item(
+        val row: FlowRow,
+        val rail: Path,
+        val measure: PathMeasure,
+        val segment: Path,
+        val length: Float,
+    )
+    private var rows: List<FlowRow>? = null
+    private var topology: FlowTopology? = null
+    private var width = 0f
+    private var height = 0f
+    private var items: List<Item> = emptyList()
+
+    fun obtain(
+        rows: List<FlowRow>,
+        topo: FlowTopology,
+        xs: FloatArray,
+        top: Float,
+        colH: Float,
+        portX: Float,
+        portY: Float,
+        canvasWidth: Float,
+        canvasHeight: Float,
+    ): List<Item> {
+        if (this.rows === rows && this.topology === topo && width == canvasWidth && height == canvasHeight) {
+            return items
+        }
+        fun xsIdx(col: Int): Int = if (topo.hasGroups) col else col - 1
+        fun yOf(col: Int, i: Int): Float {
+            val n = when (col) {
+                0 -> topo.groups.size
+                1 -> topo.providers.size
+                2 -> topo.models.size
+                else -> topo.accounts.size
+            }.coerceAtLeast(1)
+            val slot = colH / n
+            return top + slot * i + slot / 2f
+        }
+        val built = ArrayList<Item>(rows.size)
+        rows.forEach { row ->
+            val gi = if (topo.hasGroups) topo.groups.indexOf(row.groupName) else -1
+            val pi = topo.providers.indexOf(row.providerId)
+            val mi = topo.models.indexOf(row.providerId + NUL + row.model)
+            val ai = topo.accounts.indexOf(row.providerId + NUL + row.accountKey)
+            if (pi < 0 || mi < 0 || ai < 0) return@forEach
+            val useGroup = topo.hasGroups && gi >= 0
+            val y1 = yOf(1, pi)
+            val y2 = yOf(2, mi)
+            val y3 = yOf(3, ai)
+            val startX = if (useGroup) xs[xsIdx(0)] else xs[xsIdx(1)]
+            val startY = if (useGroup) yOf(0, gi) else y1
+            val rail = Path()
+            rail.moveTo(startX, startY)
+            if (useGroup) curve(rail, startX, startY, xs[xsIdx(1)], y1)
+            curve(rail, xs[xsIdx(1)], y1, xs[xsIdx(2)], y2)
+            curve(rail, xs[xsIdx(2)], y2, xs[xsIdx(3)], y3)
+            curve(rail, xs[xsIdx(3)], y3, portX, portY)
+            val measure = PathMeasure()
+            measure.setPath(rail, false)
+            if (measure.length > 0f) {
+                built.add(Item(row, rail, measure, Path(), measure.length))
+            }
+        }
+        this.rows = rows
+        this.topology = topo
+        width = canvasWidth
+        height = canvasHeight
+        items = built
+        return built
+    }
 }
 
 private fun DrawScope.drawFlow(
@@ -271,6 +382,8 @@ private fun DrawScope.drawFlow(
     measurer: TextMeasurer,
     tokens: LogTokens,
     failNote: String,
+    textCache: FlowTextCache,
+    pathCache: FlowPathCache,
 ) {
     val w = size.width
     val h = size.height
@@ -287,9 +400,9 @@ private fun DrawScope.drawFlow(
 
     val colCount = if (topo.hasGroups) 4 else 3
     val firstLabel = topo.groups.firstOrNull() ?: topo.providers.firstOrNull().orEmpty()
-    val firstLabelHalf = measureWidth(firstLabel, labelStyle, measurer) / 2f
+    val firstLabelHalf = textCache.width(firstLabel, labelStyle, measurer) / 2f
     val portText = portLabel.ifEmpty { "—" }
-    val portHalf = measureWidth(portText, portStyle, measurer) / 2f
+    val portHalf = textCache.width(portText, portStyle, measurer) / 2f
     val edgeMin = sidePad + nodeR + edgePad
     val firstX = maxOf(edgeMin, firstLabelHalf + edgePad)
     val lastX = (w - maxOf(edgeMin, portHalf + edgePad))
@@ -319,64 +432,36 @@ private fun DrawScope.drawFlow(
     // 于是同一屏出现两个数字：标题说 N 条在途、行里却有几个已标「成功」。
     // 判据复用 isEndedOf（全文件唯一入口），不在这里另写一套。
     val total = rows.count { !isEndedOf(it) } + extra
-    drawRightAligned("$total 条在途", headStyle, w - sidePad, 0f, measurer)
+    drawRightAligned("$total 条在途", headStyle, w - sidePad, 0f, measurer, textCache)
 
     val colHeadY = FlowMetrics.headerH.toPx() + FlowMetrics.colHeadDy.toPx()
     if (topo.hasGroups) {
-        drawColumnHead("路由组", xs[xsIdx(0)], colHeadY, w, edgePad, headStyle, measurer)
+        drawColumnHead("路由组", xs[xsIdx(0)], colHeadY, w, edgePad, headStyle, measurer, textCache)
     }
-    drawColumnHead("渠道", xs[xsIdx(1)], colHeadY, w, edgePad, headStyle, measurer)
-    drawColumnHead("模型", xs[xsIdx(2)], colHeadY, w, edgePad, headStyle, measurer)
-    drawColumnHead("账号", xs[xsIdx(3)], colHeadY, w, edgePad, headStyle, measurer)
+    drawColumnHead("渠道", xs[xsIdx(1)], colHeadY, w, edgePad, headStyle, measurer, textCache)
+    drawColumnHead("模型", xs[xsIdx(2)], colHeadY, w, edgePad, headStyle, measurer, textCache)
+    drawColumnHead("账号", xs[xsIdx(3)], colHeadY, w, edgePad, headStyle, measurer, textCache)
 
     val portY = top + colH / 2f
     val portX = xs.last()
 
-    val rail = Path()
-    val seg = Path()
-    val measure = PathMeasure()
     val glow = HashMap<Long, Float>()
+    val paths = pathCache.obtain(rows, topo, xs, top, colH, portX, portY, w, h)
 
-    rows.forEachIndexed { idx, r ->
-        val gi = if (topo.hasGroups) topo.groups.indexOf(r.groupName) else -1
-        val pi = topo.providers.indexOf(r.providerId)
-        val mi = topo.models.indexOf(r.providerId + NUL + r.model)
-        val ai = topo.accounts.indexOf(r.providerId + NUL + r.accountKey)
-        if (pi < 0 || mi < 0 || ai < 0) return@forEachIndexed
-        val useGroup = topo.hasGroups && gi >= 0
-
-        val y1 = yOf(1, pi)
-        val y2 = yOf(2, mi)
-        val y3 = yOf(3, ai)
-        val startX = if (useGroup) xs[xsIdx(0)] else xs[xsIdx(1)]
-        val startY = if (useGroup) yOf(0, gi) else y1
-
-        rail.reset()
-        rail.moveTo(startX, startY)
-        var px = startX
-        var py = startY
-        if (useGroup) {
-            curve(rail, px, py, xs[xsIdx(1)], y1)
-            px = xs[xsIdx(1)]
-            py = y1
-        }
-        curve(rail, px, py, xs[xsIdx(2)], y2)
-        curve(rail, xs[xsIdx(2)], y2, xs[xsIdx(3)], y3)
-        curve(rail, xs[xsIdx(3)], y3, portX, portY)
-
+    paths.forEachIndexed { idx, item ->
+        val r = item.row
+        val measure = item.measure
+        val len = item.length
         drawPath(
-            path = rail,
+            path = item.rail,
             color = tokens.textTertiary.copy(alpha = FlowAlpha.RAIL),
             style = Stroke(width = FlowMetrics.railW.toPx(), cap = StrokeCap.Round),
         )
 
-        measure.setPath(rail, false)
-        val len = measure.length
-        if (len <= 0f) return@forEachIndexed
-
         val progress = (phase + idx * FlowAlpha.STAGGER) % 1f
         val head = len * progress
         val tail = (head - FlowMetrics.trailLen.toPx()).coerceAtLeast(0f)
+        val seg = item.segment
         seg.reset()
         measure.getSegment(tail, head, seg, true)
         // 着色按结构化结局分派：失败红 / 未完成黄（本侧原因）/ 成功与在途用原色
@@ -401,6 +486,14 @@ private fun DrawScope.drawFlow(
                 style = Stroke(FlowMetrics.ringW.toPx()))
         }
 
+        val gi = if (topo.hasGroups) topo.groups.indexOf(r.groupName) else -1
+        val pi = topo.providers.indexOf(r.providerId)
+        val mi = topo.models.indexOf(r.providerId + NUL + r.model)
+        val ai = topo.accounts.indexOf(r.providerId + NUL + r.accountKey)
+        val useGroup = topo.hasGroups && gi >= 0
+        val y1 = yOf(1, pi)
+        val y2 = yOf(2, mi)
+        val y3 = yOf(3, ai)
         val litR = FlowMetrics.litR.toPx()
         fun light(col: Int, nodeIdx: Int, nx: Float, ny: Float) {
             if (nodeIdx < 0) return
@@ -466,8 +559,8 @@ private fun DrawScope.drawFlow(
             val edgeLimit = minOf(x, w - x) * 2f
             val maxW = (minOf(step, distPrev, distNext, edgeLimit) - FlowMetrics.labelGap.toPx())
                 .coerceAtLeast(FlowMetrics.minLabelW.toPx())
-            val fitted = fitLabel(labelOf(col, key, rows), labelStyle, maxW, measurer)
-            val tw = measureWidth(fitted.first, fitted.second, measurer)
+            val fitted = textCache.fit(labelOf(col, key, rows), labelStyle, maxW, measurer)
+            val tw = textCache.width(fitted.first, fitted.second, measurer)
             val drawX = (x - tw / 2f).coerceIn(edgePad, (w - tw - edgePad).coerceAtLeast(edgePad))
             drawText(
                 text = fitted.first,
@@ -487,7 +580,7 @@ private fun DrawScope.drawFlow(
         style = Stroke(FlowMetrics.portRingW.toPx()),
     )
     run {
-        val pw = measureWidth(portText, portStyle, measurer)
+        val pw = textCache.width(portText, portStyle, measurer)
         val px = (portX - pw / 2f).coerceIn(edgePad, (w - pw - edgePad).coerceAtLeast(edgePad))
         drawText(
             text = portText,
@@ -516,16 +609,17 @@ private fun DrawScope.drawFlow(
     if (failNote.isNotEmpty()) {
         val noteStyle = TextStyle(fontSize = tokens.textMicro, color = tokens.warn)
         val extraW = if (extra > 0) {
-            measureWidth("还有 $extra 条未展开", headStyle, measurer) + FlowMetrics.labelGap.toPx()
+            textCache.width("还有 $extra 条未展开", headStyle, measurer) + FlowMetrics.labelGap.toPx()
         } else 0f
         val maxW = (w - sidePad * 2 - extraW).coerceAtLeast(0f)
-        val (shown, shownStyle) = fitLabel(failNote, noteStyle, maxW, measurer)
+        val (shown, shownStyle) = textCache.fit(failNote, noteStyle, maxW, measurer)
         drawRightAligned(
             text = shown,
             style = shownStyle,
             right = w - sidePad,
             y = h - FlowMetrics.noteH.toPx(),
             measurer = measurer,
+            cache = textCache,
         )
     }
 }
@@ -538,28 +632,25 @@ private fun curve(p: Path, x0: Float, y0: Float, x1: Float, y1: Float) {
     p.cubicTo(x0 + dx, y0, x1 - dx, y1, x1, y1)
 }
 
-private fun measureWidth(text: String, style: TextStyle, measurer: TextMeasurer): Float =
-    if (text.isEmpty()) 0f
-    else measurer.measure(AnnotatedString(text), style, maxLines = 1).size.width.toFloat()
-
-private fun fitLabel(
+private fun fitLabelUncached(
     text: String,
     style: TextStyle,
     maxW: Float,
     measurer: TextMeasurer,
+    cache: FlowTextCache,
 ): Pair<String, TextStyle> {
     if (text.isEmpty()) return text to style
-    if (measureWidth(text, style, measurer) <= maxW) return text to style
+    if (cache.width(text, style, measurer) <= maxW) return text to style
     val base = style.fontSize.value
     var size = base
     while (size > base * FlowAlpha.FONT_SHRINK_MIN) {
         size -= base * FlowAlpha.FONT_SHRINK_STEP
         val smaller = style.copy(fontSize = size.sp)
-        if (measureWidth(text, smaller, measurer) <= maxW) return text to smaller
+        if (cache.width(text, smaller, measurer) <= maxW) return text to smaller
     }
     val tight = style.copy(fontSize = (base * FlowAlpha.FONT_SHRINK_MIN).sp)
     var end = text.length
-    while (end > 1 && measureWidth(text.substring(0, end) + "…", tight, measurer) > maxW) end--
+    while (end > 1 && cache.width(text.substring(0, end) + "…", tight, measurer) > maxW) end--
     return text.substring(0, end) + "…" to tight
 }
 
@@ -569,8 +660,9 @@ private fun DrawScope.drawRightAligned(
     right: Float,
     y: Float,
     measurer: TextMeasurer,
+    cache: FlowTextCache,
 ) {
-    val tw = measureWidth(text, style, measurer)
+    val tw = cache.width(text, style, measurer)
     drawText(
         text = text,
         topLeft = Offset(right - tw, y),

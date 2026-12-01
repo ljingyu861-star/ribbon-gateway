@@ -24,6 +24,7 @@ import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.net.SseParser
 import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -159,6 +160,8 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     .apply { headers.forEach { (k, v) -> addHeader(k, v) } }
                     .post(wire.toRequestBody(JSON_TYPE))
                     .build()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 return@withContext ChatResult.Failed(
                     code = -1, kind = ErrorKind.Unknown,
@@ -168,7 +171,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
             val resp = try {
                 Http.chatClient.newCall(req).executeCancellable()
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("QwenOffice", "请求失败", e)
                 return@withContext ChatResult.Failed(
                     code = -1, kind = ErrorKind.Unknown,
@@ -378,7 +381,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             val msgs = body.optJSONArray("messages")?.toString().orEmpty()
             val tools = body.optJSONArray("tools")?.toString().orEmpty()
             (msgs.length + tools.length) * 1L / 3L + replyTokens
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             0L
         }
         val windows = intArrayOf(200_000, 400_000, 1_000_000)
@@ -433,10 +436,6 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 }
                 val line = transformEvent(ev.data) ?: continue
                 return ("data: " + line + "\n\n").toByteArray(Charsets.UTF_8)
-            }
-            if (!finished) {
-                finished = true
-                return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
             }
             return null
         }
@@ -497,11 +496,15 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
         val ch = choices.optJSONObject(0) ?: return null
         val delta = ch.optJSONObject("delta") ?: JSONObject()
-        val content = delta.optString("content")
-        val finish = ch.optString("finish_reason")
+        val role = delta.opt("role") as? String
+        val content = delta.opt("content") as? String
+        val reasoning = delta.opt("reasoning_content") as? String
+        val finish = ch.opt("finish_reason") as? String
         val toolCalls = delta.optJSONArray("tool_calls")
         val hasTools = toolCalls != null && toolCalls.length() > 0
-        if (content.isEmpty() && finish.isEmpty() && !hasTools) return null
+        if (role.isNullOrEmpty() && content.isNullOrEmpty() && reasoning.isNullOrEmpty() &&
+            finish.isNullOrEmpty() && !hasTools
+        ) return null
 
         val out = JSONObject()
             .put("id", innerObj.optString("id"))
@@ -509,10 +512,12 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             .put("created", innerObj.optLong("created", System.currentTimeMillis() / 1000))
             .put("model", innerObj.optString("model"))
         val newDelta = JSONObject()
-        if (content.isNotEmpty()) newDelta.put("content", content)
+        if (!role.isNullOrEmpty()) newDelta.put("role", role)
+        if (content != null) newDelta.put("content", content)
+        if (reasoning != null) newDelta.put("reasoning_content", reasoning)
         if (hasTools) newDelta.put("tool_calls", toolCalls)
         val newChoice = JSONObject().put("index", 0).put("delta", newDelta)
-        if (finish.isNotEmpty()) newChoice.put("finish_reason", finish)
+        if (!finish.isNullOrEmpty()) newChoice.put("finish_reason", finish)
         out.put("choices", JSONArray().put(newChoice))
         innerObj.optJSONObject("usage")?.let { out.put("usage", it) }
         return out.toString()
@@ -608,7 +613,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             }
             ChannelErrors.clearFor(id, account.uid, ChannelErrors.MODELS)
             list
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("QwenOffice", "模型列表异常", e)
             ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS,
                 e.message ?: "网络错误")
@@ -655,7 +660,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     name = "可用积分", remaining = total, total = total, used = 0.0, unit = "积分")
                 Credits(total = total, unit = "积分", packages = pkgs)
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.w("QwenOffice", "查积分失败: ${e.message}")
             null
         }

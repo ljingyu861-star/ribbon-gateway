@@ -46,6 +46,14 @@ object RLog {
     private var out: java.io.BufferedWriter? = null
     private var bytesWritten = 0L
 
+    /** 单线程串行写盘；调用线程只入队，不阻塞在 I/O。 */
+    private val diskWriter = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "RLog-Writer").apply { isDaemon = true }
+    }
+
+    /** 有界写盘队列：磁盘慢/进程退出时丢弃新条目，不无限膨胀。 */
+    private val diskQueue = java.util.concurrent.ArrayBlockingQueue<Entry>(1024)
+
     /** 单调修订号：缓冲满 500 后条数不再变化，界面靠它感知新日志与清空。 */
     private val revisionCounter = java.util.concurrent.atomic.AtomicLong(0L)
 
@@ -58,20 +66,22 @@ object RLog {
      * 只调一次（App.onCreate）。重复调用会先关掉旧文件。
      */
     fun attach(dir: File, name: String = "ribbon.log") {
-        synchronized(writerLock) {
-            closeLocked()
-            runCatching {
-                dir.mkdirs()
-                file = File(dir, name)
-                // 追加模式：不覆盖旧日志，崩溃前的记录保留
-                out = file!!.outputStream().bufferedWriter(Charsets.UTF_8)
-                bytesWritten = file!!.length()
-            }.onFailure {
-                // 写不了文件不代表整个 App 不能用。
-                // 只留 logcat，不静默吞 —— 这条本身也要能被看到。
-                android.util.Log.w("RLog", "日志文件打开失败: ${it.message}")
-                file = null
-                out = null
+        diskWriter.execute {
+            synchronized(writerLock) {
+                closeLocked()
+                runCatching {
+                    dir.mkdirs()
+                    file = File(dir, name)
+                    // 追加模式：不覆盖旧日志，崩溃前的记录保留
+                    out = file!!.outputStream().bufferedWriter(Charsets.UTF_8)
+                    bytesWritten = file!!.length()
+                }.onFailure {
+                    // 写不了文件不代表整个 App 不能用。
+                    // 只留 logcat，不静默吞 —— 这条本身也要能被看到。
+                    android.util.Log.w("RLog", "日志文件打开失败: ${it.message}")
+                    file = null
+                    out = null
+                }
             }
         }
     }
@@ -127,7 +137,18 @@ object RLog {
     }
 
     private fun appendToFile(entry: Entry) {
-        val line = format(entry.timeMs, entry.level, entry.tag, entry.message) + "\n"
+        // 有界队列：磁盘卡住或退出前积压时丢新条目，调用线程与内存列表不受影响。
+        if (!diskQueue.offer(entry)) {
+            android.util.Log.w("RLog", "日志写盘队列已满，丢弃一条")
+            return
+        }
+        diskWriter.execute {
+            val next = diskQueue.poll() ?: return@execute
+            appendLocked(format(next.timeMs, next.level, next.tag, next.message) + "\n")
+        }
+    }
+
+    private fun appendLocked(line: String) {
         synchronized(writerLock) {
             val w = out ?: return
             runCatching {

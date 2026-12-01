@@ -27,6 +27,7 @@ import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.net.SseParser
 import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -251,7 +252,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     message = "HTTP $code: " + text.take(200),
                     raw = text,
                 )
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("MiniMax", "请求失败", e)
                 ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
             }
@@ -549,13 +550,14 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
 
         private fun nextFrame(): ByteArray? {
-            while (events.hasNext()) {
-                val text = transform(events.next()) ?: continue
+            while (!finished && events.hasNext()) {
+                val event = events.next()
+                if (event.isDone) {
+                    finished = true
+                    return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+                }
+                val text = transform(event) ?: continue
                 return text.toByteArray(Charsets.UTF_8)
-            }
-            if (!finished) {
-                finished = true
-                return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
             }
             return null
         }
@@ -631,13 +633,18 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     }
                     return chunk(JSONObject(), finish, usage)
                 }
-                "message_stop" -> return null
+                "message_stop" -> {
+                    finished = true
+                    return "data: [DONE]\n\n"
+                }
                 "error" -> {
+                    finished = true
                     val err = obj.optJSONObject("error")
                     val upstreamType = err?.optString("type").orEmpty()
                     val code = when (upstreamType) {
                         "invalid_request_error" -> 2013
-                        "authentication_error", "permission_error" -> 401
+                        "authentication_error" -> 401
+                        "permission_error" -> 403
                         "rate_limit_error" -> 429
                         "overloaded_error" -> 503
                         else -> err?.optInt("code", 0) ?: 0
@@ -646,7 +653,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                         .put("choices", JSONArray())
                         .put("error", JSONObject()
                             .put("message", err?.optString("message").orEmpty())
-                            .put("type", "upstream_error")
+                            .put("type", upstreamType.ifEmpty { "upstream_error" })
                             .put("code", code))
                     return "data: $o\n\n"
                 }
@@ -678,7 +685,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     com.ribbon.gateway.data.ModelCatalog.beginFetch(id), models)
             }
             models.map { it.optString("id") }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("MiniMax", "拉取模型列表失败", e)
             emptyList()
         }
@@ -786,7 +793,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 unit = "积分",
                 packages = packages,
             )
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("MiniMax", "查询积分失败", e)
             null
         }
@@ -853,7 +860,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 )
                 else -> CheckinResult.Failed("签到响应缺少有效的 claim_result")
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("MiniMax", "签到失败", e)
             CheckinResult.Failed(e.message ?: "未知错误")
         }
@@ -983,7 +990,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
         val resp = try {
             Http.client.newCall(req).execute()
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw IllegalStateException("设备码申请失败：" + (e.message ?: e.javaClass.simpleName))
         }
         val text = resp.body?.string().orEmpty()
@@ -1037,7 +1044,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
         val resp = try {
             Http.client.newCall(req).execute()
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             return Poll.Fail("网络错误：" + (e.message ?: e.javaClass.simpleName))
         }
         val text = resp.body?.string().orEmpty()

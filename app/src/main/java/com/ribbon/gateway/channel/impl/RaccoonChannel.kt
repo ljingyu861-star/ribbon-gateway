@@ -21,6 +21,7 @@ import com.ribbon.gateway.net.Http
 import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
@@ -166,19 +167,22 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
     }
 
-    /** 新用户一次性任务。 */
-    data class LoginTask(val key: String, val status: String, val points: Int) {
+    /** 新用户任务，领取资格以响应里的 claimable 为准。 */
+    data class LoginTask(
+        val key: String,
+        val status: String,
+        val points: Int,
+        val claimable: Boolean,
+    ) {
         /** 是否已领取。 */
-        val claimed: Boolean get() = status == "completed"
-
-        /** 是否可领取。 */
-        val claimable: Boolean get() = status != "completed" && status != "unknown"
+        val claimed: Boolean get() = status.equals("completed", ignoreCase = true) ||
+            status.equals("claimed", ignoreCase = true)
     }
 
     /**
      * 查询新用户任务状态。
      *
-     * 响应：`{data:{new_user_task_states:[{key,status}],invite:{...}}}`
+     * 响应：`{data:{new_user_task_states:[{key,status,claimable}],invite:{...}}}`
      */
     suspend fun fetchLoginTasks(account: Account): List<LoginTask>? =
         withContext(Dispatchers.IO) {
@@ -188,10 +192,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .get()
                 .build()
             try {
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
+                val resp = Http.client.newCall(req).executeCancellable()
+                val text = resp.readTextCancellable()
                 val code = resp.code
-                resp.close()
                 if (code !in 200..299) {
                     lastTaskError = "HTTP " + code
                     return@withContext null
@@ -209,9 +212,16 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                         val t = arr.optJSONObject(i) ?: continue
                         val key = t.optString("key")
                         if (key.isEmpty()) continue
-                        add(LoginTask(key, t.optString("status", "unknown"), TASK_POINTS[key] ?: 0))
+                        add(LoginTask(
+                            key = key,
+                            status = t.optString("status", "unknown"),
+                            points = TASK_POINTS[key] ?: 0,
+                            claimable = t.optBoolean("claimable", false),
+                        ))
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastTaskError = e.message.orEmpty()
                 RLog.e("Raccoon", "查询登录任务失败", e)
@@ -228,7 +238,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      * 领取指定平台的登录奖励。
      *
      * desktop 和 mobile 是两个独立奖励，各能领一次。
-     * 已领取时返回 `granted:false` 但 HTTP 仍是 200，必须看 granted 字段。
+     * `granted:false` 表示本次没有发放，不能作为成功结果。
      */
     suspend fun claimLoginReward(account: Account, platform: String): CheckinResult =
         withContext(Dispatchers.IO) {
@@ -240,10 +250,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .post(ByteArray(0).toRequestBody("application/json".toMediaType()))
                 .build()
             try {
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
+                val resp = Http.client.newCall(req).executeCancellable()
+                val text = resp.readTextCancellable()
                 val code = resp.code
-                resp.close()
                 if (code !in 200..299) {
                     return@withContext CheckinResult.Failed("领取失败 HTTP " + code)
                 }
@@ -256,10 +265,12 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
                 val data = o.optJSONObject("data")
                 if (data?.optBoolean("granted", false) != true) {
-                    return@withContext CheckinResult.AlreadyClaimed
+                    return@withContext CheckinResult.Failed("上游未发放奖励")
                 }
                 val points = data.optJSONObject("popup")?.optDouble("points", 0.0) ?: 0.0
                 CheckinResult.Claimed(credit = points, unit = "积分")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 RLog.e("Raccoon", "领取登录奖励失败", e)
                 CheckinResult.Failed(e.message ?: "未知错误")
@@ -747,7 +758,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      *
      * 端点：POST /api/web/desktop/v1/login/points/grant
      * 响应：`{data:{granted:true, popup:{points:N}}}`
-     * granted != true → 已领取（每号一次，不是每日）
+     * granted != true 表示本次未发放，由调用方刷新任务状态核对。
      */
     /**
      * 每日积分：GET office/v3/setting_info 触发网页登录初始化并发放，
@@ -766,10 +777,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .get()
                 .build()
             try {
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
+                val resp = Http.client.newCall(req).executeCancellable()
+                val text = resp.readTextCancellable()
                 val code = resp.code
-                resp.close()
                 if (code !in 200..299) {
                     return@withContext CheckinResult.Failed("网页登录初始化失败 HTTP $code")
                 }
@@ -792,6 +802,8 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 val st = checkinStatus(account)
                 if (st?.todayCheckedIn == true) CheckinResult.AlreadyClaimed
                 else CheckinResult.Failed("网页登录已初始化，上游未返回每日积分")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 RLog.e("Raccoon", "每日网页登录失败", e)
                 CheckinResult.Failed(e.message ?: "未知错误")
@@ -808,9 +820,8 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .get()
                 .build()
             try {
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
-                resp.close()
+                val resp = Http.client.newCall(req).executeCancellable()
+                val text = resp.readTextCancellable()
                 if (!resp.isSuccessful) return@withContext null
                 val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
                 if (root.optInt("code", -1) != 0) return@withContext null
@@ -837,6 +848,8 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     streakDays = 0,
                     atMs = now,
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 RLog.e("Raccoon", "查询签到状态失败", e)
                 null

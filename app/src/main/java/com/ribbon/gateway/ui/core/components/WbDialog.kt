@@ -120,11 +120,15 @@ fun WbDialog(
                                 bottom = WbTheme.dimens.md,
                             ),
                         )
+                        val scrollState = rememberScrollState()
+                        com.ribbon.gateway.ui.core.WbGlassScrollEffects(
+                            scrolling = scrollState.isScrollInProgress,
+                        ) {
                         Column(
                             Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 480.dp)
-                                .verticalScroll(rememberScrollState())
+                                .verticalScroll(scrollState)
                                 .padding(horizontal = WbTheme.dimens.xl),
                             verticalArrangement = Arrangement.spacedBy(WbTheme.dimens.md),
                         ) {
@@ -137,6 +141,7 @@ fun WbDialog(
                                 )
                             }
                             content?.invoke(this)
+                        }
                         }
                         if (confirmText != null || cancelText != null) {
                             Row(

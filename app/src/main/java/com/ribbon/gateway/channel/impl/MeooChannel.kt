@@ -97,13 +97,6 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     private const val ENV_RETRY = 6
     private const val ENV_RETRY_MS = 4_500L
 
-    /** 官方兼容端点支持的模型集。 */
-    private val OFFICIAL_MODELS = setOf(
-        "qwen3.8-flash", "qwen4-max", "qwen3.8-max", "qwen3.7-max", "qwen3.7-plus",
-        "deepseek-v4.1-flash-1017", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731",
-        "glm-5.2-fast-preview", "glm-5.2",
-    )
-
     private val UA_DEFAULT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.6099.291 Safari/537.36"
@@ -150,9 +143,9 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         return data != null && data.optString("redirectUrl").isNotEmpty()
     }
 
-    /** 上游请求体上限约 1MB，超出返 413。超限时从最早的消息开始丢，保留首条 system 与最近几轮，并保 tool 配对。 */
+    /** 上游请求体按 1MiB 控制；超限从最早消息裁减，保留 system 与 tool 配对。 */
     private fun trimToFit(body: JSONObject) {
-        val limit = 900 * 1024
+        val limit = 1024 * 1024
         if (body.toString().toByteArray(Charsets.UTF_8).size <= limit) return
         val arr = body.optJSONArray("messages") ?: return
         while (arr.length() > 2 && body.toString().toByteArray(Charsets.UTF_8).size > limit) {
@@ -245,9 +238,8 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             } else account
             val pak = acc.extra.optString("meoo_project_ak")
             val up = JSONObject(body.toString())
-            // 网页版时代的旧模型 id（auto/kimi-k3 等）官方端点不认，回落默认模型
-            val reqModel = up.optString("model")
-            if (reqModel.isEmpty() || reqModel !in OFFICIAL_MODELS) {
+            // 保留上游模型 id；仅缺省时使用默认模型
+            if (up.optString("model").isBlank()) {
                 up.put("model", defaultModel)
             }
             up.put("stream", true)
@@ -575,27 +567,28 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     }
 
     /** GET entitlement/get 的 data；失败或需登录返回 null。 */
-    private fun entitlementGet(cookie: String): JSONObject? =
+    private suspend fun entitlementGet(cookie: String): JSONObject? =
         entitlementCall(cookie, EP_ENTITLEMENT)
 
     /** GET entitlement/init 的 data；触发每日登录积分发放。 */
-    private fun entitlementInit(cookie: String): JSONObject? =
+    private suspend fun entitlementInit(cookie: String): JSONObject? =
         entitlementCall(cookie, EP_ENTITLEMENT_INIT)
 
-    private fun entitlementCall(cookie: String, path: String): JSONObject? {
+    private suspend fun entitlementCall(cookie: String, path: String): JSONObject? {
         val req = Request.Builder()
             .url(BASE + path)
             .headers(headers(cookie, "application/json"))
             .get()
             .build()
         return try {
-            Http.client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) return null
-                val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
-                if (isNeedLogin(root)) return null
-                root.optJSONObject("data")
-            }
+            val resp = Http.client.newCall(req).executeCancellable()
+            val text = resp.readTextCancellable()
+            if (!resp.isSuccessful) return null
+            val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+            if (isNeedLogin(root)) return null
+            root.optJSONObject("data")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             RLog.w("Meoo", "权益接口失败：" + (e.message ?: e.javaClass.simpleName))
             null
@@ -653,7 +646,7 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .toInstant().toEpochMilli()
 
     /** 当前余额；取不到返回 null。 */
-    private fun balanceOf(cookie: String): Double? {
+    private suspend fun balanceOf(cookie: String): Double? {
         val ent = entitlementGet(cookie) ?: return null
         return numOf(ent.optJSONObject("userPointInfo")?.optJSONObject("account"),
             "availableBalance", "balance")

@@ -205,11 +205,27 @@ class GatewayServer(
         }
     }
 
+    /** 记录是否已向客户端写过任何字节：已写响应头后不能再追加第二套 HTTP 错误。 */
+    private class TrackedOutputStream(raw: java.io.OutputStream) : BufferedOutputStream(raw) {
+        @Volatile var committed = false
+            private set
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len > 0) committed = true
+            super.write(b, off, len)
+        }
+
+        override fun write(b: Int) {
+            committed = true
+            super.write(b)
+        }
+    }
+
     private fun handle(socket: Socket) {
         socket.soTimeout = 30_000
         socket.use { s ->
             val input = BufferedInputStream(s.getInputStream())
-            val output = BufferedOutputStream(s.getOutputStream())
+            val output = TrackedOutputStream(s.getOutputStream())
             try {
                 // 读请求行
                 val requestLine = readLine(input) ?: return
@@ -291,7 +307,12 @@ class GatewayServer(
                 route(method, routePath, body, output, headers, query, s)
             } catch (e: Exception) {
                 RLog.e("Gateway", "处理请求失败", e)
-                runCatching { writeJson(output, 500, errorJson("internal", e.message ?: "error")) }
+                if (output.committed) {
+                    // 已提交响应：只记录并收口（socket.use 关流），不追加第二套 HTTP 头
+                    RLog.w("Gateway", "响应已提交，连接直接关闭")
+                } else {
+                    runCatching { writeJson(output, 500, errorJson("internal", e.message ?: "error")) }
+                }
             }
         }
     }
@@ -420,6 +441,21 @@ class GatewayServer(
                     attempts++
                     var account: Account = pickedAccount ?: break
 
+                    // 半开试探槽账本：在 gate 获取之前建立，外层 finally 覆盖本尝试
+                    // 所有出口（客户端断开 return、早退 continue、异常、结果分类）。
+                    // 已 acquire 的半开槽必须恰好结算一次（onSuccess/onFailure 或
+                    // releaseProbe），否则 halfOpenInflight 永久为 1。
+                    var probeSettled = false
+                    var probeBreaker = com.ribbon.gateway.data.Breakers.default
+                        .breakerFor(account.provider, account.uid)
+                    fun settleProbe() {
+                        if (!probeSettled) {
+                            probeSettled = true
+                            runCatching { probeBreaker.releaseProbe() }
+                        }
+                    }
+                    try {
+
                     // 并发限流占槽位；占不到先在预算内等待重试，再换下一个候选账号。
                     // 等待上限 = min(排队超时, 总时限剩余 - 排队预留)。
                     val gate = com.ribbon.gateway.data.Gate.gate
@@ -444,7 +480,11 @@ class GatewayServer(
                             }
                         }
                     }
-                    if (socket.isClosed || socket.isInputShutdown || socket.isOutputShutdown) return
+                    if (socket.isClosed || socket.isInputShutdown || socket.isOutputShutdown) {
+                        // 客户端已断开：并发槽与半开槽都要还（后者由外层 finally 兜底）
+                        if (acquired) gate.release(gateKey)
+                        return
+                    }
                     if (!acquired) {
                         // alt 按在途负载升序，先试最空闲的号
                         val altCandidates = ordered.filter {
@@ -464,6 +504,8 @@ class GatewayServer(
                                 com.ribbon.gateway.data.Breakers.default
                                     .breakerFor(account.provider, account.uid).releaseProbe()
                                 account = alt
+                                probeBreaker = com.ribbon.gateway.data.Breakers.default
+                                    .breakerFor(alt.provider, alt.uid)
                                 gateKey = altKey
                                 acquired = true
                                 tried.add(alt.provider + "/" + alt.uid)
@@ -481,8 +523,7 @@ class GatewayServer(
                     if (!acquired) {
                         // 所有候选都占不到槽位 → 429（稍后重试）。
                         // 不带 errorKind：本地并发闸门不算上游限流，不写账号冷却。
-                        com.ribbon.gateway.data.Breakers.default
-                            .breakerFor(account.provider, account.uid).releaseProbe()
+                        settleProbe()
                         lastOutcome = Forwarder.ForwardOutcome(
                             false, 429, reason = "并发已满，请稍后重试")
                         runtime.recordRequest(
@@ -516,8 +557,7 @@ class GatewayServer(
                         as? com.ribbon.gateway.channel.ChatChannel
                     if (channel == null) {
                         gate.release(gateKey)
-                        com.ribbon.gateway.data.Breakers.default
-                            .breakerFor(account.provider, account.uid).releaseProbe()
+                        settleProbe()
                         lastOutcome = Forwarder.ForwardOutcome(
                             false, 501, reason = "渠道「${account.provider}」不支持对话")
                         runtime.recordRequest(
@@ -551,8 +591,7 @@ class GatewayServer(
                         ?.value ?: 0L
                     if (coolUntil > nowMs) {
                         gate.release(gateKey)
-                        com.ribbon.gateway.data.Breakers.default
-                            .breakerFor(account.provider, account.uid).releaseProbe()
+                        settleProbe()
                         lastOutcome = Forwarder.ForwardOutcome(
                             false, 429, reason = "模型「$model」冷却中，请稍后重试")
                         runtime.recordRequest(
@@ -619,8 +658,7 @@ class GatewayServer(
                             if (!got) {
                                 // 排队超时是本地调度未完成：记一条本地失败，换下一个候选。
                                 // 不带 errorKind：本地排队不算上游限流，不写账号冷却。
-                                com.ribbon.gateway.data.Breakers.default
-                                    .breakerFor(account.provider, account.uid).releaseProbe()
+                                settleProbe()
                                 lastOutcome = Forwarder.ForwardOutcome(
                                     false, 429, reason = "排队超时，请稍后重试")
                                 endFlight(InFlightOutcome.INCOMPLETE, "排队超时")
@@ -690,6 +728,7 @@ class GatewayServer(
                         val kind = outcome.errorKind
                         if (outcome.ok) {
                             router.reportResult(account, true)
+                            probeSettled = true
                             clearAccountError(account)
                             runtime.hitAccount(account.uid, account.provider)
                             // 成功号写回粘性：并发闸门换号后以实际发请求的号为准
@@ -701,6 +740,7 @@ class GatewayServer(
                         ) {
                             // Unknown/Queued 是网络抖动或上游排队，不是账号故障，不推熔断
                             router.reportResult(account, false)
+                            probeSettled = true
                         }
                         if (!outcome.ok && !outcome.aborted && kind != null) {
                             writeBackHealth(account, kind, outcome.reason, model,
@@ -785,8 +825,15 @@ class GatewayServer(
                     } finally {
                         // 转发异常尚未结束时按本地未完成收口；已结束则不重复写
                         endFlight(InFlightOutcome.INCOMPLETE, "转发异常")
+                        // 未被 onSuccess/onFailure 结算的半开槽统一在此释放：
+                        // aborted、无 errorKind、ParamError/ModelGone/Unknown/Queued、异常
+                        settleProbe()
                         gate.release(gateKey)
                         serialLock?.unlock()
+                    }
+                    } finally {
+                        // 覆盖 gate 获取前/后的所有出口（含 447 客户端断开 return）
+                        settleProbe()
                     }
                 }
 

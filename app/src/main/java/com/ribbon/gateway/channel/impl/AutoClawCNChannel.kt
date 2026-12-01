@@ -20,6 +20,7 @@ import com.ribbon.gateway.net.Http
 import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
@@ -134,19 +135,18 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     private fun chatHeaders(): Map<String, String> =
         baseHeaders() + mapOf("Accept" to "text/event-stream, application/json")
 
-    /** 模型目录名 → X-Request-Model 路由 ID。 */
+    /** 内部别名显式映射为 X-Request-Model；其他模型 id 原样透传。 */
     private fun resolveRouteId(model: String): String {
         val m = model.trim()
         if (m.isEmpty()) return defaultModel
-        if (m.startsWith("zai_") || m.startsWith("zaicoding_")) return m
-        return when {
-            m.equals("auto", true) || m.equals("main-auto", true) -> "zai_auto"
-            m.contains("glm-5.3-flashx-legal") -> "zai_glm-5.3-flashx-legal"
-            m.contains("glm-5.3-flash") -> "zai_glm-5.3-flash"
-            m.contains("glm-5.3") -> "zaicoding_glm-5.3"
-            m.contains("glm-x-preview") -> "zai_glm-x-preview"
-            m.contains("auto-fast") -> "zai_auto-fast"
-            else -> defaultModel
+        return when (m.lowercase()) {
+            "auto", "main-auto" -> "zai_auto"
+            "glm-5.3-flashx-legal" -> "zai_glm-5.3-flashx-legal"
+            "glm-5.3-flash" -> "zai_glm-5.3-flash"
+            "glm-5.3" -> "zaicoding_glm-5.3"
+            "glm-x-preview" -> "zai_glm-x-preview"
+            "auto-fast" -> "zai_auto-fast"
+            else -> m
         }
     }
 
@@ -393,10 +393,9 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 .headers(authHeaders(account).toHeaders())
                 .get()
                 .build()
-            val listResp = Http.client.newCall(listReq).execute()
-            val listText = listResp.body?.string().orEmpty()
+            val listResp = Http.client.newCall(listReq).executeCancellable()
+            val listText = listResp.readTextCancellable()
             val listCode = listResp.code
-            listResp.close()
             if (listCode !in 200..299) {
                 return@withContext CheckinResult.Failed("任务列表查询失败 HTTP $listCode")
             }
@@ -435,10 +434,9 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 .headers(authHeaders(account).toHeaders())
                 .post(body.toRequestBody("application/json".toMediaType()))
                 .build()
-            val completeResp = Http.client.newCall(completeReq).execute()
-            val completeText = completeResp.body?.string().orEmpty()
+            val completeResp = Http.client.newCall(completeReq).executeCancellable()
+            val completeText = completeResp.readTextCancellable()
             val completeCode = completeResp.code
-            completeResp.close()
             if (completeCode !in 200..299) {
                 return@withContext CheckinResult.Failed("完成任务失败 HTTP $completeCode")
             }
@@ -459,6 +457,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             // 字段是 reward_points 不是 credit
             val gained = cdata.optDouble("reward_points", rewardPoints)
             CheckinResult.Claimed(credit = gained, unit = "积分")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             RLog.e("AutoClawCN", "签到失败", e)
             CheckinResult.Failed(e.message ?: "未知错误")
@@ -475,9 +475,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     .headers(authHeaders(account).toHeaders())
                     .get()
                     .build()
-                val listResp = Http.client.newCall(listReq).execute()
-                val listText = listResp.body?.string().orEmpty()
-                listResp.close()
+                val listResp = Http.client.newCall(listReq).executeCancellable()
+                val listText = listResp.readTextCancellable()
                 if (listResp.code !in 200..299) return@withContext null
                 val listO = runCatching { JSONObject(listText) }.getOrNull()
                     ?: return@withContext null
@@ -501,6 +500,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     streakDays = 0,
                     atMs = TimeSource.millis(),
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 RLog.e("AutoClawCN", "查询签到状态失败", e)
                 null
@@ -785,57 +786,58 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     .headers(authHeaders(account).toHeaders())
                     .get()
                     .build()
-                Http.client.newCall(req).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        lastTaskError = "HTTP ${resp.code} ${text.take(120)}"
-                        return@withContext null
-                    }
-                    val root = runCatching { JSONObject(text) }.getOrNull()
-                    if (root == null) {
-                        lastTaskError = "任务列表响应不是 JSON"
-                        return@withContext null
-                    }
-                    if (root.has("code") && codeOf(root) != 0) {
-                        lastTaskError = root.optString("msg").ifEmpty { "code=" + codeOf(root) }
-                        return@withContext null
-                    }
-                    val arr = root.optJSONArray("data")
-                        ?: root.optJSONArray("list")
-                        ?: root.optJSONArray("tasks")
-                        ?: root.optJSONObject("data")?.let { d ->
-                            d.optJSONArray("list") ?: d.optJSONArray("tasks")
-                        }
-                    if (arr == null) {
-                        lastTaskError = "响应缺少任务数组"
-                        return@withContext null
-                    }
-                    val out = ArrayList<TaskItem>(arr.length())
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val tid = o.optString("task_id").ifEmpty { o.optString("id") }
-                        if (tid.isEmpty()) continue
-                        if (!o.optBoolean("display", true)) continue
-                        val meta = o.optJSONObject("metadata")
-                        out.add(TaskItem(
-                            id = tid,
-                            title = o.optString("title").ifEmpty { tid },
-                            desc = meta?.optString("task_desc").orEmpty()
-                                .ifEmpty { o.optString("point_description") },
-                            btnText = o.optString("btn_text"),
-                            points = numOf(o.opt("reward_points"))?.toInt() ?: 0,
-                            type = o.optString("task_type"),
-                            clientTriggered = o.optBoolean("client_triggered", false),
-                            status = o.optString("status"),
-                            statusDesc = o.optString("status_description"),
-                            currentCount = numOf(o.opt("current_count"))?.toInt() ?: 0,
-                            targetCount = numOf(o.opt("target_count"))?.toInt() ?: 0,
-                            url = meta?.optString("url").orEmpty(),
-                        ))
-                    }
-                    lastTaskError = ""
-                    out
+                val resp = Http.client.newCall(req).executeCancellable()
+                val text = resp.readTextCancellable()
+                if (!resp.isSuccessful) {
+                    lastTaskError = "HTTP ${resp.code} ${text.take(120)}"
+                    return@withContext null
                 }
+                val root = runCatching { JSONObject(text) }.getOrNull()
+                if (root == null) {
+                    lastTaskError = "任务列表响应不是 JSON"
+                    return@withContext null
+                }
+                if (root.has("code") && codeOf(root) != 0) {
+                    lastTaskError = root.optString("msg").ifEmpty { "code=" + codeOf(root) }
+                    return@withContext null
+                }
+                val arr = root.optJSONArray("data")
+                    ?: root.optJSONArray("list")
+                    ?: root.optJSONArray("tasks")
+                    ?: root.optJSONObject("data")?.let { d ->
+                        d.optJSONArray("list") ?: d.optJSONArray("tasks")
+                    }
+                if (arr == null) {
+                    lastTaskError = "响应缺少任务数组"
+                    return@withContext null
+                }
+                val out = ArrayList<TaskItem>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val tid = o.optString("task_id").ifEmpty { o.optString("id") }
+                    if (tid.isEmpty()) continue
+                    if (!o.optBoolean("display", true)) continue
+                    val meta = o.optJSONObject("metadata")
+                    out.add(TaskItem(
+                        id = tid,
+                        title = o.optString("title").ifEmpty { tid },
+                        desc = meta?.optString("task_desc").orEmpty()
+                            .ifEmpty { o.optString("point_description") },
+                        btnText = o.optString("btn_text"),
+                        points = numOf(o.opt("reward_points"))?.toInt() ?: 0,
+                        type = o.optString("task_type"),
+                        clientTriggered = o.optBoolean("client_triggered", false),
+                        status = o.optString("status"),
+                        statusDesc = o.optString("status_description"),
+                        currentCount = numOf(o.opt("current_count"))?.toInt() ?: 0,
+                        targetCount = numOf(o.opt("target_count"))?.toInt() ?: 0,
+                        url = meta?.optString("url").orEmpty(),
+                    ))
+                }
+                lastTaskError = ""
+                out
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastTaskError = e.message ?: "网络错误"
                 null
@@ -853,29 +855,36 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     .headers(authHeaders(account).toHeaders())
                     .post(body.toRequestBody(JSON))
                     .build()
-                Http.client.newCall(req).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    val root = runCatching { JSONObject(text) }.getOrNull()
-                        ?: return@withContext CheckinResult.Failed("响应不是 JSON")
-                    val data = root.optJSONObject("data") ?: root
-                    val msg = data.optString("msg")
-                        .ifEmpty { root.optString("msg") }
-                        .ifEmpty { data.optString("message") }
-                        .ifEmpty { root.optString("message") }
-                    if (msg.contains("不支持客户端触发")) {
-                        return@withContext CheckinResult.Failed("这个任务要在客户端里操作，App 代不了")
-                    }
-                    val already = data.optBoolean("already_completed", false)
-                    val ok = data.optBoolean("success", false)
-                    val points = numOf(data.opt("reward_points")) ?: 0.0
-                    when {
-                        already -> CheckinResult.AlreadyClaimed
-                        ok && points > 0.0 -> CheckinResult.Claimed(points, "积分")
-                        ok -> CheckinResult.Claimed(0.0, "积分")
-                        !resp.isSuccessful -> CheckinResult.Failed(msg.ifEmpty { "HTTP ${resp.code}" })
-                        else -> CheckinResult.Failed(msg.ifEmpty { "任务未完成" })
-                    }
+                val resp = Http.client.newCall(req).executeCancellable()
+                val text = resp.readTextCancellable()
+                if (!resp.isSuccessful) {
+                    return@withContext CheckinResult.Failed("领取失败 HTTP ${resp.code}")
                 }
+                val root = runCatching { JSONObject(text) }.getOrNull()
+                    ?: return@withContext CheckinResult.Failed("响应不是 JSON")
+                if (root.has("code") && codeOf(root) != 0) {
+                    return@withContext CheckinResult.Failed(
+                        root.optString("msg").ifEmpty { "业务码 " + codeOf(root) })
+                }
+                val data = root.optJSONObject("data") ?: root
+                val msg = data.optString("msg")
+                    .ifEmpty { root.optString("msg") }
+                    .ifEmpty { data.optString("message") }
+                    .ifEmpty { root.optString("message") }
+                if (msg.contains("不支持客户端触发")) {
+                    return@withContext CheckinResult.Failed("这个任务要在客户端里操作，App 代不了")
+                }
+                val already = data.optBoolean("already_completed", false)
+                val ok = data.optBoolean("success", false)
+                val points = numOf(data.opt("reward_points")) ?: 0.0
+                when {
+                    already -> CheckinResult.AlreadyClaimed
+                    ok && points > 0.0 -> CheckinResult.Claimed(points, "积分")
+                    ok -> CheckinResult.Claimed(0.0, "积分")
+                    else -> CheckinResult.Failed(msg.ifEmpty { "任务未完成" })
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 CheckinResult.Failed(e.message ?: "网络错误")
             }

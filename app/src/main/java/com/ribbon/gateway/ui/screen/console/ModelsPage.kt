@@ -50,6 +50,9 @@ import com.ribbon.gateway.ui.core.components.WbBadge
 import com.ribbon.gateway.ui.core.components.WbBadgeTone
 import com.ribbon.gateway.ui.core.components.WbCard
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 class ModelsPage : WbPage {
@@ -65,9 +68,11 @@ class ModelsPage : WbPage {
         val channels = remember { ChannelRegistry.all() }
         var selectedId by remember(channels) { mutableStateOf(channels.firstOrNull()?.id ?: "") }
         val cache = remember { mutableStateMapOf<String, List<ModelItem>>() }
+        val warningCache = remember { mutableStateMapOf<String, List<String>>() }
         var items by remember { mutableStateOf<List<ModelItem>?>(null) }
         var loading by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf<String?>(null) }
+        var warnings by remember { mutableStateOf<List<String>>(emptyList()) }
         var noAccount by remember { mutableStateOf(false) }
         var reloadKey by remember { mutableIntStateOf(0) }
         val appContext = context.applicationContext
@@ -82,11 +87,13 @@ class ModelsPage : WbPage {
             if (!force && cached != null) {
                 items = cached
                 error = null
+                warnings = warningCache[pid].orEmpty()
                 noAccount = false
                 return
             }
             loading = true
             error = null
+            warnings = emptyList()
             noAccount = false
             val result = runCatching {
                 withContext(Dispatchers.IO) { fetchModels(appContext, store, pid) }
@@ -95,15 +102,20 @@ class ModelsPage : WbPage {
             when (result) {
                 is LoadResult.Ok -> {
                     cache[pid] = result.items
+                    warningCache[pid] = result.failures
                     items = result.items
+                    warnings = result.failures
                 }
                 is LoadResult.NoAccount -> {
                     items = emptyList()
+                    warnings = emptyList()
                     noAccount = true
                 }
                 is LoadResult.Failed -> {
                     cache.remove(pid)
+                    warningCache.remove(pid)
                     items = emptyList()
+                    warnings = emptyList()
                     error = result.detail
                 }
             }
@@ -132,7 +144,7 @@ class ModelsPage : WbPage {
                         maxLines = 1,
                     )
                     CcText(
-                        text = subtitle(selectedId, items, loading),
+                        text = subtitle(selectedId, items, loading, warnings),
                         style = tokens.label,
                         color = tokens.textSecondary,
                         maxLines = 1,
@@ -145,6 +157,7 @@ class ModelsPage : WbPage {
                     onClick = {
                         if (!loading) {
                             cache.clear()
+                            warningCache.clear()
                             reloadKey += 1
                         }
                     },
@@ -198,7 +211,13 @@ class ModelsPage : WbPage {
                         "「" + channelName(selectedId) + "」没有返回模型\n\n" +
                             "可能是凭据失效或该渠道不支持",
                     )
-                    else -> LazyColumn(
+                    else -> {
+                        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                        com.ribbon.gateway.ui.core.WbGlassScrollEffects(
+                            scrolling = listState.isScrollInProgress,
+                        ) {
+                        LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
                             start = tokens.pageMargin,
@@ -222,6 +241,8 @@ class ModelsPage : WbPage {
                                 },
                             )
                         }
+                        }
+                        }
                     }
                 }
             }
@@ -237,9 +258,17 @@ private data class ModelItem(
 )
 
 private sealed class LoadResult {
-    class Ok(val items: List<ModelItem>) : LoadResult()
+    class Ok(val items: List<ModelItem>, val failures: List<String>) : LoadResult()
     object NoAccount : LoadResult()
     class Failed(val detail: String) : LoadResult()
+}
+
+private data class AccountFetch(
+    val account: com.ribbon.gateway.store.Account,
+    val models: List<String>,
+    val error: String?,
+) {
+    val succeeded: Boolean get() = models.isNotEmpty()
 }
 
 private suspend fun fetchModels(ctx: android.content.Context, store: AccountStore, pid: String): LoadResult {
@@ -250,29 +279,37 @@ private suspend fun fetchModels(ctx: android.content.Context, store: AccountStor
             !it.authInvalid && !it.riskActive(System.currentTimeMillis()) && it.credits > 0
         }.thenByDescending { it.credits })
     if (candidates.isEmpty()) return LoadResult.NoAccount
-    val catalogTicket = ModelCatalog.beginFetch(pid)
-    var lastError: String? = null
-    var accountError: String? = null
-    for (acc in candidates) {
-        try {
-            val got = com.ribbon.gateway.store.AccountStore.get(ctx)
-                .fetchAndCacheModels(acc, catalogTicket)
-            if (got.isNotEmpty()) {
-                ModelCatalog.putIds(catalogTicket, got)
-                return LoadResult.Ok(buildItems(ctx, pid, got))
+
+    // 同渠道账号并行拉取，目录内部按 id 合并；每个账号单独保留成功/失败结果。
+    val results = coroutineScope {
+        candidates.map { acc ->
+            async {
+                var thrown: Throwable? = null
+                val got = runCatching { store.fetchAndCacheModels(acc) }
+                    .onFailure { thrown = it }
+                    .getOrDefault(emptyList())
+                val detail = thrown?.let { it.message ?: it.javaClass.simpleName }
+                    ?: if (got.isEmpty()) {
+                        ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS)
+                            ?: "上游返回空列表"
+                    } else null
+                if (detail != null && ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS) == null) {
+                    ChannelErrors.reportFor(pid, acc.uid, ChannelErrors.MODELS, detail)
+                }
+                AccountFetch(acc, got, detail)
             }
-        } catch (e: Throwable) {
-            lastError = e.message ?: e.javaClass.simpleName
-        }
-        if (accountError == null) {
-            accountError = ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS)
-        }
+        }.awaitAll()
     }
-    val detail = accountError
-        ?: ChannelErrors.last(pid, ChannelErrors.MODELS)
-        ?: lastError
-        ?: "上游返回空列表"
-    return LoadResult.Failed(detail)
+    val failures = results.filterNot { it.succeeded }.map { result ->
+        val who = result.account.nickname.ifEmpty { result.account.uid }
+        who + "：" + result.error.orEmpty()
+    }
+    if (results.any { it.succeeded }) {
+        // 读取该渠道最终并集，不使用单个账号返回值覆盖其它账号。
+        val merged = ModelCatalog.entriesOf(pid).keys.toList()
+        return LoadResult.Ok(buildItems(ctx, pid, merged), failures)
+    }
+    return LoadResult.Failed(failures.distinct().joinToString("\n").ifEmpty { "上游返回空列表" })
 }
 
 private fun buildItems(
@@ -304,13 +341,19 @@ private fun buildItems(
 private fun channelName(id: String): String =
     ChannelRegistry.byId(id)?.displayName ?: id
 
-private fun subtitle(id: String, items: List<ModelItem>?, loading: Boolean): String {
+private fun subtitle(
+    id: String,
+    items: List<ModelItem>?,
+    loading: Boolean,
+    warnings: List<String>,
+): String {
     val ch = ChannelRegistry.byId(id)
     val name = ch?.displayName ?: "—"
     if (loading) return "渠道：" + name + " · 加载中"
     if (items == null) return "渠道：" + name
-    // 副标题统一「渠道：X · N 个模型」，解释性长句不占展示位。
-    return "渠道：" + name + " · " + items.size + " 个模型"
+    // 保留部分账号失败提示，同时继续展示其它账号的模型并集。
+    val suffix = if (warnings.isEmpty()) "" else " · ${warnings.size} 个账号失败"
+    return "渠道：" + name + " · " + items.size + " 个模型" + suffix
 }
 
 @Composable

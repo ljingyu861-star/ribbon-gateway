@@ -19,25 +19,50 @@ enum class BreakerState { CLOSED, OPEN, HALF_OPEN }
  * - HALF_OPEN → 试探成功 → CLOSED
  * - HALF_OPEN → 试探失败 → OPEN（重新冷却）
  *
- * 线程安全：状态用 [AtomicReference]，失败计数用 [AtomicLong]。
+ * 半开许可带代次（epoch）：每次状态迁移都推进代次，只有持有当前代次许可的
+ * 请求才能结算试探槽；旧 CLOSED 请求的迟到 onSuccess/onFailure 不会误释放
+ * 新一代的试探槽。许可随请求线程传递（每请求一线程，runBlocking 同线程），
+ * 因此调用方签名保持不变。
+ *
+ * 线程安全：状态读用 [AtomicReference]，所有写路径在 [lock] 内原子完成。
  */
 class CircuitBreaker(
-    /** 触发 OPEN 的连续失败次数。 */
-    private val failureThreshold: Int = 3,
-    /** OPEN 状态的冷却时长（毫秒）。 */
-    private val openCooldownMs: Long = 360_000L,
-    /** 半开期需要连续成功几次才闭合。 */
-    private val halfOpenSuccesses: Int = 1,
+    /** 覆盖触发 OPEN 的连续失败次数；<0 表示实时读 [StrategyPrefs]。 */
+    private val failureThresholdOverride: Int = -1,
+    /** 覆盖 OPEN 冷却毫秒；<0 表示实时读 [StrategyPrefs]。 */
+    private val openCooldownMsOverride: Long = -1L,
+    /** 覆盖半开成功阈值；<0 表示实时读 [StrategyPrefs]。 */
+    private val halfOpenSuccessesOverride: Int = -1,
 ) {
+    // 阈值实时读取：设置页修改后对已存在的 breaker 立即生效，无需重启
+    private fun failureThreshold(): Int = if (failureThresholdOverride >= 0)
+        failureThresholdOverride
+    else runCatching { StrategyPrefs.breakerFailureThreshold }.getOrNull()?.coerceAtLeast(1) ?: 3
+
+    private fun openCooldownMs(): Long = if (openCooldownMsOverride >= 0)
+        openCooldownMsOverride
+    else runCatching { StrategyPrefs.breakerOpenMs }.getOrNull()?.coerceAtLeast(0L) ?: 360_000L
+
+    private fun halfOpenTarget(): Int = if (halfOpenSuccessesOverride >= 0)
+        halfOpenSuccessesOverride
+    else runCatching { StrategyPrefs.breakerHalfOpenSuccess }.getOrNull()?.coerceAtLeast(1) ?: 1
+
+    private val lock = Any()
     private val state = AtomicReference(BreakerState.CLOSED)
     private val consecutiveFailures = AtomicLong(0)
     private val openedAt = AtomicLong(0)
 
-    /** 半开状态下已放行的试探请求数。 */
+    /** 半开状态下已放行的试探请求数（0/1）。 */
     private val halfOpenInflight = AtomicInteger(0)
 
     /** 半开期已连续成功次数。 */
     private val halfOpenSuccessCount = AtomicInteger(0)
+
+    /** 状态代次：每次进入/离开 HALF_OPEN 都递增，用于识别迟到结算。 */
+    private val epoch = AtomicLong(0)
+
+    /** 当前请求线程持有的半开许可代次；null = 未持有试探槽。 */
+    private val threadPermit = ThreadLocal<Long?>()
 
     /** 当前状态。 */
     val current: BreakerState get() = state.get()
@@ -45,7 +70,7 @@ class CircuitBreaker(
     /** OPEN 状态剩余冷却毫秒；非 OPEN 或已到期返回 0。 */
     fun remainMs(nowMs: Long = TimeSource.millis()): Long {
         if (state.get() != BreakerState.OPEN) return 0L
-        return (openedAt.get() + openCooldownMs - nowMs).coerceAtLeast(0L)
+        return (openedAt.get() + openCooldownMs() - nowMs).coerceAtLeast(0L)
     }
 
     /** 是否允许放行。半开状态只放一个试探请求，槽位由结果回调释放。 */
@@ -55,52 +80,96 @@ class CircuitBreaker(
                 BreakerState.CLOSED -> return true
                 BreakerState.OPEN -> {
                     // 冷却未到期不放行
-                    if (TimeSource.millis() - openedAt.get() < openCooldownMs) return false
-                    // 冷却到期：CAS 进半开，只有胜出者重置试探计数；随后按半开分支抢槽
-                    if (state.compareAndSet(BreakerState.OPEN, BreakerState.HALF_OPEN)) {
-                        halfOpenInflight.set(0)
-                        halfOpenSuccessCount.set(0)
+                    if (TimeSource.millis() - openedAt.get() < openCooldownMs()) return false
+                    synchronized(lock) {
+                        // 冷却到期：进半开并推进代次，作废旧许可
+                        if (state.get() == BreakerState.OPEN &&
+                            TimeSource.millis() - openedAt.get() >= openCooldownMs()
+                        ) {
+                            state.set(BreakerState.HALF_OPEN)
+                            epoch.incrementAndGet()
+                            halfOpenInflight.set(0)
+                            halfOpenSuccessCount.set(0)
+                        }
                     }
                 }
                 BreakerState.HALF_OPEN -> {
-                    // 只放一个试探请求，放行后由调用方调 onSuccess/onFailure 释放
-                    return halfOpenInflight.compareAndSet(0, 1)
+                    synchronized(lock) {
+                        if (state.get() != BreakerState.HALF_OPEN) return@synchronized
+                        if (halfOpenInflight.get() != 0) return false
+                        // 发放当前代次许可，只有它能结算这个槽
+                        halfOpenInflight.set(1)
+                        threadPermit.set(epoch.get())
+                        return true
+                    }
+                    // 状态在锁外已迁移，重新评估
                 }
             }
         }
     }
 
-    /** 记录一次成功。半开期累计到目标次数才闭合，否则继续试探。 */
+    /** 记录一次成功。仅当前代次许可可结算半开槽；普通 CLOSED 请求不动槽。 */
     fun onSuccess() {
-        halfOpenInflight.updateAndGet { if (it > 0) it - 1 else 0 }
-        consecutiveFailures.set(0)
-        if (state.get() == BreakerState.HALF_OPEN) {
-            val n = halfOpenSuccessCount.incrementAndGet()
-            if (n >= halfOpenSuccesses.coerceAtLeast(1)) {
+        synchronized(lock) {
+            val permit = threadPermit.get()
+            threadPermit.remove()
+            consecutiveFailures.set(0)
+            if (permit != null) {
+                if (permit == epoch.get() && state.get() == BreakerState.HALF_OPEN &&
+                    halfOpenInflight.get() > 0
+                ) {
+                    halfOpenInflight.set(0)
+                    val n = halfOpenSuccessCount.incrementAndGet()
+                    if (n >= halfOpenTarget()) {
+                        state.set(BreakerState.CLOSED)
+                        epoch.incrementAndGet()
+                        halfOpenSuccessCount.set(0)
+                    }
+                }
+                // 迟到许可（代次不符）：不碰槽、不改状态
+            } else if (state.get() != BreakerState.HALF_OPEN) {
                 state.set(BreakerState.CLOSED)
-                halfOpenSuccessCount.set(0)
             }
-        } else {
-            state.set(BreakerState.CLOSED)
         }
     }
 
-    /** 记录一次失败。释放试探槽位；半开或达到阈值时重新打开。 */
+    /** 记录一次失败。仅当前代次许可可结算半开槽并重新打开。 */
     fun onFailure() {
-        halfOpenInflight.updateAndGet { if (it > 0) it - 1 else 0 }
-        halfOpenSuccessCount.set(0)
-        val failures = consecutiveFailures.incrementAndGet()
-        val s = state.get()
-        if (s == BreakerState.HALF_OPEN || failures >= failureThreshold) {
-            state.set(BreakerState.OPEN)
-            openedAt.set(TimeSource.millis())
+        synchronized(lock) {
+            val permit = threadPermit.get()
+            threadPermit.remove()
+            val ownsProbe = permit != null && permit == epoch.get() &&
+                state.get() == BreakerState.HALF_OPEN && halfOpenInflight.get() > 0
+            if (ownsProbe) {
+                halfOpenInflight.set(0)
+                halfOpenSuccessCount.set(0)
+                consecutiveFailures.incrementAndGet()
+                state.set(BreakerState.OPEN)
+                openedAt.set(TimeSource.millis())
+                epoch.incrementAndGet()
+                return
+            }
+            if (permit != null) return // 迟到许可：不污染新一代状态
+            // 普通 CLOSED 请求：只累计失败，不碰别人的试探槽
+            halfOpenSuccessCount.set(0)
+            val failures = consecutiveFailures.incrementAndGet()
+            if (state.get() == BreakerState.CLOSED && failures >= failureThreshold()) {
+                state.set(BreakerState.OPEN)
+                openedAt.set(TimeSource.millis())
+                epoch.incrementAndGet()
+            }
         }
     }
 
-    /** 释放未发起上游请求的半开试探槽；已离开 HALF_OPEN 时不动，不计失败。 */
+    /** 释放未发起上游请求的半开试探槽；仅当前代次许可有效，不计失败。 */
     fun releaseProbe() {
-        if (state.get() == BreakerState.HALF_OPEN) {
-            halfOpenInflight.updateAndGet { if (it > 0) it - 1 else 0 }
+        synchronized(lock) {
+            val permit = threadPermit.get() ?: return
+            threadPermit.remove()
+            if (permit == epoch.get() && state.get() == BreakerState.HALF_OPEN) {
+                halfOpenInflight.updateAndGet { if (it > 0) it - 1 else 0 }
+            }
+            // 迟到释放：槽属于新一代或许可已结算，不动
         }
     }
 
@@ -119,11 +188,8 @@ class Breakers {
 
     fun breakerFor(provider: String, uid: String): CircuitBreaker =
         breakers.getOrPut("$provider/$uid") {
-            CircuitBreaker(
-                failureThreshold = StrategyPrefs.breakerFailureThreshold,
-                openCooldownMs = StrategyPrefs.breakerOpenMs,
-                halfOpenSuccesses = StrategyPrefs.breakerHalfOpenSuccess,
-            )
+            // 不再在创建时冻结偏好：CircuitBreaker 每次判定时实时读 StrategyPrefs
+            CircuitBreaker()
         }
 
     /** 快照：key（provider/uid）、状态、剩余冷却毫秒。 */

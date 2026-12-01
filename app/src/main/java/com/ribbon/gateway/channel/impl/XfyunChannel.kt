@@ -23,6 +23,7 @@ import com.ribbon.gateway.net.Http
 import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
@@ -115,9 +116,20 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
 
-    /** model → base_url，来自 configs 的 base_url 字段；重启后为空时现取一次。 */
+    /** (账号 uid, 模型 id) → base_url，避免同渠道账号互相覆盖上游地址。 */
+    private data class AccountModel(val uid: String, val model: String)
+
     @Volatile
-    private var modelBaseUrls: Map<String, String> = emptyMap()
+    private var modelBaseUrls: Map<AccountModel, String> = emptyMap()
+
+    private val modelBaseUrlsLock = Any()
+
+    private fun cacheBaseUrls(account: Account, bases: Map<String, String>) {
+        if (bases.isEmpty()) return
+        synchronized(modelBaseUrlsLock) {
+            modelBaseUrls = modelBaseUrls + bases.mapKeys { AccountModel(account.uid, it.key) }
+        }
+    }
 
     /** 上游调用失败：带 HTTP 码与业务码，供分类与幂等判断。 */
     private class WsError(val httpCode: Int, val bizCode: Int, message: String) : Exception(message)
@@ -231,7 +243,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     ): WsOutcome {
         val builder = try {
             Request.Builder().url(WORKSPACE + path).headers(headers.toHeaders())
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             return WsOutcome.Err(WsError(-1, -1, "请求构造失败：" + (e.message ?: e.javaClass.simpleName)))
         }
         if (method == "POST") {
@@ -243,7 +255,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             Http.client.newCall(builder.build()).execute().use { resp ->
                 resp.code to resp.body?.string().orEmpty()
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             return WsOutcome.Err(WsError(-1, -1, "网络请求失败：" + (e.message ?: e.javaClass.simpleName)))
         }
         val (httpCode, text) = got
@@ -322,7 +334,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         }
         val list = try {
             configList(cookie)
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             report(account.uid, ChannelErrors.MODELS, msgOf(e))
             return@withContext emptyList()
         }
@@ -341,10 +353,14 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 m.optBoolean("is_default", false) || m.optBoolean("isDefault", false)
             val base = m.optString("base_url").ifEmpty { m.optString("baseUrl") }.trim()
             if (base.isNotEmpty()) bases[mid] = base
-            val name = m.optString("name")
+            val rawName = m.optString("name")
                 .ifEmpty { m.optString("display_name") }
                 .ifEmpty { m.optString("displayName") }
-                .ifEmpty { mid }
+                .ifEmpty { m.optString("model_name") }
+                .ifEmpty { m.optString("modelName") }
+            val name = if (rawName.isBlank() || rawName == mid || rawName == mid.substringAfterLast('/')) {
+                com.ribbon.gateway.data.ModelCatalog.prettyName(mid)
+            } else rawName
             val o = JSONObject()
                 .put("id", mid)
                 .put("name", if (current) name else "$name · 按套餐可用")
@@ -358,7 +374,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             }
             rows.add(current to o)
         }
-        modelBaseUrls = bases
+        cacheBaseUrls(account, bases)
         val sorted = rows.sortedByDescending { it.first }.map { it.second }
         com.ribbon.gateway.data.ModelCatalog.put(
             com.ribbon.gateway.data.ModelCatalog.beginFetch(id), sorted,
@@ -384,7 +400,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             }
             val list = try {
                 configList(cookie)
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 report("", ChannelErrors.MODELS, msgOf(e))
                 RLog.w("Xfyun", "模型配置获取失败：" + msgOf(e))
                 return@withContext null
@@ -425,8 +441,8 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     }
 
     /** 对话地址：configs 的 base_url 自带版本段，只补 chat/completions。 */
-    private fun chatUrl(model: String): String {
-        val cached = modelBaseUrls[model]?.takeIf { it.isNotEmpty() }
+    private fun chatUrl(account: Account, model: String): String {
+        val cached = modelBaseUrls[AccountModel(account.uid, model)]?.takeIf { it.isNotEmpty() }
         return if (cached != null) {
             cached.trimEnd('/') + "/chat/completions"
         } else {
@@ -460,8 +476,8 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                     message = "取不到 api_key，请重新登录",
                 )
             }
-            // 缓存为空（重启后直接对话）时补一次 base_url，避免走错域名。
-            if (modelBaseUrls.isEmpty()) {
+            // 当前账号当前模型缓存为空时补取，不读取其它账号的上游地址。
+            if (modelBaseUrls[AccountModel(account.uid, model)] == null) {
                 runCatching {
                     val bases = HashMap<String, String>()
                     for (m in configList(cookie)) {
@@ -469,12 +485,12 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                         val base = m.optString("base_url").ifEmpty { m.optString("baseUrl") }.trim()
                         if (mid.isNotEmpty() && base.isNotEmpty()) bases[mid] = base
                     }
-                    modelBaseUrls = bases
+                    cacheBaseUrls(account, bases)
                 }
             }
             val req = try {
                 Request.Builder()
-                    .url(chatUrl(model))
+                    .url(chatUrl(account, model))
                     .headers(
                         mapOf(
                             "Authorization" to "Bearer $bearer",
@@ -486,7 +502,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                     )
                     .post(outgoingPayload(body).toRequestBody(JSON_TYPE))
                     .build()
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 return@withContext ChatResult.Failed(
                     code = -1, kind = ErrorKind.Unknown,
                     message = "请求构造失败：" + msgOf(e),
@@ -494,7 +510,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             }
             val resp = try {
                 Http.chatClient.newCall(req).executeCancellable()
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("Xfyun", "对话请求失败", e)
                 return@withContext ChatResult.Failed(
                     code = -1, kind = ErrorKind.Unknown, message = msgOf(e),
@@ -577,12 +593,19 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         val msg = first.optJSONObject("message") ?: JSONObject()
 
         val delta = JSONObject()
-        if (msg.has("role")) delta.put("role", msg.optString("role"))
-        if (msg.has("content")) delta.put("content", msg.optString("content"))
-        val reasoning = msg.optString("reasoning_content")
-        if (reasoning.isNotEmpty()) delta.put("reasoning_content", reasoning)
+        (msg.opt("role") as? String)?.let { delta.put("role", it) }
+        if (msg.has("content")) delta.put("content", msg.opt("content") ?: JSONObject.NULL)
+        (msg.opt("reasoning_content") as? String)?.let { delta.put("reasoning_content", it) }
         val toolCalls = msg.optJSONArray("tool_calls")
-        if (toolCalls != null && toolCalls.length() > 0) delta.put("tool_calls", toolCalls)
+        if (toolCalls != null && toolCalls.length() > 0) {
+            val indexed = JSONArray()
+            for (i in 0 until toolCalls.length()) {
+                val call = toolCalls.optJSONObject(i) ?: continue
+                indexed.put(JSONObject(call.toString())
+                    .put("index", (call.opt("index") as? Number)?.toInt() ?: i))
+            }
+            if (indexed.length() > 0) delta.put("tool_calls", indexed)
+        }
 
         fun head(): JSONObject = JSONObject()
             .put("id", id)
@@ -592,10 +615,13 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
         val sb = StringBuilder()
         sb.append("data: ").append(head().put("choices", JSONArray().put(
-            JSONObject().put("index", 0).put("delta", delta))).toString()).append("\n\n")
+            JSONObject().put("index", 0).put("delta", delta)
+                .put("finish_reason", JSONObject.NULL))).toString()).append("\n\n")
+        val reason = (first.opt("finish_reason") as? String)
+            ?.takeIf { it.isNotEmpty() } ?: "stop"
         val finish = head().put("choices", JSONArray().put(
-            JSONObject().put("index", 0)
-                .put("finish_reason", first.optString("finish_reason", "stop"))))
+            JSONObject().put("index", 0).put("delta", JSONObject())
+                .put("finish_reason", reason)))
         root.optJSONObject("usage")?.let { finish.put("usage", it) }
         sb.append("data: ").append(finish.toString()).append("\n\n")
         sb.append("data: [DONE]\n\n")
@@ -616,7 +642,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         }
         val d = try {
             wsGet(cookie, EP_CREDITS).optJSONObject("data")
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             report(account.uid, ChannelErrors.CREDITS, msgOf(e))
             return@withContext null
         } ?: run {
@@ -694,7 +720,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         }
         val pending = try {
             popupGet(cookie, EP_POPUPS)
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
             return@withContext CheckinResult.Failed(msgOf(e))
         }
@@ -711,14 +737,16 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             if (e.bizCode == CODE_POPUP_GONE) return@withContext CheckinResult.AlreadyClaimed
             report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
             return@withContext CheckinResult.Failed(msgOf(e))
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
             return@withContext CheckinResult.Failed(msgOf(e))
         }
         val after = totalOf(cookie)
         ChannelErrors.clearFor(id, account.uid, ChannelErrors.CHECKIN)
         if (before < 0 || after < 0) {
-            return@withContext CheckinResult.Claimed(0.0, "积分")
+            return@withContext CheckinResult.Failed(
+                "已提交领取，但余额读取失败，无法确认是否到账，请稍后到积分页核对"
+            )
         }
         val delta = after - before
         when {
@@ -745,7 +773,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         }
         try {
             popupGet(cookie, EP_POPUPS)
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
             return@withContext null
         }
@@ -784,14 +812,16 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 if (e.bizCode == CODE_POPUP_GONE) return@withContext CheckinResult.AlreadyClaimed
                 report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
                 return@withContext CheckinResult.Failed(msgOf(e))
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
                 return@withContext CheckinResult.Failed(msgOf(e))
             }
             val after = totalOf(cookie)
             ChannelErrors.clearFor(id, account.uid, ChannelErrors.CHECKIN)
             if (before < 0 || after < 0) {
-                return@withContext CheckinResult.Claimed(0.0, "积分")
+                return@withContext CheckinResult.Failed(
+                    "已提交领取，但余额读取失败，无法确认是否到账，请稍后到积分页核对"
+                )
             }
             val delta = after - before
             when {
@@ -841,7 +871,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             throw RefreshFailure.Other(msgOf(e))
         } catch (e: java.io.IOException) {
             throw RefreshFailure.Network(msgOf(e))
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw RefreshFailure.Other(msgOf(e))
         }
         val bearer = bearerOf(list)
@@ -854,7 +884,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             val base = m.optString("base_url").ifEmpty { m.optString("baseUrl") }.trim()
             if (mid.isNotEmpty() && base.isNotEmpty()) bases[mid] = base
         }
-        if (bases.isNotEmpty()) modelBaseUrls = bases
+        cacheBaseUrls(account, bases)
         account.copy(
             accessToken = bearer,
             refreshToken = cookie,

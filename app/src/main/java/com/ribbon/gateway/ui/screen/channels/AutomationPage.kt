@@ -104,11 +104,13 @@ private class AutomationTaskRun(
     }
 
     fun accept(p: TaskProgress) {
-        if (p.runId != runId) return
-        if (p.active) pendingTerminalRuns.add(p.runId)
-        progress = p
-        results = results + p.perAccount
-        if (!p.active && pendingTerminalRuns.remove(p.runId)) onRunFinished(p)
+        synchronized(this) {
+            if (p.runId != runId) return
+            if (p.active) pendingTerminalRuns.add(p.runId)
+            progress = p
+            results = results + p.perAccount
+            if (!p.active && pendingTerminalRuns.remove(p.runId)) onRunFinished(p)
+        }
     }
 
     val canRetry: Boolean
@@ -135,7 +137,7 @@ private fun rememberAutomationTaskRun(
     onRunFinished: (TaskProgress) -> Unit = {},
     action: suspend (Account) -> TaskOutcome,
 ): AutomationTaskRun {
-    val context = LocalContext.current
+    val context = LocalContext.current.applicationContext
     val state = remember(context, provider, kind) {
         automationTaskRuns.getOrPut("$provider/$kind") {
             AutomationTaskRun(context, provider, kind, accounts, allowSavedRetry, action, onRunFinished)
@@ -241,18 +243,24 @@ private class AutomationPageState(
             if (force) forcedRefreshQueued = true
             return
         }
-        if (!force && loadedAtMs > 0L || accounts.isEmpty()) return
-        loading = true
         val currentAccounts = accounts
         val currentUids = currentAccounts.map { it.uid }.toSet()
         snapshots = snapshots.filterKeys { it in currentUids }
+        val pendingAccounts = if (force) currentAccounts else {
+            currentAccounts.filter { snapshots[it.uid] == null }
+        }
+        if (pendingAccounts.isEmpty()) {
+            loadedAtMs = System.currentTimeMillis()
+            return
+        }
+        loading = true
         if (force && provider == "dumate") {
             val ch = ChannelRegistry.byId("dumate") as? DumateChannel
             currentAccounts.forEach { ch?.invalidateTaskCache(it.uid) }
         }
         scope.launch {
             try {
-                currentAccounts.map { account ->
+                pendingAccounts.map { account ->
                     async {
                         queryPermits.withPermit {
                             val snap = try {
@@ -266,7 +274,9 @@ private class AutomationPageState(
                                 )
                             }
                             synchronized(this@AutomationPageState) {
-                                snapshots = snapshots + (account.uid to snap)
+                                if (accounts.any { it.uid == account.uid }) {
+                                    snapshots = snapshots + (account.uid to snap)
+                                }
                             }
                         }
                     }
@@ -277,6 +287,8 @@ private class AutomationPageState(
                 if (forcedRefreshQueued) {
                     forcedRefreshQueued = false
                     reload(force = true)
+                } else if (accounts.any { snapshots[it.uid] == null }) {
+                    reload()
                 }
             }
         }
@@ -292,9 +304,10 @@ private class AutomationPageState(
 
     /** 批次终态只处理一次：先更新本地状态，再强制回查。 */
     fun onRunFinished(key: String, progress: TaskProgress) {
-        val first = synchronized(this) { handledRunIds.add(progress.runId) }
-        if (!first) return
-        executionVersion++
+        synchronized(this) {
+            if (!handledRunIds.add(progress.runId)) return
+            executionVersion++
+        }
         applyTaskResults(key, progress)
         reload(force = true)
     }
@@ -446,15 +459,17 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                 ?: return AccountTaskSnapshot(
                     account.uid, error = ch.lastTaskError.ifEmpty { "任务查询失败" })
             AccountTaskSnapshot(account.uid, tasks = tasks.map { task ->
+                val loginReward = task.key == "desktop_login" || task.key == "mobile_login"
                 AccountTask(
                     key = task.key,
                     title = taskTitle(task.key),
-                    description = "新用户登录奖励",
+                    description = if (loginReward) "客户端登录奖励" else "账号任务",
                     detail = "+" + task.points + " 积分",
-                    eligible = !task.claimed,
-                    stateLabel = if (task.claimed) "已领取" else "可领取",
+                    eligible = loginReward && task.claimable,
+                    stateLabel = raccoonTaskState(task),
                     done = task.claimed,
-                    started = task.claimed,
+                    started = task.claimed ||
+                        task.status.equals("in_progress", ignoreCase = true),
                     payload = task,
                 )
             })
@@ -564,8 +579,12 @@ private suspend fun executeAccountTask(
     }
     "raccoon" -> {
         val ch = ChannelRegistry.byId("raccoon") as? RaccoonChannel
-        val platform = if (key.startsWith("mobile")) "mobile" else "desktop"
-        checkinTaskOutcome(ch?.claimLoginReward(account, platform))
+        val result = when (key) {
+            "desktop_login" -> ch?.claimLoginReward(account, "desktop")
+            "mobile_login" -> ch?.claimLoginReward(account, "mobile")
+            else -> return TaskOutcome.Failed("该任务没有自动领取入口")
+        }
+        checkinTaskOutcome(result)
     }
     "xfyun" -> {
         val ch = ChannelRegistry.byId("xfyun") as? XfyunChannel
@@ -1182,8 +1201,11 @@ fun AutomationPage(
             EmptyBlock("该渠道没有账号，请先登录")
             return
         }
+        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
         LazyColumn(
             Modifier.fillMaxSize(),
+            state = listState,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(
                 start = WbTheme.dimens.md,
                 top = WbTheme.dimens.md,
@@ -1203,7 +1225,18 @@ fun AutomationPage(
                 item { LoomySingleAccountControls(state) }
             }
         }
+        }
     }
+}
+
+/** Raccoon 非领取任务展示上游状态，不把未领取写成可领取。 */
+private fun raccoonTaskState(task: RaccoonChannel.LoginTask): String = when {
+    task.claimed -> "已领取"
+    task.claimable -> "已达成，可领取"
+    task.status.equals("in_progress", ignoreCase = true) -> "进行中"
+    task.status.equals("pending", ignoreCase = true) -> "待完成"
+    task.status.isBlank() || task.status.equals("unknown", ignoreCase = true) -> "状态未知"
+    else -> "当前进度：" + task.status
 }
 
 /** Raccoon 任务 key 转中文名。 */

@@ -26,6 +26,7 @@ import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.net.SseParser
 import com.ribbon.gateway.store.Account
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -198,7 +199,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     retryAfter = resp.header("Retry-After"),
                 )
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("QoderCN", "对话请求失败", e)
             ChatResult.Failed(-1, ErrorKind.Unknown, e.message ?: "网络错误")
         }
@@ -426,22 +427,26 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         override fun close() { source.close() }
 
         private fun nextFrame(): ByteArray? {
-            while (events.hasNext()) {
+            while (!finished && events.hasNext()) {
                 val e = events.next()
-                if (e.isDone) break
+                if (e.isDone) {
+                    finished = true
+                    return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+                }
                 val text = transform(e.data) ?: continue
+                if (text == "[DONE]") {
+                    finished = true
+                    return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+                }
                 return "data: $text\n\n".toByteArray(Charsets.UTF_8)
-            }
-            if (!finished) {
-                finished = true
-                return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
             }
             return null
         }
 
         private fun transform(data: String): String? {
             val t = data.trim()
-            if (t.isEmpty() || t == "[DONE]") return null
+            if (t.isEmpty()) return null
+            if (t == "[DONE]") return t
             val outer = runCatching { JSONObject(t) }.getOrElse { return null }
             val status = when (val v = outer.opt("statusCodeValue")) {
                 is Number -> v.toInt()
@@ -451,17 +456,17 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             }
             if (status != 200) {
                 val detail = outer.optString("body").ifEmpty { t }
-                val bizCode = runCatching { JSONObject(detail).optInt("code", -1) }.getOrDefault(-1)
-                return JSONObject().put("error", JSONObject()
-                    .put("message", QoderCNChannel.briefError(status, detail))
-                    .put("type", "qoder_upstream_error")
-                    .put("code", if (bizCode > 0) bizCode else status)).toString()
+                return errorPayload(status, detail)
             }
             val inner = outer.optString("body")
-            if (inner.isEmpty() || inner == "[DONE]") return null
+            if (inner.isEmpty()) return null
+            if (inner == "[DONE]") return inner
             if (inner == "null") return null
             val io = runCatching { JSONObject(inner) }.getOrElse { return null }
             if (io.length() == 0) return null
+            if (io.optJSONObject("error") != null ||
+                (io.has("code") && io.optJSONArray("choices") == null)
+            ) return errorPayload(status, inner)
             io.optJSONArray("choices")?.let { choices ->
                 for (i in 0 until choices.length()) {
                     val d = choices.optJSONObject(i)?.optJSONObject("delta") ?: continue
@@ -474,6 +479,30 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
             }
             return io.toString()
+        }
+
+        private fun errorPayload(status: Int, detail: String): String {
+            val root = runCatching { JSONObject(detail) }.getOrNull()
+            val nested = root?.optJSONObject("error")
+            val rawCode = nested?.opt("code") ?: root?.opt("code")
+            val bizCode = when (rawCode) {
+                is Number -> rawCode.toInt()
+                is String -> rawCode.trim().toIntOrNull() ?: -1
+                else -> root?.optInt("statusCodeValue", -1) ?: -1
+            }
+            val code = if (bizCode >= 0) bizCode else status
+            val type = when (code) {
+                110, 402 -> "insufficient_quota"
+                10605 -> "queued"
+                429 -> "model_concurrency_limit_exceeded"
+                401 -> "authentication_error"
+                403 -> "rate_limit_error"
+                else -> "qoder_upstream_error"
+            }
+            return JSONObject().put("error", JSONObject()
+                .put("message", QoderCNChannel.briefError(status, detail))
+                .put("type", type)
+                .put("code", code)).toString()
         }
     }
 
@@ -519,7 +548,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
                 out.map { it.optString("id") }
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS, e.message ?: "模型列表解析失败")
             emptyList()
         }
@@ -624,7 +653,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     enterpriseId = if (orgId.isNotEmpty() || orgName.isNotEmpty()) "$orgId|$orgName" else "",
                 ))
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             Poll.Fail(e.message ?: "网络错误")
         }
     }
@@ -669,7 +698,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .post(body.toString().toRequestBody(JSON)).build()
         val resp = try {
             Http.client.newCall(req).execute()
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }
         resp.use {
@@ -734,7 +763,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 ChannelErrors.clearFor(id, account.uid, ChannelErrors.CREDITS)
                 Credits(total = cycle, unit = "积分", packages = pkgs)
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, e.message ?: "额度查询失败")
             null
         }
@@ -763,7 +792,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 ChannelErrors.clearFor(id, acc.uid, ChannelErrors.CHECKIN)
                 root
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ChannelErrors.reportFor(id, acc.uid, ChannelErrors.CHECKIN, e.message ?: "网络错误")
             null
         }
@@ -870,7 +899,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 ChannelErrors.clearFor(id, account.uid, ChannelErrors.CHECKIN)
                 result
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ChannelErrors.reportFor(id, account.uid, ChannelErrors.CHECKIN, "领取 ${e.message ?: "网络错误"}")
             CheckinResult.Failed("领取失败：${e.message ?: "网络错误"}")
         }

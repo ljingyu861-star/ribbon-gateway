@@ -27,12 +27,13 @@ Ribbon 把这些账号统一收进来，对外只暴露一个 `http://127.0.0.1:
 
 ## 支持的渠道
 
-按登录方式分组：
+当前在册 12 个渠道，按登录方式分组：
 
-- **短信登录**：AutoClaw、Loomy、Raccoon
-- **OAuth 授权**：Trae、Qoder、Dumate、MiniMax、QwenOffice、
+- **短信登录（SMS）**：AutoClaw、Loomy
+- **设备码登录（DEVICE_CODE）**：MiniMax Code
+- **OAuth 授权（OAUTH）**：TRAE、Qoder、Dumate 搭子、千问办公、
   WorkBuddy、WorkBuddy 国际版
-- **Cookie 登录**：Xfyun（讯飞星辰）、Meoo
+- **Cookie 登录（COOKIE）**：Raccoon、Xfyun（讯飞星辰）、Meoo
 
 **所有在册渠道都是真实登录**，没有网页兜底 —— 每个渠道的 `loginKind`
 与对应协议实现都已对齐。

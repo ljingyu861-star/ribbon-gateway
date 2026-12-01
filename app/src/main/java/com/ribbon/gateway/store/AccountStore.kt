@@ -58,6 +58,7 @@ class AccountStore(
     /** 删除账号。按渠道+uid 定位，跨渠道同 uid 不串号。 */
     fun remove(provider: String, uid: String) {
         pool.remove(provider, uid)
+        com.ribbon.gateway.data.ModelCatalog.removeAccount(provider, uid)
     }
 
     /** 设置账号优先级。数字越小越优先选号。 */
@@ -288,9 +289,18 @@ class AccountStore(
 
     /** 启用/停用某渠道的所有账号。启用时补挂自动续期。 */
     fun setProviderEnabled(provider: String, enabled: Boolean) {
-        pool.byProvider(provider).forEach { acc ->
-            pool.update(acc.provider, acc.uid) { it.copy(enabled = enabled) }
-            if (enabled) armAutoRenew(acc.copy(enabled = true), queryCredits = false)
+        val changed = pool.byProvider(provider)
+            .filter { it.enabled != enabled }
+            .map { it.copy(enabled = enabled) }
+        if (changed.isNotEmpty()) {
+            pool.putAll(changed) { current, incoming ->
+                if (current.enabled == enabled) current else current.copy(enabled = enabled)
+            }
+        }
+        if (enabled) {
+            pool.byProvider(provider).forEach { acc ->
+                armAutoRenew(acc, queryCredits = false)
+            }
         }
     }
 
@@ -436,7 +446,7 @@ class AccountStore(
                 lastErrorKind = "",
                 lastErrorMsg = "",
             )
-        } ?: renewed
+        } ?: return null
         logRenew(acc, ok = true)
         return merged
     }
@@ -455,14 +465,17 @@ class AccountStore(
     /** 拉取账号可用模型并写回 knownModels，供 Router 解析裸模型名。 */
     suspend fun fetchAndCacheModels(
         acc: Account,
-        ticket: com.ribbon.gateway.data.ModelCatalog.FetchTicket =
-            com.ribbon.gateway.data.ModelCatalog.beginFetch(acc.provider),
+        // 兼容既有调用方；ticket 由渠道内部管理，外层不再 beginFetch 顶掉渠道写入。
+        ticket: com.ribbon.gateway.data.ModelCatalog.FetchTicket? = null,
     ): List<String> {
         val ch = com.ribbon.gateway.channel.ChannelRegistry.of(acc) ?: return emptyList()
-        val models = runCatching { ch.fetchModels(acc) }.getOrDefault(emptyList())
+        val models = runCatching {
+            kotlinx.coroutines.withContext(
+                com.ribbon.gateway.data.ModelCatalog.accountContext(acc.provider, acc.uid)
+            ) { ch.fetchModels(acc) }
+        }.getOrDefault(emptyList())
         if (models.isEmpty()) return emptyList()
-        // 拉取期间已有更新一轮启动，旧结果不写回账号池
-        if (!com.ribbon.gateway.data.ModelCatalog.isCurrent(ticket)) return models
+        // knownModels 只代表该账号自己的真实上游结果；目录由渠道按账号贡献另行维护。
         pool.update(acc.provider, acc.uid) {
             if (it.knownModels == models) it else it.copy(knownModels = models)
         }

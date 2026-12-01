@@ -98,7 +98,10 @@ internal fun WallpaperLibPage(onBack: () -> Unit) {
             StNote(error.orEmpty(), tone = StTone.BAD)
         }
         Spacer(Modifier.height(WbTheme.dimens.lg))
+        val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+        com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = gridState.isScrollInProgress) {
         LazyVerticalGrid(
+            state = gridState,
             columns = GridCells.Fixed(2),
             modifier = Modifier.weight(1f).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(WbTheme.dimens.md),
@@ -118,6 +121,7 @@ internal fun WallpaperLibPage(onBack: () -> Unit) {
                 )
             }
         }
+        }
         Spacer(Modifier.height(StSpace.bottomInset))
     }
 }
@@ -128,8 +132,10 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
     val revision by WallpaperPreferences.revision.collectAsState()
     val appearance = remember(context, revision) { WallpaperPreferences.read(context) }
     val dark = WbTheme.colors.isDark
+    val scrollState = rememberScrollState()
+    com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = scrollState.isScrollInProgress) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        Modifier.fillMaxSize().verticalScroll(scrollState)
             .padding(horizontal = WbTheme.dimens.pageMargin),
     ) {
         WallpaperPageHeader("外观与配色", onBack)
@@ -156,6 +162,7 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
             )
         }
         Spacer(Modifier.height(StSpace.bottomInset))
+    }
     }
 }
 
