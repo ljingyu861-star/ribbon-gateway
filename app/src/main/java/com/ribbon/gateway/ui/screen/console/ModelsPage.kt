@@ -3,6 +3,7 @@ package com.ribbon.gateway.ui.screen.console
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -74,6 +75,12 @@ class ModelsPage : WbPage {
         var error by remember { mutableStateOf<String?>(null) }
         var noAccount by remember { mutableStateOf(false) }
         var reloadKey by remember { mutableIntStateOf(0) }
+        var askProbe by remember { mutableStateOf(false) }
+        var probing by remember { mutableStateOf(false) }
+        var probeDone by remember { mutableIntStateOf(0) }
+        var probeTotal by remember { mutableIntStateOf(0) }
+        var probeVersion by remember { mutableIntStateOf(0) }
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
         val appContext = context.applicationContext
 
         suspend fun load(force: Boolean) {
@@ -138,7 +145,7 @@ class ModelsPage : WbPage {
                         maxLines = 1,
                     )
                 }
-                // 「同步」= 重新拉清单（只读，不消耗额度）。
+                // 「同步」= 重新拉清单（只读，不消耗额度）；长按 = 深度校验模型可用性。
                 SyncButton(
                     loading = loading,
                     onClick = {
@@ -148,6 +155,7 @@ class ModelsPage : WbPage {
                             reloadKey += 1
                         }
                     },
+                    onLongClick = { if (!probing && !loading) askProbe = true },
                 )
             }
 
@@ -176,6 +184,54 @@ class ModelsPage : WbPage {
             Spacer(Modifier.height(tokens.cardGap))
 
             val current = items
+            if (askProbe) {
+                com.ribbon.gateway.ui.core.components.WbDialog(
+                    title = "深度校验模型",
+                    message = "对「" + channelName(selectedId) + "」的 " +
+                        (current?.size ?: 0) + " 个模型逐个发起一次最小对话，确认真实可用。" +
+                        "不可用的模型会自动关闭开关，可手动重新打开。",
+                    confirmText = "开始校验",
+                    onConfirm = {
+                        askProbe = false
+                        if (!probing && !current.isNullOrEmpty()) {
+                            probing = true
+                            probeDone = 0
+                            probeTotal = current.size
+                            val done = java.util.concurrent.atomic.AtomicInteger(0)
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        probeModels(appContext, store, selectedId, current) { _, _ ->
+                                            withContext(Dispatchers.Main) {
+                                                probeDone = done.incrementAndGet()
+                                                probeVersion += 1
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    probing = false
+                                    probeVersion += 1
+                                }
+                            }
+                        }
+                    },
+                    onDismiss = { askProbe = false },
+                )
+            }
+            if (probing) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = tokens.pageMargin, vertical = tokens.gapXs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CcText(
+                        text = "校验中 " + probeDone + "/" + probeTotal,
+                        style = tokens.label,
+                        color = tokens.textSecondary,
+                    )
+                }
+            }
             Box(Modifier.fillMaxSize()) {
                 when {
                     loading -> WbCard(
@@ -219,6 +275,7 @@ class ModelsPage : WbPage {
                                 item = item,
                                 providerId = selectedId,
                                 context = appContext,
+                                probeVersion = probeVersion,
                                 onToggle = { visible ->
                                     ModelPrefs.setVisible(
                                         appContext,
@@ -365,18 +422,28 @@ private fun ChannelTab(
     }
 }
 
-/** 同步按钮：点击重新拉模型清单（只读，不产生调用）。 */
+/** 同步按钮：点击重新拉模型清单（只读，不产生调用）；长按进入深度校验。 */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun SyncButton(
     loading: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
 ) {
-    com.ribbon.gateway.ui.core.components.WbButton(
-        text = if (loading) "同步中" else "同步",
-        onClick = onClick,
-        busy = loading,
-        style = com.ribbon.gateway.ui.core.components.WbButtonStyle.Secondary,
-    )
+    Box(
+        Modifier.combinedClickable(
+            enabled = !loading,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        ),
+    ) {
+        com.ribbon.gateway.ui.core.components.WbButton(
+            text = if (loading) "同步中" else "同步",
+            onClick = onClick,
+            busy = loading,
+            style = com.ribbon.gateway.ui.core.components.WbButtonStyle.Secondary,
+        )
+    }
 }
 
 @Composable
@@ -385,6 +452,7 @@ private fun ModelCard(
     item: ModelItem,
     providerId: String,
     context: android.content.Context,
+    probeVersion: Int,
     onToggle: (Boolean) -> Unit,
 ) {
     val modelKey = providerId + "/" + item.id
@@ -392,6 +460,9 @@ private fun ModelCard(
     var checked by remember(modelKey) {
         mutableStateOf(ModelPrefs.isVisible(context, modelKey))
     }
+    // 校验结果随 probeVersion 重新读取（在校验完成后刷新徽章与开关）。
+    val probe = remember(modelKey, probeVersion) { ModelPrefs.probeState(context, modelKey) }
+    LaunchedEffect(modelKey, probeVersion) { checked = ModelPrefs.isVisible(context, modelKey) }
 
     WbCard() {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -410,6 +481,14 @@ private fun ModelCard(
                         WbBadge(
                             text = item.rateText,
                             tone = if (item.free) WbBadgeTone.Ok else WbBadgeTone.Neutral,
+                            modifier = Modifier.padding(top = tokens.gapXs),
+                        )
+                    }
+                    if (probe != 0) {
+                        Spacer(Modifier.width(tokens.gapXs))
+                        WbBadge(
+                            text = if (probe == 1) "可用" else "不可用",
+                            tone = if (probe == 1) WbBadgeTone.Ok else WbBadgeTone.Bad,
                             modifier = Modifier.padding(top = tokens.gapXs),
                         )
                     }
@@ -444,4 +523,93 @@ private fun CenterHint(tokens: ConsoleTokens, text: String) {
             align = TextAlign.Center,
         )
     }
+}
+
+/**
+ * 深度校验：对每个模型用真实 chat 请求验证可用性。
+ * 只把「上游真的返回了数据」判为可用；模型级错误（不存在/无权限）判为不可用，
+ * 账号级问题（凭据失效、限流、额度）换下一个账号重试，避免误判模型。
+ */
+private suspend fun probeModels(
+    ctx: android.content.Context,
+    store: AccountStore,
+    pid: String,
+    models: List<ModelItem>,
+    onProgress: (Int, String) -> Unit,
+) {
+    val snap = store.snapshot()
+    val accounts = snap.filter { it.provider == pid && it.enabled }
+        .ifEmpty { snap.filter { it.provider == pid } }
+        .sortedWith(compareByDescending<com.ribbon.gateway.store.Account> {
+            !it.authInvalid && !it.riskActive(System.currentTimeMillis()) && it.credits > 0
+        }.thenByDescending { it.credits })
+    if (accounts.isEmpty()) return
+    val ch = ChannelRegistry.byId(pid) ?: return
+
+    // 每个模型按顺序最多试 3 个账号，账号级错误继续换号，模型级错误直接判不可用
+    val sem = kotlinx.coroutines.sync.Semaphore(3)
+    val counter = java.util.concurrent.atomic.AtomicInteger(0)
+    kotlinx.coroutines.coroutineScope {
+        models.map { item ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    val ok = probeOne(ch, accounts, item.id)
+                    ModelPrefs.applyProbeResult(ctx, "$pid/${item.id}", ok)
+                    onProgress(counter.incrementAndGet(), item.id)
+                }
+            }
+        }.awaitAll()
+    }
+}
+
+/** 单模型探测：返回 true 表示上游确实能返回内容。 */
+private suspend fun probeOne(
+    ch: com.ribbon.gateway.channel.Channel,
+    accounts: List<com.ribbon.gateway.store.Account>,
+    modelId: String,
+): Boolean {
+    for (acc in accounts.take(3)) {
+        val body = org.json.JSONObject()
+            .put("model", modelId)
+            .put("stream", true)
+            .put("max_tokens", 16)
+            .put(
+                "messages",
+                org.json.JSONArray().put(
+                    org.json.JSONObject().put("role", "user").put("content", "hi"),
+                ),
+            )
+        val result = runCatching { ch.chat(acc, body) }.getOrNull() ?: continue
+        when (result) {
+            is com.ribbon.gateway.channel.ChatResult.Streaming -> {
+                // 读到任意字节即认为模型可正常返回；读不到算失败
+                val stream = result.stream
+                val ok = runCatching {
+                    val buf = ByteArray(256)
+                    var read = 0
+                    val deadline = System.currentTimeMillis() + 30_000L
+                    while (read <= 0 && System.currentTimeMillis() < deadline) {
+                        val n = stream.read(buf)
+                        if (n > 0) { read = n; break }
+                        if (n < 0) break
+                    }
+                    read > 0
+                }.getOrDefault(false)
+                runCatching { stream.close() }
+                if (ok) return true
+            }
+            is com.ribbon.gateway.channel.ChatResult.Failed -> {
+                when (result.kind) {
+                    // 模型本身不可用：不存在、无权限、参数被拒
+                    com.ribbon.gateway.channel.ErrorKind.ModelGone,
+                    com.ribbon.gateway.channel.ErrorKind.PolicyBlocked,
+                    com.ribbon.gateway.channel.ErrorKind.ParamError,
+                    -> return false
+                    // 账号级问题：换下一个账号再判断
+                    else -> Unit
+                }
+            }
+        }
+    }
+    return false
 }

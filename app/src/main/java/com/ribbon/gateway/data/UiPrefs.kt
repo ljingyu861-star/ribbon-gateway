@@ -89,4 +89,24 @@ object ModelPrefs {
     fun unmarkFreeQuota(ctx: Context, modelKey: String) {
         sp(ctx).edit().remove("$K_FREE_QUOTA/$modelKey").apply()
     }
+
+    // ---- 深度校验结果：0 未校验 / 1 可用 / 2 不可用 ----
+    private const val K_PROBE = "probe_state"
+
+    fun probeState(ctx: Context, modelKey: String): Int =
+        sp(ctx).getInt("$K_PROBE/$modelKey", 0)
+
+    fun setProbeState(ctx: Context, modelKey: String, state: Int) {
+        sp(ctx).edit().putInt("$K_PROBE/$modelKey", state).apply()
+    }
+
+    /** 一次校验写入结果；不可用时同时关闭该模型开关。 */
+    fun applyProbeResult(ctx: Context, modelKey: String, ok: Boolean) {
+        sp(ctx).edit()
+            .putInt("$K_PROBE/$modelKey", if (ok) 1 else 2)
+            .apply {
+                if (!ok) putBoolean("$K_VISIBLE/$modelKey", false)
+            }
+            .apply()
+    }
 }
