@@ -39,7 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import com.ribbon.gateway.channel.Channel
+import com.ribbon.gateway.channel.ChatChannel
 import com.ribbon.gateway.channel.ChannelErrors
 import com.ribbon.gateway.channel.ChannelRegistry
 import com.ribbon.gateway.store.AccountStore
@@ -552,7 +552,7 @@ private suspend fun probeModels(
             !it.authInvalid && !it.riskActive(System.currentTimeMillis()) && it.credits > 0
         }.thenByDescending { it.credits })
     if (accounts.isEmpty()) return
-    val ch = ChannelRegistry.byId(pid) ?: return
+    val ch = ChannelRegistry.byId(pid) as? ChatChannel ?: return
 
     // 每个模型按顺序最多试 3 个账号，账号级错误继续换号，模型级错误直接判不可用
     val sem = Semaphore(3)
@@ -572,7 +572,7 @@ private suspend fun probeModels(
 
 /** 单模型探测：返回 true 表示上游确实能返回内容。 */
 private suspend fun probeOne(
-    ch: Channel,
+    ch: ChatChannel,
     accounts: List<com.ribbon.gateway.store.Account>,
     modelId: String,
 ): Boolean {
