@@ -71,11 +71,7 @@ fun WbAppRoot(
         val appearance = remember(context, preferenceRevision) { WallpaperPreferences.read(context) }
         val base = WbTheme.colors
         val colors = remember(base, selection, tone, appearance) {
-            if (selection.isCustom) wallpaperColors(
-                if (tone.dark) WbWallpaperDark else WbWallpaperLight,
-                tone,
-                appearance,
-            ) else base
+            if (selection.isCustom) wallpaperColors(base, tone, appearance) else base
         }
         val view = LocalView.current
         DisposableEffect(view, colors.isDark) {
@@ -115,6 +111,7 @@ private fun WbAppScaffold(
     val dimens = WbTheme.dimens
     val reduceMotion = WbTheme.reduceMotion
     val wallpaperBackdrop = rememberLayerBackdrop()
+    val backdrop = rememberLayerBackdrop()
     val scope = rememberCoroutineScope()
     val pageSpec: AnimationSpec<Float> = if (reduceMotion) {
         snap()
@@ -151,13 +148,14 @@ private fun WbAppScaffold(
             Box(
                 Modifier
                     .fillMaxSize()
+                    .layerBackdrop(backdrop)
                     .windowInsetsPadding(WindowInsets.statusBars),
             ) {
                 CompositionLocalProvider(LocalGlassBackdrop provides wallpaperBackdrop) {
                     HorizontalPager(
                         state = pagerState,
                         modifier = Modifier.fillMaxSize(),
-                        beyondViewportPageCount = 0,
+                        beyondViewportPageCount = 1,
                     ) { index ->
                         val tab = tabs.getOrNull(index) ?: return@HorizontalPager
                         Box(Modifier.fillMaxSize()) {
@@ -167,7 +165,7 @@ private fun WbAppScaffold(
                 }
             }
             GlassBottomBar(
-                pageBackdrop = wallpaperBackdrop,
+                pageBackdrop = if (reduceMotion) wallpaperBackdrop else backdrop,
                 items = tabs.map { it.icon to it.label },
                 selectedIndex = pagerState.currentPage,
                 pageOffset = pageOffset,

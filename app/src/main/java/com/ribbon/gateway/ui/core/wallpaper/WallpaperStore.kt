@@ -39,7 +39,6 @@ internal data class WallpaperTone(
 
 internal data class WallpaperAppearance(
     val followColors: Boolean = true,
-    val surfaceAlpha: Float = 0.62f,
     val lightScrim: Float = 0.10f,
     val darkScrim: Float = 0.24f,
 )
@@ -314,7 +313,6 @@ internal object WallpaperStore {
 internal object WallpaperPreferences {
     private const val PreferencesName = "ribbon_wallpaper_appearance"
     private const val KeyFollow = "follow"
-    private const val KeySurface = "surface"
     private const val KeyLightScrim = "light_scrim"
     private const val KeyDarkScrim = "dark_scrim"
     private val revisions = MutableStateFlow(0)
@@ -325,7 +323,6 @@ internal object WallpaperPreferences {
         val preferences = context.getSharedPreferences(PreferencesName, Context.MODE_PRIVATE)
         return WallpaperAppearance(
             followColors = preferences.getBoolean(KeyFollow, true),
-            surfaceAlpha = preferences.getFloat(KeySurface, 0.62f).coerceIn(0.25f, 1f),
             lightScrim = preferences.getFloat(KeyLightScrim, 0.10f).coerceIn(0f, 0.70f),
             darkScrim = preferences.getFloat(KeyDarkScrim, 0.24f).coerceIn(0f, 0.80f),
         )
@@ -335,7 +332,6 @@ internal object WallpaperPreferences {
         val value = transform(read(context))
         context.getSharedPreferences(PreferencesName, Context.MODE_PRIVATE).edit()
             .putBoolean(KeyFollow, value.followColors)
-            .putFloat(KeySurface, value.surfaceAlpha.coerceIn(0.25f, 1f))
             .putFloat(KeyLightScrim, value.lightScrim.coerceIn(0f, 0.70f))
             .putFloat(KeyDarkScrim, value.darkScrim.coerceIn(0f, 0.80f))
             .apply()

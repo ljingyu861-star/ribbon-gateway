@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -104,10 +107,11 @@ private fun StaticWallpaper(file: java.io.File, modifier: Modifier) {
 
 @Composable
 private fun GifWallpaper(file: java.io.File, animate: Boolean, modifier: Modifier) {
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var imageView: ImageView? = null
+    val imageView = remember { mutableStateOf<ImageView?>(null) }
     fun updatePlayback() {
-        val drawable = imageView?.drawable as? AnimatedImageDrawable ?: return
+        val drawable = imageView.value?.drawable as? AnimatedImageDrawable ?: return
         if (animate && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             drawable.start()
         } else {
@@ -116,48 +120,53 @@ private fun GifWallpaper(file: java.io.File, animate: Boolean, modifier: Modifie
     }
     AndroidView(
         modifier = modifier,
-        factory = { context ->
-            ImageView(context).apply {
+        factory = { viewContext ->
+            ImageView(viewContext).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    runCatching {
-                        val source = ImageDecoder.createSource(file)
-                        val drawable = ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                            val largest = maxOf(info.size.width, info.size.height)
-                            if (largest > 2560) {
-                                val ratio = 2560f / largest
-                                decoder.setTargetSize(
-                                    (info.size.width * ratio).toInt(),
-                                    (info.size.height * ratio).toInt(),
-                                )
-                            }
-                        }
-                        setImageDrawable(drawable)
-                        if (drawable is AnimatedImageDrawable) drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                    }
-                }
-                if (drawable == null) {
-                    setImageBitmap(WallpaperStore.preview(context, WallpaperSelection(WallpaperKind.GIF, file)))
-                }
-                imageView = this
-                updatePlayback()
+                imageView.value = this
             }
         },
         update = {
-            imageView = it
+            imageView.value = it
             updatePlayback()
         },
     )
+    LaunchedEffect(file) {
+        imageView.value?.setImageDrawable(null)
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val source = ImageDecoder.createSource(file)
+                    ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val largest = maxOf(info.size.width, info.size.height)
+                        if (largest > 2560) {
+                            val ratio = 2560f / largest
+                            decoder.setTargetSize(
+                                (info.size.width * ratio).toInt(),
+                                (info.size.height * ratio).toInt(),
+                            )
+                        }
+                    }
+                } else {
+                    WallpaperStore.preview(context, WallpaperSelection(WallpaperKind.GIF, file))
+                        ?.let { android.graphics.drawable.BitmapDrawable(context.resources, it) }
+                }
+            }.getOrNull()
+        }
+        if (decoded is AnimatedImageDrawable) decoded.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+        imageView.value?.setImageDrawable(decoded)
+        updatePlayback()
+    }
     DisposableEffect(lifecycleOwner, file, animate) {
         val observer = LifecycleEventObserver { _, _ -> updatePlayback() }
         lifecycleOwner.lifecycle.addObserver(observer)
         updatePlayback()
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            (imageView?.drawable as? AnimatedImageDrawable)?.stop()
-            imageView?.setImageDrawable(null)
-            imageView = null
+            (imageView.value?.drawable as? AnimatedImageDrawable)?.stop()
+            imageView.value?.setImageDrawable(null)
+            imageView.value = null
         }
     }
 }

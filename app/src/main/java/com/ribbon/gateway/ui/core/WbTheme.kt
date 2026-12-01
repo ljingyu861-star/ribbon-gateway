@@ -28,7 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Immutable
-data class WbColors(
+class WbColors(
     val isDark: Boolean,
     val bg: Color,
     val surface: Color,
@@ -70,7 +70,60 @@ data class WbColors(
     val navGlassSpecular: Color,
     val dialogSpecular: Color,
     val translucentSurface: Color,
-)
+) {
+    fun copy(
+        isDark: Boolean = this.isDark,
+        bg: Color = this.bg,
+        surface: Color = this.surface,
+        surfaceHigh: Color = this.surfaceHigh,
+        surfaceHighest: Color = this.surfaceHighest,
+        divider: Color = this.divider,
+        textPrimary: Color = this.textPrimary,
+        textSecondary: Color = this.textSecondary,
+        textTertiary: Color = this.textTertiary,
+        accent: Color = this.accent,
+        accentSolid: Color = this.accentSolid,
+        accentBorder: Color = this.accentBorder,
+        accentSoft: Color = this.accentSoft,
+        onAccent: Color = this.onAccent,
+        ok: Color = this.ok,
+        warn: Color = this.warn,
+        bad: Color = this.bad,
+        badSolid: Color = this.badSolid,
+        okBg: Color = this.okBg,
+        neutralBg: Color = this.neutralBg,
+        okBadgeFg: Color = this.okBadgeFg,
+        warnBadgeFg: Color = this.warnBadgeFg,
+        accentBadgeFg: Color = this.accentBadgeFg,
+        cardTranslucent: Color = this.cardTranslucent,
+        card: Color = this.card,
+        cardAlt: Color = this.cardAlt,
+        cardAltBottom: Color = this.cardAltBottom,
+        cardBorder: Color = this.cardBorder,
+        cardGloss: Color = this.cardGloss,
+        cardSpecular: Color = this.cardSpecular,
+        ripple: Color = this.ripple,
+        textShadow: Color = this.textShadow,
+        iconTint2: Color = this.iconTint2,
+        iconTint3: Color = this.iconTint3,
+        iconTint4: Color = this.iconTint4,
+        iconTint5: Color = this.iconTint5,
+        navGlassFill: Color = this.navGlassFill,
+        navGlassBorder: Color = this.navGlassBorder,
+        navGlassSpecular: Color = this.navGlassSpecular,
+        dialogSpecular: Color = this.dialogSpecular,
+        translucentSurface: Color = this.translucentSurface,
+    ): WbColors = WbColors(
+        isDark, bg, surface, surfaceHigh, surfaceHighest, divider,
+        textPrimary, textSecondary, textTertiary, accent, accentSolid,
+        accentBorder, accentSoft, onAccent, ok, warn, bad, badSolid, okBg,
+        neutralBg, okBadgeFg, warnBadgeFg, accentBadgeFg, cardTranslucent,
+        card, cardAlt, cardAltBottom, cardBorder, cardGloss, cardSpecular,
+        ripple, textShadow, iconTint2, iconTint3, iconTint4, iconTint5,
+        navGlassFill, navGlassBorder, navGlassSpecular, dialogSpecular,
+        translucentSurface,
+    )
+}
 
 val WbColorsLight: WbColors = WbColors(
     isDark = false,
@@ -158,68 +211,6 @@ val WbColorsDark: WbColors = WbColors(
     navGlassSpecular = Color(0xA6FFFFFF),
     dialogSpecular = Color(0x24E8FAFA),
     translucentSurface = Color(0x3D35545C),
-)
-
-/** 亮壁纸上的中性表面：高不透明度浅色承载深字，避免青字青底。 */
-val WbWallpaperLight: WbColors = WbColorsLight.copy(
-    surface = Color(0xA6F4F6F7),
-    surfaceHigh = Color(0xB3E9ECEF),
-    surfaceHighest = Color(0xBFDDE2E6),
-    divider = Color(0x52626D75),
-    textPrimary = Color(0xFF15191D),
-    textSecondary = Color(0xFF343C43),
-    textTertiary = Color(0xFF4E5962),
-    accent = Color(0xFF28516B),
-    accentSolid = Color(0xFF315E7D),
-    accentBorder = Color(0x664D718A),
-    accentSoft = Color(0x29768EA3),
-    onAccent = Color(0xFFFFFFFF),
-    ok = Color(0xFF176B4B),
-    warn = Color(0xFF795109),
-    bad = Color(0xFF9F3541),
-    okBadgeFg = Color(0xFF105A3E),
-    warnBadgeFg = Color(0xFF694306),
-    accentBadgeFg = Color(0xFF244F69),
-    cardTranslucent = Color(0xA6F4F6F7),
-    card = Color(0xB8F7F8F9),
-    cardAlt = Color(0xA6E9ECEF),
-    cardAltBottom = Color(0xA6DDE3E7),
-    cardBorder = Color(0x52FFFFFF),
-    cardGloss = Color(0x24FFFFFF),
-    cardSpecular = Color(0x80FFFFFF),
-    textShadow = Color(0x40FFFFFF),
-    translucentSurface = Color(0xA6F4F6F7),
-)
-
-/** 暗壁纸上的中性表面：高不透明度深灰承载浅字，不使用纯黑实卡。 */
-val WbWallpaperDark: WbColors = WbColorsDark.copy(
-    surface = Color(0x73172024),
-    surfaceHigh = Color(0x80252B32),
-    surfaceHighest = Color(0x8C323942),
-    divider = Color(0x529AA5AE),
-    textPrimary = Color(0xFFF4F6F8),
-    textSecondary = Color(0xFFD5DCE2),
-    textTertiary = Color(0xFFB2BDC6),
-    accent = Color(0xFF9ED1F0),
-    accentSolid = Color(0xFF477A9F),
-    accentBorder = Color(0x668DB7D4),
-    accentSoft = Color(0x33769AB8),
-    onAccent = Color(0xFFFFFFFF),
-    ok = Color(0xFF70D4A5),
-    warn = Color(0xFFE8BC70),
-    bad = Color(0xFFF09AA2),
-    okBadgeFg = Color(0xFF8BE2BB),
-    warnBadgeFg = Color(0xFFF0CD8F),
-    accentBadgeFg = Color(0xFFA6D5F2),
-    cardTranslucent = Color(0x73172024),
-    card = Color(0x801C2228),
-    cardAlt = Color(0x73252B32),
-    cardAltBottom = Color(0x7320272E),
-    cardBorder = Color(0x40D7E2EA),
-    cardGloss = Color(0x14FFFFFF),
-    cardSpecular = Color(0x52E8F0F5),
-    textShadow = Color(0x66000000),
-    translucentSurface = Color(0x73172024),
 )
 
 @Immutable
@@ -396,7 +387,7 @@ object WbTheme {
         darkTheme: Boolean = isSystemInDarkTheme(),
         content: @Composable () -> Unit,
     ) {
-        val colors = if (darkTheme) WbWallpaperDark else WbWallpaperLight
+        val colors = if (darkTheme) WbColorsDark else WbColorsLight
         val reduce = rememberReduceMotion()
 
         val view = LocalView.current

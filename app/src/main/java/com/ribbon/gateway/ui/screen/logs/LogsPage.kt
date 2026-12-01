@@ -121,6 +121,7 @@ class LogsPage : WbPage {
         // 快照版本 = 累计请求数 + 两条环形缓冲条数 + RLog 单调修订号；没变就跳过重建。
         // 修订号在日志满 500 后仍递增，避免条数封顶导致列表停止刷新。
         var snapVersion by remember(showRaw, filter, level) { mutableStateOf(-1L) }
+        // 刷新节奏放宽到 2 秒：版本没变时下面直接复用上次的快照引用，不触发列表重组。
         LaunchedEffect(showRaw, filter, level, showTick) {
             while (true) {
                 if (visible && !showStats) {
@@ -305,7 +306,7 @@ class LogsPage : WbPage {
     }
 
     private companion object {
-        const val REFRESH_MS = 800L
+        const val REFRESH_MS = 2000L
         const val STATS_REFRESH_MS = 3000L
     }
 }

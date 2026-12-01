@@ -93,7 +93,7 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.Settings, "设置", MorePage()),
                     )
                 }
-                RibbonLaunchTransition(
+                com.ribbon.gateway.ui.core.WbBootSplash(
                     reduceMotion = reduceNow,
                     showIntro = savedInstanceState == null,
                 ) {
@@ -106,60 +106,6 @@ class MainActivity : ComponentActivity() {
                                 light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
                             )
                         },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RibbonLaunchTransition(
-    reduceMotion: Boolean,
-    showIntro: Boolean,
-    content: @Composable () -> Unit,
-) {
-    var visible by rememberSaveable { mutableStateOf(true) }
-    val progress = remember { Animatable(0f) }
-    LaunchedEffect(reduceMotion) {
-        if (!showIntro || reduceMotion) {
-            visible = false
-        } else if (visible) {
-            delay(1300)
-            progress.animateTo(1f, animationSpec = tween(durationMillis = 300))
-            visible = false
-        }
-    }
-    Box(Modifier.fillMaxSize()) {
-        content()
-        if (visible && showIntro) {
-            val colors = WbTheme.colors
-            val alpha = 1f - progress.value
-            Box(
-                Modifier.fillMaxSize().background(colors.bg.copy(alpha = alpha)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.graphicsLayer {
-                        this.alpha = alpha
-                        scaleX = 0.94f + progress.value * 0.06f
-                        scaleY = scaleX
-                    },
-                ) {
-                    Canvas(Modifier.size(88.dp).graphicsLayer {
-                        scaleX = 0.82f + progress.value * 0.30f
-                        scaleY = scaleX
-                    }) {
-                        drawCircle(color = colors.accent, style = Stroke(width = 2.dp.toPx()))
-                        drawCircle(color = colors.accent.copy(alpha = 0.20f), radius = size.minDimension * 0.31f)
-                    }
-                    Spacer(Modifier.height(18.dp))
-                    Text(
-                        "RIBBON GATEWAY",
-                        style = WbTheme.type.label,
-                        color = colors.textPrimary,
-                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }

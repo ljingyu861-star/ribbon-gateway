@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import com.ribbon.gateway.ui.core.WbShapes
@@ -42,14 +43,12 @@ fun WbButton(
 
     val active = enabled && !busy
     val background: Color = when (style) {
-        WbButtonStyle.Danger -> colors.badSolid.copy(alpha = if (active) 0.92f else DisabledAlpha)
-        WbButtonStyle.Primary -> colors.accentSolid.copy(alpha = if (active) 0.92f else DisabledAlpha)
-        WbButtonStyle.Secondary -> colors.accentSoft.copy(alpha = if (active) 0.72f else 0.22f)
+        WbButtonStyle.Danger -> colors.badSolid.copy(alpha = if (active) 0.82f else DisabledAlpha)
+        WbButtonStyle.Primary -> colors.accentSolid.copy(alpha = if (active) 0.82f else DisabledAlpha)
+        WbButtonStyle.Secondary -> colors.accentSoft.copy(alpha = if (active) 0.72f else DisabledAlpha)
     }
     val contentColor: Color = when (style) {
-        // Primary/Danger 始终用高对比 onAccent；禁用时用次级文字避免白字落浅底
-        WbButtonStyle.Danger, WbButtonStyle.Primary ->
-            if (active) colors.onAccent else colors.textTertiary
+        WbButtonStyle.Danger, WbButtonStyle.Primary -> colors.onAccent
         WbButtonStyle.Secondary -> if (active) colors.accent else colors.textTertiary
     }
     val borderColor: Color = when (style) {
@@ -61,6 +60,7 @@ fun WbButton(
     Box(
         modifier = modifier
             .then(widthModifier)
+            .alpha(if (active) 1f else DisabledAlphaSecondary)
             .defaultMinSize(minHeight = dimens.touchButton)
             .clip(shape)
             .background(background)
@@ -117,3 +117,5 @@ fun WbButton(
 }
 
 private const val DisabledAlpha = 0.4f
+
+private const val DisabledAlphaSecondary = 0.34f

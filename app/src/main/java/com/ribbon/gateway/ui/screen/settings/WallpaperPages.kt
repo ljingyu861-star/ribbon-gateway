@@ -162,15 +162,6 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
             )
             StRowGap()
             WallpaperSlider(
-                title = "表面不透明度",
-                value = appearance.surfaceAlpha,
-                range = 0.25f..1f,
-                onChange = { value ->
-                    WallpaperPreferences.update(context) { it.copy(surfaceAlpha = value) }
-                },
-            )
-            StRowGap()
-            WallpaperSlider(
                 title = "壁纸遮罩",
                 value = if (dark) appearance.darkScrim else appearance.lightScrim,
                 range = 0f..0.70f,

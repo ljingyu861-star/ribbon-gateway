@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
@@ -40,7 +41,7 @@ fun GlassSurface(
                 effects = {
                     if (size.width.isFinite() && size.height.isFinite() &&
                         size.width > 0f && size.height > 0f) {
-                        // 保留轻微折射；不额外增艳，避免壁纸与文字同色时失去对比
+                        vibrancy()
                         runCatching { lens(refract.toPx() * 0.55f, refract.toPx() * 0.42f) }
                     }
                 },

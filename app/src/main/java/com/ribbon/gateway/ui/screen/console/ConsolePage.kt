@@ -81,6 +81,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 // 均耗时格式化与日志页共用同一个函数（LogTokens.kt），避免控制台再写一套格式。
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 控制台账号聚合一趟遍历的结果：积分进度与账号健康各计数共用一次扫描。 */
 private data class ConsoleAgg(
@@ -138,64 +139,91 @@ class ConsolePage(
             onDispose { creditsGeneration.incrementAndGet() }
         }
 
-        val accounts = remember(now) { store.snapshot() }
+        // 账号池快照按 revision 失效：数据没变就复用同一份列表，不每 15s 重建整组派生。
+        val poolRevision = remember(now) { store.pool.revision }
+        val accounts = remember(poolRevision) { store.snapshot() }
         // 额度只读池内缓存显示；进 Tab 不自动查上游，用户点刷新才查。
 
         val gateRev = gateTick
         val running = remember(gateRev, now) { GatewayService.isRunning }
         val starting = remember(gateRev, now) { GatewayService.isStarting }
         val startError = remember(gateRev, now) { GatewayService.lastError }
-        // 存储降级：写盘被跳过时改动只在内存，重启即丢。
-        // 读 store 而不是读静态量，是因为状态位在 AccountStore 实例上（@Volatile 字段）。
-        // 依赖 now：produceState 每 1.5s 更新一次，降级/恢复会在 1.5s 内自动反映到界面。
-        val storageDegraded = remember(now) { store.isStorageDegraded() }
+        // 存储降级：状态位在 AccountStore 实例上，读一次即可，不以 now key 周期重读。
+        val storageDegraded = remember(store) { store.isStorageDegraded() }
         val port = if (running && GatewayService.port > 0) GatewayService.port
         else NetworkPrefs.port(context)
         val localEndpoint = "127.0.0.1:" + port + "/v1"
-        val lanIp = remember(context, now) { com.ribbon.gateway.data.LanAddress.realIp() }
+        // 网卡枚举在 IO 线程做，可见时每 15s 复查一次（切换 WiFi/流量会换地址）。
+        val lanIp by produceState(initialValue = "", context, visible) {
+            while (true) {
+                if (visible) {
+                    value = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        com.ribbon.gateway.data.LanAddress.realIp()
+                    }
+                }
+                delay(15_000L)
+            }
+        }
         val lanEndpoint = if (lanIp.isEmpty()) "" else lanIp + ":" + port + "/v1"
-        val apiKey = remember(context, now) { ApiKeyStore.get(context) }
-        val noKey = remember(context, now) { ApiKeyStore.isNoKey(context) }
+        // API Key 来自 SharedPreferences：读一次 + 回前台时重读，不随 tick 轮询。
+        val apiKey = remember(context, visible) { ApiKeyStore.get(context) }
+        val noKey = remember(context, visible) { ApiKeyStore.isNoKey(context) }
 
-        // 账号聚合一趟算完：积分渠道数 / 已查询数 / 新鲜额度合计 / 可用数 / 风控 / 失效 / 冷却。
-        // 时间敏感字段随慢速 tick 刷新；账号实例不变时 remember 直接复用结果。
-        val agg = remember(accounts, now) {
+        // 账号聚合拆两段：与时间无关的计数只在账号数据变化时重算；
+        // 新鲜额度 / 风控 / 冷却这些随时间翻转的读数才跟 15s tick。
+        val staticAgg = remember(accounts) {
             var pointCount = 0
             var queriedCount = 0
-            var creditSum = 0.0
-            var usableCount = 0
-            var riskCount = 0
             var deadCount = 0
-            var coolCount = 0
             for (a in accounts) {
                 val registered = ChannelRegistry.byId(a.provider)
                 if (a.enabled && !a.authInvalid && registered?.creditUnit == "积分") {
                     pointCount++
                     if (a.credits >= 0.0) queriedCount++
-                    if (a.creditsCheckedAtMs > 0 && now - a.creditsCheckedAtMs < 6 * 3600_000L) {
-                        creditSum += a.credits.coerceAtLeast(0.0)
-                    }
                 }
-                // 可用 = isAvailable && isCredentialUsable && 渠道已注册，与网关同口径
-                if (a.isAvailable && store.isCredentialUsable(a) && registered != null) usableCount++
-                val risk = a.riskActive(now)
-                if (risk) riskCount++
+                // 失效判定读结构化标记（authInvalid/lastErrorKind），不随时间翻转。
                 if (isCredentialDead(a, now)) deadCount++
-                if (!risk && now < a.rateLimitedUntilMs) coolCount++
             }
             ConsoleAgg(
                 pointCount = pointCount,
                 queriedCount = queriedCount,
-                totalCredits = creditSum,
-                usable = usableCount,
-                risk = riskCount,
+                totalCredits = 0.0,
+                usable = 0,
+                risk = 0,
                 dead = deadCount,
+                cooldown = 0,
+            )
+        }
+        val agg = remember(accounts, staticAgg, now) {
+            var creditSum = 0.0
+            var riskCount = 0
+            var coolCount = 0
+            var usableNow = 0
+            for (a in accounts) {
+                val registered = ChannelRegistry.byId(a.provider)
+                if (a.enabled && !a.authInvalid && registered?.creditUnit == "积分" &&
+                    a.creditsCheckedAtMs > 0 && now - a.creditsCheckedAtMs < 6 * 3600_000L) {
+                    creditSum += a.credits.coerceAtLeast(0.0)
+                }
+                val risk = a.riskActive(now)
+                if (risk) riskCount++
+                if (!risk && now < a.rateLimitedUntilMs) coolCount++
+                // 与静态段的 isUsable 判据叠加风控/冷却，得到「此刻可用」。
+                if (registered != null && a.isUsable() && store.isCredentialUsable(a) &&
+                    !risk && (a.rateLimitedUntilMs <= 0 || now >= a.rateLimitedUntilMs)) {
+                    usableNow++
+                }
+            }
+            staticAgg.copy(
+                totalCredits = creditSum,
+                usable = usableNow,
+                risk = riskCount,
                 cooldown = coolCount,
             )
         }
         val unqueried = agg.pointCount - agg.queriedCount
-        // totalCredits 只在点刷新时从上游拉；显示查询时间供用户判断新鲜度
-        val creditsCheckedAt = remember(now) { store.lastCreditsCheckedAtMs() }
+        // totalCredits 只在点刷新时从上游拉；查询时间随账号数据变化更新
+        val creditsCheckedAt = remember(poolRevision) { store.lastCreditsCheckedAtMs() }
         // 「从没探测过」的判定：失败分类在 Account.lastErrorKind，
         // 没有任何错误分类且从没查到过额度 = 还没探测过。
         val allUnknown = accounts.isNotEmpty() &&
@@ -330,7 +358,15 @@ class ConsolePage(
                     )
                 }
 
-                val (flowRows, flowExtra) = remember(now) { buildInFlightRows(store) }
+                // 在途/最近请求按数据版本 key：请求计数或缓冲条数没变就复用上次的行，
+                // 账号昵称表只在账号数据变化时重建（传给 buildInFlightRows 的 store 内部读快照）。
+                val recordsVersion = remember(now) {
+                    GatewayService.totalRequests * 1_000_003L +
+                        (GatewayService.records.size + GatewayService.failedRecords.size) * 31L
+                }
+                val (flowRows, flowExtra) = remember(recordsVersion, poolRevision) {
+                    buildInFlightRows(store)
+                }
                 if (flowRows.isNotEmpty()) {
                     Spacer(Modifier.height(tokens.cardGap))
                     WbCard(
@@ -346,7 +382,7 @@ class ConsolePage(
                     }
                 }
 
-                val recent = remember(now) { GatewayService.records.toList().take(5) }
+                val recent = remember(recordsVersion) { GatewayService.records.toList().take(5) }
                 if (recent.isNotEmpty()) {
                     Spacer(Modifier.height(tokens.cardGap))
                     RecentCard(tokens, introModifier(7, reduceMotion, offsetPx), recent)
