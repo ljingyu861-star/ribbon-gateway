@@ -74,9 +74,12 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
     var networkOpen by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<StDialogSpec?>(null) }
     val refresh = version
-    val dayRequests = remember(refresh) {
-        runCatching { com.ribbon.gateway.data.DailyLogStore.rangeStats(1).requests }
-            .getOrDefault(0)
+    // 今日统计含全量合并，放后台算，切到设置页不在组合期阻塞。
+    val dayRequests by androidx.compose.runtime.produceState(0, refresh) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { com.ribbon.gateway.data.DailyLogStore.rangeStats(1).requests }
+                .getOrDefault(0)
+        }
     }
     androidx.compose.runtime.DisposableEffect(context) {
         val listener: () -> Unit = { version++ }
