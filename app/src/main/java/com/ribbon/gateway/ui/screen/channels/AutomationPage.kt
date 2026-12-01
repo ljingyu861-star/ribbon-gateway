@@ -950,45 +950,108 @@ private fun BuddyDestinationControls(state: AutomationPageState) {
     }
 }
 
-/** Loomy 兑换与邀请保留单号输入控制。 */
+/** 顺序完成一个 Loomy 账号的新手任务及可选邀请绑定。 */
+private suspend fun executeLoomyAccountBatch(
+    state: AutomationPageState,
+    account: Account,
+    inviteCode: String,
+): TaskOutcome {
+    val ch = ChannelRegistry.byId("loomy") as? LoomyChannel
+        ?: return TaskOutcome.Failed("渠道不可用")
+    var completed = 0
+    var already = 0
+    var changed = false
+    val failures = mutableListOf<String>()
+    val taskState = try {
+        ch.fetchTasks(account)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        failures.add("新手任务查询：" + (e.message ?: "执行异常"))
+        null
+    }
+    if (taskState == null) {
+        if (failures.isEmpty()) failures.add("新手任务查询：" + ch.lastTaskError)
+    } else {
+        for ((key, entry) in taskState.done) {
+            if (entry.second) continue
+            val result = try {
+                ch.completeTask(account, key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures.add(entry.first + "：" + (e.message ?: "执行异常"))
+                continue
+            }
+            when (result) {
+                is com.ribbon.gateway.channel.CheckinResult.Claimed -> {
+                    completed++
+                    changed = true
+                }
+                is com.ribbon.gateway.channel.CheckinResult.AlreadyClaimed -> already++
+                is com.ribbon.gateway.channel.CheckinResult.NotEligible ->
+                    failures.add(entry.first + "：" + result.reason)
+                is com.ribbon.gateway.channel.CheckinResult.Failed ->
+                    failures.add(entry.first + "：" + result.message)
+                null -> failures.add(entry.first + "：渠道未返回结果")
+            }
+        }
+    }
+
+    val extra = state.snapshots[account.uid]?.extra as? LoomyAccountData
+    val activation = extra?.activation
+    val bound = activation?.optBoolean("activated", false) == true ||
+        activation?.optString("appliedInvitationCode").orEmpty().isNotEmpty()
+    val inviteSummary = when {
+        inviteCode.isBlank() -> "跳过"
+        bound -> "已绑定，跳过"
+        else -> try {
+            val result = ch.activateWithCode(account, inviteCode)
+            when {
+                result.alreadyActivated -> result.message
+                result.ok -> {
+                    changed = true
+                    result.message.ifEmpty { "绑定成功" }
+                }
+                else -> {
+                    failures.add("邀请绑定：" + result.message)
+                    result.message
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures.add("邀请绑定：" + (e.message ?: "执行异常"))
+            "失败"
+        }
+    }
+
+    val summary = "任务：完成 " + completed +
+        (if (already > 0) "，此前已完成 $already" else "") +
+        " · 邀请：" + inviteSummary +
+        if (failures.isEmpty()) "" else " · 失败：" + failures.joinToString("；")
+    return when {
+        failures.isNotEmpty() -> TaskOutcome.Failed(summary)
+        changed -> TaskOutcome.Success(summary)
+        else -> TaskOutcome.AlreadyDone(summary)
+    }
+}
+
+/** Loomy 邀请与新人任务的单号控制。 */
 @Composable
 private fun LoomySingleAccountControls(state: AutomationPageState) {
     var selectedUid by remember { mutableStateOf(state.accounts.firstOrNull()?.uid) }
     val account = state.accounts.firstOrNull { it.uid == selectedUid } ?: state.accounts.firstOrNull()
         ?: return
     val data = state.snapshots[account.uid]?.extra as? LoomyAccountData
-    var codeInput by remember { mutableStateOf("") }
     var inviteInput by remember { mutableStateOf("") }
-    var redeemCode by remember { mutableStateOf("") }
     var inviteCode by remember { mutableStateOf("") }
-    var inputMessage by remember { mutableStateOf("") }
-    val redeemRun = rememberAutomationTaskRun(
-        "loomy", "redeem", state.accounts,
+    val completeRun = rememberAutomationTaskRun(
+        "loomy", "account.complete", state.accounts,
         onRunFinished = { state.onRunFinished("", it) },
-    ) { a ->
-        val ch = ChannelRegistry.byId("loomy") as? LoomyChannel
-        val result = ch?.redeemCode(a, redeemCode)
-        when {
-            result == null -> TaskOutcome.Failed("兑换失败")
-            result.ok -> TaskOutcome.Success("兑换成功 +" + result.points +
-                (if (result.balance > 0) "，余额 " + result.balance else ""))
-            else -> TaskOutcome.Failed(result.message.ifEmpty { "兑换失败" })
-        }
-    }
-    val bindRun = rememberAutomationTaskRun(
-        "loomy", "activation.bind", state.accounts,
-        onRunFinished = { state.onRunFinished("", it) },
-    ) { a ->
-        val ch = ChannelRegistry.byId("loomy") as? LoomyChannel
-        val result = ch?.activateWithCode(a, inviteCode)
-        when {
-            result == null -> TaskOutcome.Failed("绑定失败")
-            result.ok -> TaskOutcome.Success(result.message.ifEmpty { "绑定成功" })
-            else -> TaskOutcome.Failed(result.message.ifEmpty { "绑定失败" })
-        }
-    }
+    ) { a -> executeLoomyAccountBatch(state, a, inviteCode) }
     ChCard {
-        ChText(text = "积分与邀请", weight = FontWeight.SemiBold)
+        ChText(text = "邀请与新人任务", weight = FontWeight.SemiBold)
         AccountDropdown(state.accounts, account.uid) { selectedUid = it }
         val balance = data?.balance
         ChText(
@@ -1008,54 +1071,34 @@ private fun LoomySingleAccountControls(state: AutomationPageState) {
         ChText(
             text = when {
                 applied.isNotEmpty() -> "已绑 $applied"
+                activation?.optBoolean("activated", false) == true -> "已绑定邀请码"
                 activation != null -> "未绑邀请码"
                 else -> "邀请码绑定状态未读取"
             },
             style = WbTheme.type.caption,
             color = WbTheme.colors.textSecondary,
         )
-        Spacer(Modifier.height(WbTheme.dimens.xs))
-        ChTextField(
-            value = codeInput,
-            onValueChange = { codeInput = it.uppercase() },
-            hint = "兑换码 LMY-XXXX-XXXX-XXXX-XXXX",
-        )
-        ChTextButton(
-            text = "兑换到当前账号",
-            tone = ChTone.ACCENT,
-            enabled = !redeemRun.busy,
-            bold = true,
-            onClick = {
-                val code = codeInput.trim().uppercase()
-                if (code.isEmpty()) inputMessage = "请先填写兑换码" else {
-                    inputMessage = ""
-                    redeemCode = code
-                    redeemRun.start(listOf(account))
-                }
-            },
-        )
-        if (redeemRun.runId != null) AutomationRunDetails(redeemRun, listOf(account))
         if (activation?.optBoolean("activated", false) != true && applied.isEmpty()) {
             Spacer(Modifier.height(WbTheme.dimens.sm))
             ChTextField(
                 value = inviteInput,
                 onValueChange = { inviteInput = it.uppercase() },
-                hint = "6 位邀请码",
+                hint = "6 位邀请码（可留空，仅完成新人任务）",
             )
-            ChTextButton(
-                text = "绑定到当前账号",
-                enabled = !bindRun.busy,
-                onClick = {
-                    val code = inviteInput.trim().uppercase()
-                    if (code.isEmpty()) inputMessage = "请先填写邀请码" else {
-                        inputMessage = ""
-                        inviteCode = code
-                        bindRun.start(listOf(account))
-                    }
-                },
-            )
-            if (bindRun.runId != null) AutomationRunDetails(bindRun, listOf(account))
         }
+        ChTextButton(
+            text = if (completeRun.busy) {
+                "执行中 " + (completeRun.progress?.done ?: 0) + "/" +
+                    (completeRun.progress?.total ?: 0) + " 账号"
+            } else "一键完成当前账号",
+            tone = ChTone.ACCENT,
+            enabled = !completeRun.busy,
+            bold = true,
+            onClick = {
+                inviteCode = inviteInput.trim().uppercase()
+                completeRun.start(listOf(account))
+            },
+        )
         data?.invites.orEmpty().forEach { invite ->
             ChText(
                 text = "我的邀请码 ${invite.first} · ${invite.second}/${invite.third}",
@@ -1063,8 +1106,8 @@ private fun LoomySingleAccountControls(state: AutomationPageState) {
                 color = WbTheme.colors.textSecondary,
             )
         }
-        if (inputMessage.isNotEmpty()) {
-            ChText(text = inputMessage, style = WbTheme.type.caption, color = WbTheme.colors.warn)
+        if (completeRun.runId != null || completeRun.results[account.uid] != null) {
+            AutomationRunDetails(completeRun, listOf(account))
         }
     }
 }

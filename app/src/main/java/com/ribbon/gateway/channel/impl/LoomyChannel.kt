@@ -76,9 +76,6 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     /** 新手任务完成上报路径。 */
     private const val EP_TASK_COMPLETE = "/onboarding/tasks/complete"
 
-    /** 兑换码充值路径。 */
-    private const val EP_REDEEM = "/points/redemption-codes/redeem"
-
     /** 邀请码绑定状态/绑定路径。 */
     private const val EP_ACTIVATION = "/points/activation"
 
@@ -534,57 +531,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         return "任务完成 $doneCount/$totalCount，本轮领取 $claimed，失败 $failed"
     }
 
-    /** 兑换结果。 */
-    data class RedeemOutcome(
-        val ok: Boolean,
-        val points: Int,
-        val balance: Int,
-        val sender: String,
-        val message: String,
-    )
-
-    /** 兑换码充值。 */
-    suspend fun redeemCode(account: Account, code: String): RedeemOutcome =
-        withContext(Dispatchers.IO) {
-            val clean = code.trim().uppercase()
-            if (clean.isEmpty()) return@withContext RedeemOutcome(false, 0, 0, "", "兑换码为空")
-            try {
-                val body = JSONObject().put("code", clean).toString()
-                val req = Request.Builder()
-                    .url(BASE + EP_REDEEM)
-                    .headers(bizPostHeaders(account).toHeaders())
-                    .post(body.toRequestBody("application/json".toMediaType()))
-                    .build()
-                Http.client.newCall(req).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return@withContext RedeemOutcome(false, 0, 0, "", "HTTP ${resp.code}")
-                    }
-                    val root = runCatching { JSONObject(text) }.getOrNull()
-                        ?: return@withContext RedeemOutcome(false, 0, 0, "", "响应不是 JSON")
-                    if (root.optString("code") != OK_CODE) {
-                        return@withContext RedeemOutcome(false, 0, 0, "",
-                            root.optString("desc").ifEmpty { "code=${root.optString("code")}" })
-                    }
-                    val d = root.optJSONObject("data")
-                        ?: return@withContext RedeemOutcome(false, 0, 0, "", "响应缺少 data 字段")
-                    val hasRequiredFields =
-                        d.has("points") || d.has("currentBalance") || d.has("senderName")
-                    if (!hasRequiredFields) {
-                        return@withContext RedeemOutcome(false, 0, 0, "", "响应 data 缺少必要字段")
-                    }
-                    RedeemOutcome(
-                        ok = true,
-                        points = numOrNull(d.opt("points"))?.toInt() ?: 0,
-                        balance = numOrNull(d.opt("currentBalance"))?.toInt() ?: 0,
-                        sender = d.optString("senderName"),
-                        message = "兑换成功",
-                    )
-                }
-            } catch (e: Exception) {
-                RedeemOutcome(false, 0, 0, "", "${e.javaClass.simpleName}: ${e.message.orEmpty()}")
-            }
-        }
+    /** 每账号邀请码绑定互斥锁：同号并发不重复绑定。 */
+    private val inviteLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
     /** 邀请码绑定状态（activated / appliedInvitationCode）。 */
     suspend fun activationStatus(account: Account): JSONObject? = withContext(Dispatchers.IO) {
@@ -600,16 +548,34 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         val message: String,
     )
 
-    /** 绑定邀请码。 */
+    /** 绑定邀请码。每账号只能绑一个；已激活时不再 POST。 */
     suspend fun activateWithCode(account: Account, code: String): ActivationOutcome =
         withContext(Dispatchers.IO) {
             val clean = code.trim().uppercase()
             if (clean.isEmpty()) return@withContext ActivationOutcome(false, false, 0, "", "邀请码为空")
+            val lock = inviteLocks.computeIfAbsent(account.uid) { kotlinx.coroutines.sync.Mutex() }
+            lock.lock()
             try {
+                val latest = com.ribbon.gateway.ui.adapter.UiBridge.pool.get(id, account.uid) ?: account
+                // 锁内先查激活状态：已绑定则直接返回，不重复 POST
+                activationStatus(latest)?.let { st ->
+                    val d = st.optJSONObject("data") ?: st
+                    val already = d.optBoolean("alreadyActivated", false)
+                    val applied = d.optString("appliedInvitationCode")
+                    if (already || applied.isNotEmpty()) {
+                        return@withContext ActivationOutcome(
+                            ok = true,
+                            alreadyActivated = true,
+                            balance = numOrNull(d.opt("currentBalance"))?.toInt() ?: 0,
+                            appliedCode = applied,
+                            message = "该账号已绑定过邀请码",
+                        )
+                    }
+                }
                 val body = JSONObject().put("inviteCode", clean).toString()
                 val req = Request.Builder()
                     .url(BASE + EP_ACTIVATION)
-                    .headers(bizPostHeaders(account).toHeaders())
+                    .headers(bizPostHeaders(latest).toHeaders())
                     .post(body.toRequestBody("application/json".toMediaType()))
                     .build()
                 Http.client.newCall(req).execute().use { resp ->
@@ -641,6 +607,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 }
             } catch (e: Exception) {
                 ActivationOutcome(false, false, 0, "", "${e.javaClass.simpleName}: ${e.message.orEmpty()}")
+            } finally {
+                lock.unlock()
             }
         }
 

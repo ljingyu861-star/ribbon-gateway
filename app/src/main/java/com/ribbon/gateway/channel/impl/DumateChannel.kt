@@ -846,8 +846,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         val sourceProgress: Map<String, TaskProgress> = emptyMap(),
     ) {
         /** 可自动上报：未完成且在白名单里。 */
+        /** 可上报：未完成。成长计划是纯上报，无任务类型限制。 */
         val automatable: Boolean
-            get() = done < repeat && taskType in AUTOMATABLE_TYPES
+            get() = done < repeat
 
         /** 上报用进度最高的终端，同进度优先 web。 */
         val reportSource: String
@@ -857,14 +858,6 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             )?.key ?: sources.firstOrNull() ?: "web"
 
         companion object {
-            /** 可自动上报的任务类型白名单。 */
-            val AUTOMATABLE_TYPES = setOf(
-                "QUERY_INPUT", "USE_SKILL", "CREATE_SCHEDULED_TASK",
-                "FIRST_CREATE_SCHEDULED_TASK", "CODE_MODE",
-                "MEDIA_SUITE_CREATION", "SUITE",
-                "PC_PUSH", "MOBILE_PUSH",
-            )
-
             /** 查询任务时遍历的终端。 */
             val DEVICES = listOf("web", "pc", "android", "ios")
         }
@@ -986,26 +979,11 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         }
     }
 
-    /** 在单端响应里定位某个任务的进度。 */
-    private fun findTaskProgress(root: JSONObject, taskId: Int): TaskProgress? {
-        val groups = root.optJSONArray("groups") ?: return null
-        for (i in 0 until groups.length()) {
-            val tasks = groups.optJSONObject(i)?.optJSONArray("tasks") ?: continue
-            for (j in 0 until tasks.length()) {
-                val t = tasks.optJSONObject(j) ?: continue
-                if (t.optInt("task_id", 0) != taskId) continue
-                return TaskProgress(t.optInt("completed_count", 0), t.optInt("repeat_count", 1))
-            }
-        }
-        return null
-    }
-
-    /** 上报一个任务，并回查进度确认真的增加。 */
+    /** 上报一个任务：上游业务成功即完成，进度定点 +1（上限 repeat）。 */
     suspend fun completeTask(account: Account, task: ActivityTask): TaskCompletion =
         withContext(Dispatchers.IO) {
             if (!task.automatable) {
-                val why = if (task.done >= task.repeat) "任务已完成" else "该任务类型不在自动白名单"
-                return@withContext TaskCompletion(task.taskId, false, false, why)
+                return@withContext TaskCompletion(task.taskId, false, false, "任务已完成")
             }
             // 写操作前预检活动状态：未开放/未开始/已结束都不上报
             activityInactiveReason(account)?.let { why ->
@@ -1023,30 +1001,22 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                     task.taskId, true, false, "上游风控拦下了这次上报：" + blocked,
                 )
             }
-            // 只回查上报终端，定位该任务的真实进度，不拉 4 端全表
-            val verifyRoot = activityCall(
-                account, WEB + EP_TASKS + "?device=" + task.reportSource, null,
-            )
-            val progress = verifyRoot?.let { findTaskProgress(it, task.taskId) }
-                ?: return@withContext TaskCompletion(
-                    task.taskId, true, false, "上报已接受，但回查未找到该任务",
-                )
-            if (progress.done <= task.done || progress.done > progress.repeat) {
-                return@withContext TaskCompletion(
-                    task.taskId, true, false,
-                    "上报已接受，但进度未从 " + task.done + " 增加（当前 " +
-                        progress.done + "/" + progress.repeat + "）",
-                )
-            }
-            // 成功后定点更新该账号缓存，不污染其它账号
+            // 上游业务成功即完成；进度按定义 +1 更新缓存，不二次回查
             taskCache.computeIfPresent(account.uid) { _, entry ->
                 entry.copy(tasks = entry.tasks.map { t ->
-                    if (t.taskId == task.taskId) t.copy(done = progress.done, repeat = progress.repeat)
-                    else t
+                    if (t.taskId == task.taskId) t.copy(done = minOf(t.repeat, t.done + 1)) else t
                 })
             }
-            TaskCompletion(task.taskId, true, true)
+            TaskCompletion(task.taskId, true, true, rewardHint(task))
         }
+
+    /** 上报完成提示：只说任务定义里的奖励，不编造实际中奖。 */
+    private fun rewardHint(task: ActivityTask): String {
+        val parts = mutableListOf<String>()
+        if (task.rewardPoints > 0) parts.add(task.rewardPoints.toString() + " 积分")
+        if (task.rewardDraws > 0) parts.add(task.rewardDraws.toString() + " 次抽奖")
+        return if (parts.isEmpty()) "上报完成" else "上报完成 · 奖励 " + parts.joinToString(" + ")
+    }
 
     /** 活动不可写的原因；可写或状态取不到时返回 null（不拦）。 */
     private fun activityInactiveReason(account: Account): String? {
