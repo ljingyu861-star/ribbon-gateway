@@ -1338,10 +1338,9 @@ private fun copyText(context: Context, label: String, text: String) {
     if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(label + " 已复制")) com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, label + " 已复制", Toast.LENGTH_SHORT)
 }
 
-@Composable
-@Volatile
 private var playedIntro = false
 
+@Composable
 private fun introModifier(index: Int, reduceMotion: Boolean, offsetPx: Float): Modifier {
     // 只在进程内首次组合时播放一次入场；再次切回控制台直接呈现，避免重复逐卡动画。
     val progress = remember { Animatable(if (reduceMotion || playedIntro) 1f else 0f) }
