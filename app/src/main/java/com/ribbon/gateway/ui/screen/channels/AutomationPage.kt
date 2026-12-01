@@ -376,16 +376,29 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                 ?: return AccountTaskSnapshot(account.uid, error = "渠道不可用")
             val status = ch.travelStatus(account)
             val locations = ch.travelLocations(account).orEmpty()
+            val travelState = when {
+                status == null -> ""
+                status.arrived -> "已到达，可领取"
+                status.state == "traveling" -> {
+                    val seconds = status.remainingSeconds
+                    val hours = seconds / 3600
+                    val minutes = (seconds % 3600) / 60
+                    "旅行中 · 剩余 " + if (hours > 0) "${hours}小时${minutes}分" else "${minutes}分"
+                }
+                status.dailyLimitReached -> "今日旅行已完成"
+                status.state == "idle" -> "未开始旅行"
+                else -> "当前不可领取"
+            }
             val tasks = if (status == null) emptyList() else listOf(
                 AccountTask(
                     key = "travel.claim",
-                    title = "领取旅行奖励",
-                    description = "旅行到达奖励",
-                    detail = "到达后可领取",
+                    title = "旅行奖励",
+                    description = "",
+                    detail = "",
                     eligible = status.arrived,
-                    stateLabel = if (status.arrived) "可领取" else "不可领取",
+                    stateLabel = travelState,
                     done = status.dailyLimitReached && !status.arrived,
-                    started = status.arrived || status.dailyLimitReached,
+                    started = status.state == "traveling" || status.arrived || status.dailyLimitReached,
                 ),
             )
             AccountTaskSnapshot(
@@ -638,9 +651,21 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
             row.queriedAccounts < row.totalAccounts -> "部分查询"
             else -> "未完成"
         }
+        val travelSummary = if (state.provider == "buddy") {
+            val statuses = state.snapshots.values.mapNotNull {
+                (it.extra as? BuddyAccountData)?.status
+            }
+            val traveling = statuses.filter { it.state == "traveling" && !it.arrived }
+            val nearest = traveling.map { it.remainingSeconds }.filter { it > 0L }.minOrNull()
+            "可领取 " + statuses.count { it.arrived } + " · 旅行中 " + traveling.size +
+                " · 未开始 " + statuses.count { it.state == "idle" && !it.dailyLimitReached } +
+                nearest?.let { " · 最近到达 " + (it / 3600) + "小时" + ((it % 3600) / 60) + "分" }.orEmpty()
+        } else {
+            "可完成 " + row.eligibleAccounts.size + " · 账号 ×" + row.totalAccounts +
+                " · " + taskStatus + batchStatus
+        }
         ChText(
-            text = "可完成 " + row.eligibleAccounts.size + " · 账号 ×" + row.totalAccounts +
-                " · " + taskStatus + batchStatus,
+            text = travelSummary,
             style = WbTheme.type.caption,
             color = if (row.eligibleAccounts.isNotEmpty()) WbTheme.colors.accent
             else WbTheme.colors.textSecondary,
@@ -655,7 +680,7 @@ private fun AggregateTaskRowView(state: AutomationPageState, row: AggregateTaskR
                 ChTextButton(
                     text = if (run.busy) {
                         "执行中 " + (run.progress?.done ?: 0) + "/" + (run.progress?.total ?: 0)
-                    } else "一键完成",
+                    } else if (state.provider == "buddy") "一键领取" else "一键完成",
                     tone = ChTone.ACCENT,
                     enabled = !run.busy,
                     bold = true,
@@ -871,6 +896,21 @@ private fun BuddyDestinationControls(state: AutomationPageState) {
     ChCard {
         ChText(text = "旅行目的地", weight = FontWeight.SemiBold)
         AccountDropdown(state.accounts, account.uid) { selectedUid = it }
+        val travel = data?.status
+        val canDepart = travel?.state == "idle" && !travel.dailyLimitReached
+        if (travel != null && travel.state != "idle") {
+            ChText(
+                text = when {
+                    travel.arrived -> "已到达，请先领取奖励"
+                    travel.state == "traveling" -> "正在前往 " + travel.locationName +
+                        " · 剩余 " + (travel.remainingSeconds / 3600) + "小时" +
+                        ((travel.remainingSeconds % 3600) / 60) + "分"
+                    else -> "当前不能重复出发"
+                },
+                style = WbTheme.type.caption,
+                color = WbTheme.colors.textSecondary,
+            )
+        }
         if (data == null) {
             ChText(
                 text = "目的地尚未读取",
@@ -900,7 +940,7 @@ private fun BuddyDestinationControls(state: AutomationPageState) {
                     }
                     ChTextButton(
                         text = "出发",
-                        enabled = !run.busy,
+                        enabled = canDepart && !run.busy,
                         onClick = { run.start(listOf(account)) },
                     )
                 }
