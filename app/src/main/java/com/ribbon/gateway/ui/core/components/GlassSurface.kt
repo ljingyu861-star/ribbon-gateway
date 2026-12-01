@@ -14,7 +14,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
@@ -43,7 +42,6 @@ fun GlassSurface(
                     if (size.width.isFinite() && size.height.isFinite() &&
                         size.width > 0f && size.height > 0f) {
                         vibrancy()
-                        blur(9.dp.toPx())
                         runCatching { lens(refract.toPx() * 0.55f, refract.toPx() * 0.42f) }
                     }
                 },
