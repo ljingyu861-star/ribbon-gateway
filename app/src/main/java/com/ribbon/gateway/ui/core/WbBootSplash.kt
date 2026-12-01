@@ -38,7 +38,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import kotlin.math.hypot
 
 @Composable
@@ -58,7 +57,6 @@ fun WbBootSplash(
                 1f,
                 animationSpec = tween(durationMillis = 1300, easing = FastOutSlowInEasing),
             )
-            delay(1300)
             exit.animateTo(1f, animationSpec = tween(durationMillis = 300))
             visible = false
         }

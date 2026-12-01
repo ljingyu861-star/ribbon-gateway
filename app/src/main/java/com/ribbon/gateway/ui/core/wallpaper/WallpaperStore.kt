@@ -78,6 +78,21 @@ internal object WallpaperStore {
         )
     }
 
+    @Volatile
+    private var defaultTone: WallpaperTone? = null
+
+    /** 默认壁纸也取真实图片颜色；调用方在 IO 线程执行并缓存结果。 */
+    fun resolvedTone(context: Context): WallpaperTone {
+        if (current(context).isCustom) return tone(context)
+        defaultTone?.let { return it }
+        val sample = preview(context, WallpaperSelection(WallpaperKind.NONE), 96)
+            ?: return tone(context)
+        val extracted = extractTone(sample)
+        sample.recycle()
+        defaultTone = extracted
+        return extracted
+    }
+
     fun importWallpaper(context: Context, uri: Uri): Result<WallpaperSelection> = runCatching {
         val resolver = context.contentResolver
         val mime = resolver.getType(uri).orEmpty().lowercase()

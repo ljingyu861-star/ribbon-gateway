@@ -33,7 +33,8 @@ fun GlassSurface(
     val colors = com.ribbon.gateway.ui.core.WbTheme.colors
     val fill = tint ?: colors.cardTranslucent
     val edge = colors.cardSpecular
-    if (backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    if (com.ribbon.gateway.ui.core.LocalGlassEffectsEnabled.current &&
+        backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Box(
             modifier.drawBackdrop(
                 backdrop = backdrop,

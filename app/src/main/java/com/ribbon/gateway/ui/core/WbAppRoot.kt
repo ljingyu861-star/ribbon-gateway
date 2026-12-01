@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,9 +45,12 @@ import com.ribbon.gateway.ui.core.wallpaper.WallpaperPreferences
 import com.ribbon.gateway.ui.core.wallpaper.WallpaperStore
 import com.ribbon.gateway.ui.core.wallpaper.wallpaperColors
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** 卡片等玻璃材质采样独立的壁纸层。 */
 val LocalGlassBackdrop = androidx.compose.runtime.staticCompositionLocalOf<Backdrop?> { null }
+val LocalGlassEffectsEnabled = androidx.compose.runtime.compositionLocalOf { true }
 
 class WbTabItem(
     val icon: ImageVector,
@@ -67,11 +71,13 @@ fun WbAppRoot(
         val storeRevision by WallpaperStore.revision.collectAsState()
         val preferenceRevision by WallpaperPreferences.revision.collectAsState()
         val selection = remember(context, storeRevision) { WallpaperStore.current(context) }
-        val tone = remember(context, storeRevision) { WallpaperStore.tone(context) }
+        val tone by produceState(WallpaperStore.tone(context), context, storeRevision) {
+            value = withContext(Dispatchers.IO) { WallpaperStore.resolvedTone(context) }
+        }
         val appearance = remember(context, preferenceRevision) { WallpaperPreferences.read(context) }
         val base = WbTheme.colors
         val colors = remember(base, selection, tone, appearance) {
-            if (selection.isCustom) wallpaperColors(base, tone, appearance) else base
+            if (appearance.followColors) wallpaperColors(base, tone, appearance) else base
         }
         val view = LocalView.current
         DisposableEffect(view, colors.isDark) {
@@ -121,8 +127,9 @@ private fun WbAppScaffold(
 
     fun goTo(index: Int) {
         scope.launch {
-            if (reduceMotion) pagerState.scrollToPage(index)
-            else pagerState.animateScrollToPage(index, animationSpec = pageSpec)
+            if (reduceMotion || kotlin.math.abs(index - pagerState.currentPage) > 1) {
+                pagerState.scrollToPage(index)
+            } else pagerState.animateScrollToPage(index, animationSpec = pageSpec)
         }
     }
 
@@ -151,7 +158,10 @@ private fun WbAppScaffold(
                     .layerBackdrop(backdrop)
                     .windowInsetsPadding(WindowInsets.statusBars),
             ) {
-                CompositionLocalProvider(LocalGlassBackdrop provides wallpaperBackdrop) {
+                CompositionLocalProvider(
+                    LocalGlassBackdrop provides wallpaperBackdrop,
+                    LocalGlassEffectsEnabled provides !scrolling,
+                ) {
                     HorizontalPager(
                         state = pagerState,
                         modifier = Modifier.fillMaxSize(),

@@ -307,7 +307,6 @@ object AccountTransfer {
                     zos.closeEntry()
                     zos.finish()
                 }
-                raw.fd.sync()
             }
             // 备份目标原件；备份不成则不覆盖
             try {
@@ -316,7 +315,6 @@ object AccountTransfer {
                 input.use { source ->
                     java.io.FileOutputStream(backup).use { output ->
                         source.copyTo(output)
-                        output.fd.sync()
                     }
                     hadOriginal = true
                 }
