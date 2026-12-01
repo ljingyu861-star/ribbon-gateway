@@ -55,8 +55,7 @@ val LocalGlassEffectsEnabled = androidx.compose.runtime.compositionLocalOf { tru
 /** 列表滚动期间沿用父级开关，并临时停用液态玻璃重采样。 */
 @Composable
 fun WbGlassScrollEffects(scrolling: Boolean, content: @Composable () -> Unit) {
-    val enabled = LocalGlassEffectsEnabled.current && !scrolling
-    CompositionLocalProvider(LocalGlassEffectsEnabled provides enabled, content = content)
+    content()
 }
 
 class WbTabItem(
@@ -124,7 +123,6 @@ private fun WbAppScaffold(
     val dimens = WbTheme.dimens
     val reduceMotion = WbTheme.reduceMotion
     val wallpaperBackdrop = rememberLayerBackdrop()
-    val backdrop = rememberLayerBackdrop()
     val scope = rememberCoroutineScope()
     val pageSpec: AnimationSpec<Float> = if (reduceMotion) {
         snap()
@@ -162,17 +160,16 @@ private fun WbAppScaffold(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .layerBackdrop(backdrop)
                     .windowInsetsPadding(WindowInsets.statusBars),
             ) {
                 CompositionLocalProvider(
                     LocalGlassBackdrop provides wallpaperBackdrop,
-                    LocalGlassEffectsEnabled provides !scrolling,
+                    LocalGlassEffectsEnabled provides true,
                 ) {
                     HorizontalPager(
                         state = pagerState,
                         modifier = Modifier.fillMaxSize(),
-                        beyondViewportPageCount = 1,
+                        beyondViewportPageCount = 0,
                     ) { index ->
                         val tab = tabs.getOrNull(index) ?: return@HorizontalPager
                         Box(Modifier.fillMaxSize()) {
@@ -182,7 +179,7 @@ private fun WbAppScaffold(
                 }
             }
             GlassBottomBar(
-                pageBackdrop = if (reduceMotion) wallpaperBackdrop else backdrop,
+                pageBackdrop = wallpaperBackdrop,
                 items = tabs.map { it.icon to it.label },
                 selectedIndex = pagerState.currentPage,
                 pageOffset = pageOffset,
