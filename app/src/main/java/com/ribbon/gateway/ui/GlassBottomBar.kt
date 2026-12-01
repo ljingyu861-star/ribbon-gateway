@@ -330,10 +330,11 @@ fun GlassBottomBar(
                 .drawBackdrop(
                     backdrop = pageBackdrop,
                     shape = { barShape },
+                    // 滑动中降低折射成本，静止后恢复完整观感
                     effects = {
                         vibrancy()
                         blur(blurPx)
-                        runCatching { lens(lensHeightPx, lensAmountPx) }
+                        if (!live()) runCatching { lens(lensHeightPx, lensAmountPx) }
                     },
                     highlight = { Highlight(alpha = if (isDark) 1f else 1f) },
                     shadow = { if (isDark) Shadow() else Shadow(alpha = 0.20f) },
@@ -362,11 +363,12 @@ fun GlassBottomBar(
                     .drawBackdrop(
                         backdrop = pageBackdrop,
                         shape = { indicatorShape },
+                        // 指示器尺寸每帧变化，无法复用上一帧采样；滑动中只保留单次模糊。
                         effects = {
                             val rise = motor.liftValue.coerceIn(0f, LensRiseCeiling)
                             vibrancy()
                             blur(8.dp.toPx() * 1.35f)
-                            runCatching {
+                            if (!live()) runCatching {
                                 lens(lensHeightPx * 0.67f, lensAmountPx * 0.5f * (1f + rise))
                             }
                         },

@@ -123,6 +123,8 @@ private fun WbAppScaffold(
     val dimens = WbTheme.dimens
     val reduceMotion = WbTheme.reduceMotion
     val wallpaperBackdrop = rememberLayerBackdrop()
+    // 整页层仅供底栏采样，保证内容可从底栏下方透出
+    val pageBackdrop = rememberLayerBackdrop()
     val scope = rememberCoroutineScope()
     val pageSpec: AnimationSpec<Float> = if (reduceMotion) {
         snap()
@@ -160,6 +162,7 @@ private fun WbAppScaffold(
             Box(
                 Modifier
                     .fillMaxSize()
+                    .layerBackdrop(pageBackdrop)
                     .windowInsetsPadding(WindowInsets.statusBars),
             ) {
                 CompositionLocalProvider(
@@ -179,7 +182,7 @@ private fun WbAppScaffold(
                 }
             }
             GlassBottomBar(
-                pageBackdrop = wallpaperBackdrop,
+                pageBackdrop = pageBackdrop,
                 items = tabs.map { it.icon to it.label },
                 selectedIndex = pagerState.currentPage,
                 pageOffset = pageOffset,
