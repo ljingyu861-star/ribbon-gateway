@@ -394,16 +394,7 @@ internal fun ChRow(
                 color = if (danger) WbTheme.colors.bad else WbTheme.colors.textPrimary,
                 maxLines = 2,
             )
-            if (!subtitle.isNullOrEmpty()) {
-                Spacer(Modifier.height(WbTheme.dimens.xxs))
-                ChText(
-                    text = subtitle,
-                    style = WbTheme.type.caption,
-                    color = WbTheme.colors.textTertiary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            // 副标题统一不显示，行内只保留标题与右侧信息
         }
         if (value != null) {
             ChText(

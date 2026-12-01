@@ -37,7 +37,8 @@ fun WbRow(
 ) {
     val colors = WbTheme.colors
     val dimens = WbTheme.dimens
-    val second = hint ?: subtitle
+    // 全局不渲染副标题：行内只保留标题与右侧信息，避免重复说明文字
+    val second: String? = null
 
     val base = modifier
         .fillMaxWidth()

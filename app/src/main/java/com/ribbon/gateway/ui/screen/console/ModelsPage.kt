@@ -72,7 +72,6 @@ class ModelsPage : WbPage {
         var items by remember { mutableStateOf<List<ModelItem>?>(null) }
         var loading by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf<String?>(null) }
-        var warnings by remember { mutableStateOf<List<String>>(emptyList()) }
         var noAccount by remember { mutableStateOf(false) }
         var reloadKey by remember { mutableIntStateOf(0) }
         val appContext = context.applicationContext
@@ -87,13 +86,11 @@ class ModelsPage : WbPage {
             if (!force && cached != null) {
                 items = cached
                 error = null
-                warnings = warningCache[pid].orEmpty()
                 noAccount = false
                 return
             }
             loading = true
             error = null
-            warnings = emptyList()
             noAccount = false
             val result = runCatching {
                 withContext(Dispatchers.IO) { fetchModels(appContext, store, pid) }
@@ -104,19 +101,16 @@ class ModelsPage : WbPage {
                     cache[pid] = result.items
                     warningCache[pid] = result.failures
                     items = result.items
-                    warnings = result.failures
                 }
                 is LoadResult.NoAccount -> {
                     items = emptyList()
-                    warnings = emptyList()
-                    noAccount = true
+                            noAccount = true
                 }
                 is LoadResult.Failed -> {
                     cache.remove(pid)
                     warningCache.remove(pid)
                     items = emptyList()
-                    warnings = emptyList()
-                    error = result.detail
+                            error = result.detail
                 }
             }
         }
@@ -142,13 +136,6 @@ class ModelsPage : WbPage {
                         color = tokens.textPrimary,
                         weight = FontWeight.Bold,
                         maxLines = 1,
-                    )
-                    CcText(
-                        text = subtitle(selectedId, items, loading, warnings),
-                        style = tokens.label,
-                        color = tokens.textSecondary,
-                        maxLines = 1,
-                        modifier = Modifier.padding(top = tokens.gapXxs),
                     )
                 }
                 // 「同步」= 重新拉清单（只读，不消耗额度）。
@@ -340,21 +327,6 @@ private fun buildItems(
 
 private fun channelName(id: String): String =
     ChannelRegistry.byId(id)?.displayName ?: id
-
-private fun subtitle(
-    id: String,
-    items: List<ModelItem>?,
-    loading: Boolean,
-    warnings: List<String>,
-): String {
-    val ch = ChannelRegistry.byId(id)
-    val name = ch?.displayName ?: "—"
-    if (loading) return "渠道：" + name + " · 加载中"
-    if (items == null) return "渠道：" + name
-    // 保留部分账号失败提示，同时继续展示其它账号的模型并集。
-    val suffix = if (warnings.isEmpty()) "" else " · ${warnings.size} 个账号失败"
-    return "渠道：" + name + " · " + items.size + " 个模型" + suffix
-}
 
 @Composable
 private fun ChannelTab(

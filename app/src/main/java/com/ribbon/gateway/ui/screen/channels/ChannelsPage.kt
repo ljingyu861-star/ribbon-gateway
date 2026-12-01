@@ -996,14 +996,7 @@ internal fun DetailHeader(
                 weight = FontWeight.SemiBold,
                 maxLines = 1,
             )
-            if (subtitle.isNotEmpty()) {
-                ChText(
-                    text = subtitle,
-                    style = WbTheme.type.micro,
-                    color = WbTheme.colors.textTertiary,
-                    maxLines = 1,
-                )
-            }
+            // 标题下不显示副标题，保持页面头部干净
         }
         if (showImportExport) {
             ChTextButton(text = "导出", onClick = onExport)

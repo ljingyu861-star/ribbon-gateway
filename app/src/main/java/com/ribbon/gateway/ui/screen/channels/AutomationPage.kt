@@ -465,7 +465,7 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                 AccountTask(
                     key = task.key,
                     title = taskTitle(task.key),
-                    description = if (loginReward) "客户端登录奖励" else "账号任务",
+                    description = "",
                     detail = "+" + task.points + " 积分",
                     eligible = loginReward && task.claimable,
                     stateLabel = raccoonTaskState(task),
@@ -485,7 +485,7 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                 AccountTask(
                     key = task.key,
                     title = task.title,
-                    description = "一次性奖励",
+                    description = "",
                     detail = "+" + task.points + " 积分",
                     eligible = task.claimed != true,
                     stateLabel = when (task.claimed) {
@@ -519,7 +519,7 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                     AccountTask(
                         key = key,
                         title = entry.first,
-                        description = "新手任务",
+                        description = "",
                         detail = "",
                         eligible = !entry.second,
                         stateLabel = if (entry.second) "已完成" else "可完成",
@@ -541,7 +541,7 @@ private suspend fun queryAccountTasks(provider: String, account: Account): Accou
                 AccountTask(
                     key = task.id,
                     title = task.title,
-                    description = task.desc.ifEmpty { task.statusDesc },
+                    description = "",
                     detail = if (task.points > 0) "+" + task.points + " 积分" else "",
                     eligible = !done && task.clientTriggered,
                     stateLabel = when {
