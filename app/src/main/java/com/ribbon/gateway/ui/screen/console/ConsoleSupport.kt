@@ -130,9 +130,10 @@ internal fun consoleTokens(): ConsoleTokens {
         bg = c.bg,
         surface = c.surface,
         divider = c.divider,
-        textPrimary = c.textPrimary,
-        textSecondary = c.textSecondary,
-        textTertiary = c.textTertiary,
+        // 控制台卡片为浅色玻璃，文字固定深色，避免与壁纸/玻璃同色导致不可读
+        textPrimary = Color(0xFF12242D),
+        textSecondary = Color(0xFF39515E),
+        textTertiary = Color(0xFF536C79),
         accent = c.accent,
         onAccent = c.onAccent,
         ok = c.ok,
