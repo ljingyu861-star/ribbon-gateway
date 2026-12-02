@@ -704,7 +704,7 @@ private fun AggregateTaskCard(state: AutomationPageState) {
     ChCard(sampleBackdrop = false) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                ChText(text = "渠道任务", weight = FontWeight.SemiBold)
+                ChText(text = "渠道任务", weight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color(0xFF12242D))
                 ChText(
                     text = "已查询 " + state.snapshots.size + "/" + state.accounts.size +
                         " 个账号" + if (failedCount > 0) " · 失败 $failedCount" else "",
