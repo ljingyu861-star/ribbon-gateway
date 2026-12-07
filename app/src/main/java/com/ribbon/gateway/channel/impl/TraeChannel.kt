@@ -875,8 +875,9 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             val claimO = runCatching { JSONObject(claimText) }.getOrNull()
                 ?: return@withContext CheckinResult.Failed("响应非 JSON")
             val bizCode = claimO.optInt("code", -1)
+            // 9074 是「人数过多，稍后再试」的临时状态，按失败处理，不能记成未开通
             if (bizCode == 9074) {
-                return@withContext CheckinResult.NotEligible(
+                return@withContext CheckinResult.Failed(
                     claimO.optString("message").ifEmpty { "签到人数过多，请稍后再试" }
                 )
             }

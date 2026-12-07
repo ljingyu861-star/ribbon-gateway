@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -198,7 +199,7 @@ private fun AccountWorkbench(
         item(key = "head") {
             Column {
                 Spacer(Modifier.height(ChSpace.topInset))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.clickable(onClick = onBack), verticalAlignment = Alignment.CenterVertically) {
                     ChIconButton(
                         icon = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "返回",
@@ -353,7 +354,7 @@ private fun AccountWorkbench(
                 if (ch?.supportsCredits != false) {
                     ChRow(
                         title = "刷新积分",
-                        subtitle = acc.creditDetail?.atMs?.takeIf { it > 0 }
+                        value = acc.creditDetail?.atMs?.takeIf { it > 0 }
                             ?.let { "上次 " + chDate(it) },
                         trailing = {
                             ChTextButton(
@@ -456,7 +457,7 @@ private fun AccountWorkbench(
                 if (ch?.supportsRefresh == true) {
                     ChRow(
                         title = "续期凭据",
-                        subtitle = chExpiry(acc, now),
+                        value = chExpiry(acc, now),
                         trailing = {
                             ChTextButton(
                                 text = "续期",
@@ -542,7 +543,7 @@ private fun AccountWorkbench(
                 }
                 ChRow(
                     title = "优先级",
-                    subtitle = "数字越小越优先选号，当前 " + acc.priority,
+                    value = acc.priority.toString(),
                     onClick = { dialog = DetailAction.EditPriority },
                 )
                 ChDivider()
@@ -851,15 +852,15 @@ private fun PriorityDialog(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ChTextButton(text = "-10", onClick = { value = (value - 10).coerceAtLeast(0) })
-            ChTextButton(text = "-1", onClick = { value = (value - 1).coerceAtLeast(0) })
+            ChTextButton(text = "-10", modifier = Modifier.width(48.dp), onClick = { value = (value - 10).coerceAtLeast(0) })
+            ChTextButton(text = "-1", modifier = Modifier.width(48.dp), onClick = { value = (value - 1).coerceAtLeast(0) })
             ChText(
                 text = value.toString(),
                 style = WbTheme.type.title,
                 weight = FontWeight.Medium,
             )
-            ChTextButton(text = "+1", onClick = { value = (value + 1).coerceAtMost(999) })
-            ChTextButton(text = "+10", onClick = { value = (value + 10).coerceAtMost(999) })
+            ChTextButton(text = "+1", modifier = Modifier.width(48.dp), onClick = { value = (value + 1).coerceAtMost(999) })
+            ChTextButton(text = "+10", modifier = Modifier.width(48.dp), onClick = { value = (value + 10).coerceAtMost(999) })
         }
     }
 }

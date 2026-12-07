@@ -130,7 +130,7 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
             StRow(
                 title = "局域网端口",
                 hint = "监听端口 + 是否允许局域网访问",
-                value = (if (lan) "局域网可访问" else "仅本机访问") + " · 端口 " + port +
+                value = "端口 " + port + (if (lan) " · 局域网" else " · 仅本机") +
                     if (running && actualPort != port) " · 实际 " + actualPort else "",
                 onClick = { networkOpen = true },
             )

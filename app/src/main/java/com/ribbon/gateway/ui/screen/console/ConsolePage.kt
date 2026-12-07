@@ -119,11 +119,12 @@ class ConsolePage(
             onDispose { GatewayService.stateListeners.remove(listener) }
         }
 
+        // 积分显示每 2 秒重读一次账号池版本：刷新积分的结果落池后，卡片数字在 2 秒内跟上。
         val now by produceState(initialValue = System.currentTimeMillis(), visible) {
             if (!visible) return@produceState
             while (visible) {
                 value = System.currentTimeMillis()
-                delay(15_000L)
+                delay(CREDITS_TICK_MS)
             }
         }
 
@@ -133,7 +134,7 @@ class ConsolePage(
             onDispose { creditsGeneration.incrementAndGet() }
         }
 
-        // 账号池快照按 revision 失效：数据没变就复用同一份列表，不每 15s 重建整组派生。
+        // 账号池快照按 revision 失效：数据没变就复用同一份列表，不每次 tick 重建整组派生。
         val poolRevision = remember(now) { store.pool.revision }
         val accounts = remember(poolRevision) { store.snapshot() }
         // 额度只读池内缓存显示；进 Tab 不自动查上游，用户点刷新才查。
@@ -312,8 +313,6 @@ class ConsolePage(
                     GuideImportCard(
                         tokens = tokens,
                         modifier = introModifier(3, reduceMotion, offsetPx),
-                        hasAccounts = false,
-                        accountCount = 0,
                         onOpenChannels = onOpenChannels,
                     )
                 } else if (!hasRequested) {
@@ -748,12 +747,9 @@ private fun OverviewCard(
 private fun GuideImportCard(
     tokens: ConsoleTokens,
     modifier: Modifier,
-    hasAccounts: Boolean,
-    accountCount: Int,
     onOpenChannels: () -> Unit,
 ) {
     WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
-        if (!hasAccounts) {
             CcText(
                 text = "导入账号",
                 style = tokens.label,
@@ -784,35 +780,6 @@ private fun GuideImportCard(
                     modifier = Modifier.padding(start = tokens.gapXs),
                 )
             }
-        } else {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = tokens.touchMin),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CcText(
-                    text = "已导入 " + accountCount + " 个账号",
-                    style = tokens.caption,
-                    color = tokens.textSecondary,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f),
-                )
-                CcText(
-                    text = "去渠道页",
-                    style = tokens.caption,
-                    color = tokens.accent,
-                    weight = FontWeight.Medium,
-                    maxLines = 1,
-                    modifier = Modifier
-                        // 热区≥44dp：heightIn 在 clickable 之前。
-                        .heightIn(min = tokens.touchMin)
-                        .clip(WbShapes.continuous(tokens.radiusButton))
-                        .wbJellyClickable { onOpenChannels() }
-                        .padding(horizontal = tokens.gapSm, vertical = tokens.gapSm),
-                )
-            }
-        }
     }
 }
 
@@ -1160,6 +1127,8 @@ private fun recentLabel(r: RequestRecord): String {
 }
 
 private const val CREDITS_BATCH = 5
+/** 积分卡片的重读间隔：只重读账号池版本，不发网络请求。 */
+private const val CREDITS_TICK_MS = 2_000L
 
 private const val CREDITS_BATCH_GAP_MS = 350L
 

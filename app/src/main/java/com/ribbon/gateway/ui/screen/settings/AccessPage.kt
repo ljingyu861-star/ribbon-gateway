@@ -37,7 +37,6 @@ internal fun AccessPage(onBack: () -> Unit) {
     val context = LocalContext.current
     var version by remember { mutableIntStateOf(0) }
     var dialog by remember { mutableStateOf<StDialogSpec?>(null) }
-    var networkOpen by remember { mutableStateOf(false) }
     val refresh = version
 
     val running = remember(refresh) { GatewayService.isRunning }
@@ -109,10 +108,24 @@ internal fun AccessPage(onBack: () -> Unit) {
                 hint = "开启后任何携带方都能直接调用，不校验 Key",
                 checked = noKey,
                 onCheckedChange = { on ->
-                    ApiKeyStore.setNoKey(context, on)
-                    GatewayService.log(if (on) "已开启「无 Key 调用」" else "已关闭「无 Key 调用」")
-                    version++
-                    stToast(context, if (on) "已开启，不再校验 Key" else "已关闭，恢复校验 Key")
+                    if (on) {
+                        dialog = StDialogSpec.confirm(
+                            title = "开启无 Key 调用",
+                            message = "开启后任何拿到地址的调用方都能直接使用网关，不再校验 Key。确定开启？",
+                            confirmText = "开启",
+                            danger = true,
+                        ) {
+                            ApiKeyStore.setNoKey(context, true)
+                            GatewayService.log("已开启「无 Key 调用」")
+                            version++
+                            stToast(context, "已开启，不再校验 Key")
+                        }
+                    } else {
+                        ApiKeyStore.setNoKey(context, false)
+                        GatewayService.log("已关闭「无 Key 调用」")
+                        version++
+                        stToast(context, "已关闭，恢复校验 Key")
+                    }
                 },
             )
         }
@@ -132,16 +145,6 @@ internal fun AccessPage(onBack: () -> Unit) {
             }
         })
         StNote("同一台手机上其它 App 也能连回环端口，建议保留 Key。")
-
-        StSection(title = "端口与网络") {
-            StRow(
-                title = "局域网端口",
-                hint = "监听端口 + 是否允许局域网访问",
-                value = "端口 " + NetworkPrefs.port(context) +
-                    if (allowLan) " · 局域网可访问" else " · 仅本机",
-                onClick = { networkOpen = true },
-            )
-        }
     }
 
     StDialogHost(
@@ -151,25 +154,6 @@ internal fun AccessPage(onBack: () -> Unit) {
             if (dialog === current) dialog = null
         },
     )
-    if (networkOpen) {
-        StNetworkDialog(
-            onDismiss = { networkOpen = false },
-            onChanged = {
-                version++
-                networkOpen = false
-            },
-            onRestartNeeded = {
-                dialog = StDialogSpec.confirm(
-                    title = "需要重启网关",
-                    message = "网络设置已改，重启后生效。现在重启？",
-                    confirmText = "立即重启",
-                ) {
-                    GatewayService.restart(context)
-                    stToast(context, "正在重启网关")
-                }
-            },
-        )
-    }
 }
 
 @Composable

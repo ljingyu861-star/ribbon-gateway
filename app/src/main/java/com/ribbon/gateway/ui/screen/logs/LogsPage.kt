@@ -155,7 +155,8 @@ class LogsPage : WbPage {
                 onClear = { confirmClear = true },
             )
 
-            StatCard(tokens = tokens, stats = if (showStats) rangeStats else todayStats)
+            // 统计视图里有自己的汇总卡，顶部这张只留给日志视图
+            if (!showStats) StatCard(tokens = tokens, stats = todayStats)
 
             TabBar(
                 tokens = tokens,

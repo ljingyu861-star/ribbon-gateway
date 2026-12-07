@@ -65,6 +65,8 @@ fun BrowserLoginPanel(
     pollOnly: Boolean = false,
 ) {
     var status by remember { mutableStateOf("正在打开内置浏览器") }
+    // 清登录态会清空内置浏览器所有站点的 Cookie，第一次点只提示，第二次才执行
+    var clearArmed by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     com.ribbon.gateway.ui.core.components.WbDialog(
@@ -159,8 +161,14 @@ fun BrowserLoginPanel(
             )
         }
         ChTextButton(
-            text = "清除登录态",
+            text = if (clearArmed) "确认清除登录态" else "清除登录态",
             onClick = {
+                if (!clearArmed) {
+                    clearArmed = true
+                    status = "会清空内置浏览器所有站点的登录态，再点一次确认"
+                    return@ChTextButton
+                }
+                clearArmed = false
                 runCatching {
                     val cm = android.webkit.CookieManager.getInstance()
                     cm.removeAllCookies(null)

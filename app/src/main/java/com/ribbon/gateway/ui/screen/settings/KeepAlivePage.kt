@@ -286,7 +286,7 @@ private fun KaSwitchGroup(
                 title = "唤醒间隔 · 分钟",
                 desc = "定时唤醒的执行间隔。可选 " +
                     com.ribbon.gateway.data.AutoTaskPrefs.INTERVAL_CHOICES.joinToString(" / ") +
-                    " 分钟；填其他值会回到默认 15 分钟。间隔越短越耗电。",
+                    " 分钟；填其他值不会保存。间隔越短越耗电。",
                 current = current,
                 min = 15,
                 max = 720,

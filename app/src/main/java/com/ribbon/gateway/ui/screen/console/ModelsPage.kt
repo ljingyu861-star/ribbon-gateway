@@ -1,5 +1,11 @@
 package com.ribbon.gateway.ui.screen.console
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -438,12 +444,22 @@ private fun SyncButton(
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
 ) {
+    // 内层按钮会吃掉按下事件；长按在外层用 Initial pass 计时，按住超过阈值即触发
     Box(
-        Modifier.combinedClickable(
-            enabled = !loading,
-            onClick = onClick,
-            onLongClick = onLongClick,
-        ),
+        Modifier.pointerInput(loading) {
+            if (loading) return@pointerInput
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                    waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                }
+                if (up == null) {
+                    onLongClick()
+                    // 吃掉抬起事件，避免内层按钮再触发一次点击
+                    waitForUpOrCancellation(pass = PointerEventPass.Initial)?.consume()
+                }
+            }
+        },
     ) {
         com.ribbon.gateway.ui.core.components.WbButton(
             text = if (loading) "同步中" else "同步",

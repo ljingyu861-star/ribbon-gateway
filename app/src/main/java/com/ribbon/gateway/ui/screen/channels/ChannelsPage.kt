@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ribbon.gateway.channel.Channel
@@ -48,6 +49,9 @@ import com.ribbon.gateway.data.RoutingGroups
 import androidx.compose.material3.Icon
 import com.ribbon.gateway.ui.core.components.WbCard
 import com.ribbon.gateway.ui.core.WbTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 class ChannelsPage(
     // 瞬时注入信号的读取器：控制台「余额未获取」弹窗点某账号时，MainActivity 把 uid 写进
@@ -181,6 +185,8 @@ class ChannelsPage(
 
 
 private const val CREDITS_UI_TIMEOUT_MS = 90_000L
+/** 积分查询同渠道连发间隔：自动补查与手动刷新共用，防上游限流。 */
+private const val CREDITS_SAME_PROVIDER_GAP_MS = 2_000L
 private const val CHECKIN_UI_TIMEOUT_MS = 90_000L
 
 @Composable
@@ -433,7 +439,7 @@ private fun ChannelListScreen(
             title = "导出账号",
             message = null,
             confirmText = "选择位置并导出",
-            discardText = null,
+            discardText = "取消",
             onConfirm = {
                 exportPickOpen = false
                 // 文件名纯 ASCII：中文标题在个别文件管理器上会被拒收或改写。
@@ -470,6 +476,7 @@ private fun ChannelListScreen(
             message = "将删除 " + orphanAccounts.size + " 个账号：" + names +
                 "\n\n它们的渠道实现已移除，删掉不影响其它账号。",
             confirmText = "删除这些账号",
+            danger = true,
             onConfirm = {
                 orphanAccounts.forEach { store.remove(it.provider, it.uid) }
                 orphanConfirm = false
@@ -539,6 +546,7 @@ private fun ChannelDetailScreen(
         checkinLabel = checkinButtonLabel(store, channelId)
     }
 
+    // 进页补查没有额度快照的号：逐个串行，同渠道间隔 2s；切页或手动刷新即停止。
     LaunchedEffect(channelId, revision, mine.size) {
         val generation = creditsQueryGeneration.incrementAndGet()
         val pageGeneration = callbackGeneration.get()
@@ -549,10 +557,15 @@ private fun ChannelDetailScreen(
                     !it.creditFailed &&
                     ChannelRegistry.of(it)?.supportsCredits != false
         }
-        pending.forEach { acc ->
-            store.fetchCredits(acc, background = true) {
-                if (isCurrent()) accounts = store.snapshot()
+        var lastProvider = ""
+        for (acc in pending) {
+            if (!isCurrent()) return@LaunchedEffect
+            if (acc.provider == lastProvider) delay(CREDITS_SAME_PROVIDER_GAP_MS)
+            lastProvider = acc.provider
+            withContext(Dispatchers.IO) {
+                runCatching { store.refreshCreditsBlocking(acc, silent = true) }
             }
+            if (isCurrent()) accounts = store.snapshot()
         }
     }
 
@@ -907,6 +920,8 @@ private fun ChannelDetailScreen(
                             dialog = DetailDialog.Confirm(
                                 title = "删除账号",
                                 message = "确定删除「" + acc.nickname + "」？",
+                                confirmText = "删除",
+                                danger = true,
                                 onConfirm = {
                                     store.remove(acc.provider, acc.uid)
                                     accounts = store.snapshot()
@@ -938,7 +953,8 @@ private fun ChannelDetailScreen(
             is DetailDialog.Confirm -> ChDialog(
                 title = d.title,
                 message = d.message,
-                confirmText = "确定",
+                confirmText = d.confirmText,
+                danger = d.danger,
                 onConfirm = {
                     d.onConfirm()
                     dialog = null
@@ -966,6 +982,8 @@ private sealed class DetailDialog {
         val title: String,
         val message: String,
         val onConfirm: () -> Unit,
+        val confirmText: String = "确定",
+        val danger: Boolean = false,
     ) : DetailDialog()
 }
 
@@ -999,8 +1017,8 @@ internal fun DetailHeader(
             // 标题下不显示副标题，保持页面头部干净
         }
         if (showImportExport) {
-            ChTextButton(text = "导出", onClick = onExport)
             ChTextButton(text = "导入", tone = ChTone.ACCENT, onClick = onImport, bold = true)
+            ChTextButton(text = "导出", onClick = onExport)
         }
     }
 }
@@ -1081,7 +1099,7 @@ internal fun EmptyBlock(text: String) {
     ) {
         ChText(
             text = text,
-            style = WbTheme.type.label,
+            style = WbTheme.type.label.copy(textAlign = TextAlign.Center),
             color = WbTheme.colors.textSecondary,
             maxLines = 6,
             overflow = TextOverflow.Ellipsis,
@@ -1116,13 +1134,13 @@ private fun refreshCredits(
     val done = java.util.concurrent.atomic.AtomicInteger(0)
     val main = android.os.Handler(android.os.Looper.getMainLooper())
     onProgress(0, targets.size)
-    // 单线程顺序刷新，同渠道连发间隔 1s 防上游限流（与 fetchAllCredits 同口径）
+    // 单线程顺序刷新，同渠道连发间隔 2s 防上游限流
     val started = runCatching {
         Thread {
             var lastProvider = ""
             for (a in targets) {
                 if (a.provider == lastProvider) {
-                    runCatching { Thread.sleep(1000L) }
+                    runCatching { Thread.sleep(CREDITS_SAME_PROVIDER_GAP_MS) }
                 }
                 lastProvider = a.provider
                 main.post { onAccountStart(a) }
@@ -1165,13 +1183,18 @@ private fun startCheckin(
         chToast(context, "该渠道没有可用账号")
         return false
     }
-    val known = enabledOnes.mapNotNull { it.checkinInfo }
-    val pending = known.count { !it.checkedInToday && it.active }
-    if (known.isNotEmpty() && pending == 0) {
-        chToast(
-            context,
-            "今天都已经签过了 " + known.count { it.checkedInToday } + " 个账号，明天再来",
-        )
+    // 没有签到快照的账号也算待签：还没查过的号不能因为别的号签了就被当成「都已签过」
+    val pending = enabledOnes.count { acc ->
+        val ci = acc.checkinInfo
+        ci == null || (!ci.checkedInToday && ci.active)
+    }
+    val done = enabledOnes.count { it.checkinInfo?.checkedInToday == true }
+    if (pending == 0 && done > 0) {
+        chToast(context, "今天都已经签过了 " + done + " 个账号，明天再来")
+        return false
+    }
+    if (pending == 0) {
+        chToast(context, "该渠道 " + enabledOnes.size + " 个账号今天没有可参与的签到")
         return false
     }
     onLabelChange("签到中")
@@ -1242,10 +1265,13 @@ internal fun checkinButtonLabel(store: AccountStore, provider: String): String {
     val mine = store.snapshot().filter {
         it.provider == provider && it.enabled && !isCredentialDead(it, now)
     }
-    val known = mine.mapNotNull { it.checkinInfo }
-    if (known.isEmpty()) return "签到"
-    val pending = known.count { !it.checkedInToday && it.active }
-    val done = known.count { it.checkedInToday }
+    if (mine.isEmpty()) return "签到"
+    // 没有签到快照的账号也算待签，避免别的号签完后按钮提前显示「已签」
+    val pending = mine.count { acc ->
+        val ci = acc.checkinInfo
+        ci == null || (!ci.checkedInToday && ci.active)
+    }
+    val done = mine.count { it.checkinInfo?.checkedInToday == true }
     return when {
         pending > 0 -> "签到"
         done > 0 -> "已签"

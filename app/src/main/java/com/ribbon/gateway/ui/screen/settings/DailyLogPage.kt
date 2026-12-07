@@ -170,7 +170,6 @@ internal fun DailyLogPage(onBack: () -> Unit) {
         }
 
         StNote("落盘把今天的汇总写进 daily/，已有数字只会取更大值，不会被改小；随后清空日志窗口与请求记录。")
-        Spacer(Modifier.height(StSpace.bottomInset))
     }
 
     if (hourDialog) {

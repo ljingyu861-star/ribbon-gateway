@@ -225,9 +225,9 @@ private fun WallpaperPreviewCard(
                 Icon(
                     Icons.Filled.Check,
                     contentDescription = "当前壁纸",
-                    tint = Color.White,
+                    tint = WbTheme.colors.onAccent,
                     modifier = Modifier.align(Alignment.TopEnd).padding(StSpace.sm)
-                        .background(WbTheme.colors.accent, RoundedCornerShape(50)).padding(StSpace.xs),
+                        .background(WbTheme.colors.accentSolid, RoundedCornerShape(50)).padding(StSpace.xs),
                 )
             }
         }

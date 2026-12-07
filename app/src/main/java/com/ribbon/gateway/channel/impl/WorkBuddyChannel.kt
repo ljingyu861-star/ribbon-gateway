@@ -673,9 +673,13 @@ open class WorkBuddyBase(
             val statusResp = Http.client.newCall(statusReq).execute()
             val statusText = statusResp.body?.string().orEmpty()
             statusResp.close()
-            val statusO = runCatching { JSONObject(statusText) }.getOrNull() ?: return@withContext null
-            if (statusO.optInt("code") != 0) return@withContext null
-            val statusData = statusO.optJSONObject("data") ?: return@withContext null
+            val statusO = runCatching { JSONObject(statusText) }.getOrNull()
+                ?: return@withContext CheckinResult.Failed("签到状态响应非 JSON")
+            if (statusO.optInt("code") != 0) {
+                return@withContext CheckinResult.Failed("查签到状态失败，业务码 " + statusO.optInt("code"))
+            }
+            val statusData = statusO.optJSONObject("data")
+                ?: return@withContext CheckinResult.Failed("签到状态响应缺少 data")
 
             // 活动状态响应字段：active / today_checked_in / streak_days /
             // daily_credit / week_checkin_days / week_progress / total_credits
