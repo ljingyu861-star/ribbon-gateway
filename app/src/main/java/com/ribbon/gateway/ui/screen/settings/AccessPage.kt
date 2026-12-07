@@ -185,7 +185,7 @@ internal fun StEndpointRow(
             Text(
                 text = "复制",
                 style = WbTheme.type.caption,
-                color = WbTheme.colors.accent,
+                color = WbTheme.colors.textPrimary,
                 fontWeight = FontWeight.SemiBold,
             )
         }

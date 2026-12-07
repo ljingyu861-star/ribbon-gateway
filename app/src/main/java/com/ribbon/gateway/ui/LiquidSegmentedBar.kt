@@ -175,7 +175,7 @@ fun LiquidSegmentedBar(
                     Text(
                         text = label,
                         style = WbTheme.type.label,
-                        color = if (active) colors.accent else colors.textSecondary,
+                        color = if (active) colors.textPrimary else colors.textSecondary,
                         textAlign = TextAlign.Center,
                         maxLines = 1,
                     )

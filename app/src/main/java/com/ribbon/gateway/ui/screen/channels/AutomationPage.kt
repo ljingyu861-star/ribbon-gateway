@@ -812,7 +812,7 @@ private fun DumateLotteryControls(state: AutomationPageState) {
                         run.progress!!.done + "/" + run.progress!!.total
                 } else "",
             style = WbTheme.type.caption,
-            color = if (drawable.isNotEmpty()) WbTheme.colors.accent
+            color = if (drawable.isNotEmpty()) WbTheme.colors.textPrimary
             else WbTheme.colors.textSecondary,
             maxLines = 2,
         )

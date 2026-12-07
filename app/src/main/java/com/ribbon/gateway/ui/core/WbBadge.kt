@@ -44,7 +44,7 @@ fun WbBadge(
             bg = colors.bad.copy(alpha = BadgeBgAlpha)
         }
         WbBadgeTone.Accent -> {
-            fg = colors.accentBadgeFg
+            fg = colors.textPrimary
             bg = colors.accentSoft
         }
         WbBadgeTone.Neutral -> {

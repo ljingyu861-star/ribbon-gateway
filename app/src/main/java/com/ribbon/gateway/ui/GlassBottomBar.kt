@@ -448,7 +448,8 @@ fun GlassBottomBar(
                 items.forEachIndexed { i, (icon, label) ->
                     val selected = i == (pressedNow ?: selectedIndex)
                     val tint by animateColorAsState(
-                        targetValue = if (selected) accent else inactiveTint,
+                        targetValue = if (selected) com.ribbon.gateway.ui.core.WbTheme.colors.textPrimary
+                        else inactiveTint,
                         animationSpec = tween(200), label = "tint$i",
                     )
                     val scale by animateFloatAsState(

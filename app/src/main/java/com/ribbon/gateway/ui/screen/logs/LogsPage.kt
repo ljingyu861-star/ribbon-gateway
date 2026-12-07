@@ -534,7 +534,7 @@ private fun FilterButton(tokens: LogTokens, filter: Int, onClick: () -> Unit) {
             style = TextStyle(
                 fontSize = tokens.textLabel,
                 fontWeight = FontWeight.Medium,
-                color = if (active) tokens.accent else tokens.textSecondary,
+                color = if (active) tokens.textPrimary else tokens.textSecondary,
             ),
         )
     }

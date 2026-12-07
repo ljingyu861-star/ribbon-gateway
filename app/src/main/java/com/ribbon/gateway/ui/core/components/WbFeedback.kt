@@ -65,7 +65,8 @@ fun WbStatusDot(
 }
 
 @Composable
-fun WbRefreshBadge(state: WbRefreshState, modifier: Modifier = Modifier) {
+/** 动态状态标志；[label] 为空时用状态自带的文案。 */
+fun WbRefreshBadge(state: WbRefreshState, label: String? = null, modifier: Modifier = Modifier) {
     val colors = WbTheme.colors
     val tone = when (state) {
         WbRefreshState.Success -> WbBadgeTone.Ok
@@ -88,7 +89,7 @@ fun WbRefreshBadge(state: WbRefreshState, modifier: Modifier = Modifier) {
         } else {
             WbStatusDot(toneColor(tone))
         }
-        WbBadge(text = state.label, tone = tone)
+        WbBadge(text = label ?: state.label, tone = tone)
     }
 }
 
@@ -205,6 +206,6 @@ private fun toneColor(tone: WbBadgeTone): Color = when (tone) {
     WbBadgeTone.Ok -> WbTheme.colors.ok
     WbBadgeTone.Warn -> WbTheme.colors.warn
     WbBadgeTone.Bad -> WbTheme.colors.bad
-    WbBadgeTone.Accent -> WbTheme.colors.accent
+    WbBadgeTone.Accent -> WbTheme.colors.textPrimary
     WbBadgeTone.Neutral -> WbTheme.colors.textTertiary
 }

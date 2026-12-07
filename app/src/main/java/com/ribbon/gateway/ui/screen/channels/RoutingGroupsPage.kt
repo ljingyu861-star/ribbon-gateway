@@ -363,7 +363,7 @@ private fun GroupDetailScreen(
                             ChText(
                                 text = "路由策略：" + RoutingGroups.strategyName(group.routeStrategy),
                                 style = WbTheme.type.body,
-                                color = WbTheme.colors.accent,
+                                color = WbTheme.colors.textPrimary,
                                 maxLines = 1,
                             )
                             RoutingGroups.STRATEGIES
@@ -579,14 +579,14 @@ private fun GroupDetailScreen(
                         text = text,
                         modifier = Modifier.weight(1f),
                         style = WbTheme.type.body,
-                        color = if (selected) WbTheme.colors.accent else WbTheme.colors.textPrimary,
+                        color = WbTheme.colors.textPrimary,
                         maxLines = 1,
                     )
                     if (selected) {
                         ChText(
                             text = "已选",
                             style = WbTheme.type.micro,
-                            color = WbTheme.colors.accent,
+                            color = WbTheme.colors.textPrimary,
                             maxLines = 1,
                         )
                     }
@@ -675,7 +675,7 @@ private fun StrategyOption(
             ChText(
                 text = name,
                 style = WbTheme.type.body,
-                color = if (selected) WbTheme.colors.accent else WbTheme.colors.textPrimary,
+                color = WbTheme.colors.textPrimary,
                 maxLines = 1,
             )
             Spacer(Modifier.height(WbTheme.dimens.xxs))
@@ -715,7 +715,7 @@ private fun MemberCard(
                 text = (index + 1).toString(),
                 modifier = Modifier.width(WbTheme.dimens.lg),
                 style = WbTheme.type.label,
-                color = WbTheme.colors.accent,
+                color = WbTheme.colors.textPrimary,
                 weight = FontWeight.SemiBold,
                 maxLines = 1,
             )
@@ -1137,7 +1137,7 @@ private fun ModelPickRow(
             ChText(
                 text = "已选",
                 style = WbTheme.type.micro,
-                color = WbTheme.colors.accent,
+                color = WbTheme.colors.textPrimary,
                 maxLines = 1,
             )
         }

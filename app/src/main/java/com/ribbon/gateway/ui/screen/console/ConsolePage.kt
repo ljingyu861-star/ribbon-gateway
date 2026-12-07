@@ -732,7 +732,7 @@ private fun OverviewCard(
                     CcText(
                         text = "去渠道页 ›",
                         style = tokens.caption,
-                        color = tokens.accent,
+                        color = tokens.textPrimary,
                         weight = FontWeight.Medium,
                         maxLines = 1,
                         modifier = Modifier.padding(start = tokens.gapSm),
@@ -776,7 +776,7 @@ private fun GuideImportCard(
                 CcText(
                     text = "›",
                     style = tokens.label,
-                    color = tokens.accent,
+                    color = tokens.textPrimary,
                     modifier = Modifier.padding(start = tokens.gapXs),
                 )
             }
@@ -893,7 +893,7 @@ private fun GuideClientCard(
                 CcText(
                     text = if (modelsExpanded) "收起模型列表" else "查看模型列表",
                     style = tokens.caption,
-                    color = tokens.accent,
+                    color = tokens.textPrimary,
                     weight = FontWeight.Medium,
                     maxLines = 1,
                     modifier = Modifier
@@ -906,7 +906,7 @@ private fun GuideClientCard(
                 CcText(
                     text = "›",
                     style = tokens.caption,
-                    color = tokens.accent,
+                    color = tokens.textPrimary,
                     modifier = Modifier.padding(start = tokens.gapXs),
                 )
                 CcText(
@@ -980,7 +980,7 @@ private fun GuideCopyChip(
     CcText(
         text = text,
         style = tokens.caption,
-        color = tokens.accent,
+        color = tokens.textPrimary,
         weight = FontWeight.Medium,
         maxLines = 1,
         modifier = Modifier

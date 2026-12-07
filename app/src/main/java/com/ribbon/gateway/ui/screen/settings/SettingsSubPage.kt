@@ -84,7 +84,7 @@ private fun StBackRow(onBack: () -> Unit) {
             Text(
                 text = "‹",
                 style = WbTheme.type.heading,
-                color = WbTheme.colors.accent,
+                color = WbTheme.colors.textPrimary,
                 fontWeight = FontWeight.SemiBold,
             )
         }
@@ -92,7 +92,7 @@ private fun StBackRow(onBack: () -> Unit) {
             text = "设置",
             modifier = Modifier.padding(start = StSpace.xs),
             style = WbTheme.type.label,
-            color = WbTheme.colors.accent,
+            color = WbTheme.colors.textPrimary,
         )
     }
 }

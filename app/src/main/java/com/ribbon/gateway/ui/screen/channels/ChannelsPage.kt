@@ -937,6 +937,7 @@ private fun ChannelDetailScreen(
                         pendingCredit = acc.creditDetail == null && !acc.creditFailed &&
                             ChannelRegistry.of(acc)?.supportsCredits != false,
                         refreshState = creditStates[acc.provider + "/" + acc.uid],
+                        checkinState = checkinStateOf(acc),
                 )
             }
         }
@@ -1220,16 +1221,17 @@ private fun startCheckin(
             onLabelChange(checkinButtonLabel(store, channelId))
             if (!isCurrent()) return@checkinAll
             onAccountsChanged()
-            if (s.claimed > 0) {
-                // 只刷本渠道本次新领取的号，不动其他账号
-                store.fetchAllCredits(
-                    provider = channelId,
-                    onlyKeys = s.claimedKeys.toSet(),
-                    onProgress = { _, _ -> },
-                ) {
-                    if (isCurrent()) onAccountsChanged()
-                }
-            }
+            // 签到结束后用并发刷新本渠道全部账号的积分，新领的积分才会显示出来
+            refreshCredits(
+                context = context,
+                store = store,
+                mine = enabledOnes,
+                onChanged = { if (isCurrent()) onAccountsChanged() },
+                onProgress = { _, _ -> },
+                onAccountStart = { },
+                onAccountResult = { _, _ -> },
+                onDone = { },
+            )
             // lastCheckinReasons 是 provider -> (uid -> 原因)，这里只取本渠道的原因值
             val reasons = store.lastCheckinReasons[channelId]?.values?.toList().orEmpty()
             chToast(context, checkinSummaryText(s, reasons, channelId))
@@ -1367,14 +1369,14 @@ internal fun ChSelectRow(
         ChText(
             text = label,
             style = WbTheme.type.body,
-            color = if (selected) WbTheme.colors.accent else WbTheme.colors.textPrimary,
+            color = WbTheme.colors.textPrimary,
             maxLines = 1,
             modifier = Modifier.weight(1f),
         )
         ChText(
             text = count.toString(),
             style = WbTheme.type.caption,
-            color = if (selected) WbTheme.colors.accent else WbTheme.colors.textTertiary,
+            color = if (selected) WbTheme.colors.textPrimary else WbTheme.colors.textTertiary,
             maxLines = 1,
         )
     }

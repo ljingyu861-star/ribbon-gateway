@@ -471,6 +471,7 @@ internal fun AccountCard(
     modifier: Modifier = Modifier,
     pendingCredit: Boolean = false,
     refreshState: com.ribbon.gateway.ui.core.components.WbRefreshState? = null,
+    checkinState: com.ribbon.gateway.ui.core.components.WbRefreshState? = null,
 ) {
     val status = statusOf(acc, now)
     val reason = failureReason(acc, now)
@@ -557,6 +558,11 @@ internal fun AccountCard(
                         color = WbTheme.colors.textTertiary,
                     )
                 }
+                // 刷新结果标志紧跟积分数字，说明的是旁边这个数字的新鲜度
+                if (refreshState != null && !pendingCredit) {
+                    Spacer(Modifier.width(WbTheme.dimens.sm))
+                    com.ribbon.gateway.ui.core.components.WbRefreshBadge(state = refreshState)
+                }
             }
         }
 
@@ -595,9 +601,18 @@ internal fun AccountCard(
         Spacer(Modifier.height(WbTheme.dimens.sm))
         Row(verticalAlignment = Alignment.CenterVertically) {
             ChBadge(text = status.text, tone = status.tone)
-            if (refreshState != null) {
+            // 签到动态标志：已签 / 未签 / 签到失败，与账号状态并排
+            if (checkinState != null) {
                 Spacer(Modifier.width(WbTheme.dimens.xs))
-                com.ribbon.gateway.ui.core.components.WbRefreshBadge(state = refreshState)
+                com.ribbon.gateway.ui.core.components.WbRefreshBadge(
+                    state = checkinState,
+                    label = when (checkinState) {
+                        com.ribbon.gateway.ui.core.components.WbRefreshState.Success -> "已签"
+                        com.ribbon.gateway.ui.core.components.WbRefreshState.Failed -> "签到失败"
+                        com.ribbon.gateway.ui.core.components.WbRefreshState.Refreshing -> "签到中"
+                        else -> "未签"
+                    },
+                )
             }
             if (acc.priority != DEFAULT_PRIORITY) {
                 Spacer(Modifier.width(WbTheme.dimens.xs))
@@ -632,6 +647,27 @@ internal fun AccountCard(
             }
             ChTextButton(text = "删除", tone = ChTone.BAD, onClick = onDelete)
         }
+    }
+}
+
+/**
+ * 账号卡片的签到动态标志。渠道不支持签到或由服务端自动发放时返回 null；
+ * 活动制渠道没拿到活动的账号也不显示。
+ */
+internal fun checkinStateOf(
+    acc: Account,
+): com.ribbon.gateway.ui.core.components.WbRefreshState? {
+    val ch = ChannelRegistry.of(acc) ?: return null
+    if (!ch.supportsCheckin || ch.autoDailyGrant) return null
+    val ci = acc.checkinInfo
+    if (ch.checkinActivityScoped && ci?.active != true && ci?.checkedInToday != true) return null
+    return when {
+        ci?.checkedInToday == true ->
+            com.ribbon.gateway.ui.core.components.WbRefreshState.Success
+        com.ribbon.gateway.channel.ChannelErrors.lastFor(
+            acc.provider, acc.uid, com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
+        ) != null -> com.ribbon.gateway.ui.core.components.WbRefreshState.Failed
+        else -> com.ribbon.gateway.ui.core.components.WbRefreshState.Waiting
     }
 }
 
