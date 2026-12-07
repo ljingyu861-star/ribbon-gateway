@@ -1044,7 +1044,9 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
         val resp = try {
             Http.client.newCall(req).execute()
-        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
+            return Poll.Pending
+        } catch (e: Exception) {
             return Poll.Fail("网络错误：" + (e.message ?: e.javaClass.simpleName))
         }
         val text = resp.body?.string().orEmpty()

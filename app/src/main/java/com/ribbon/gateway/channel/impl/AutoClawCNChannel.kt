@@ -290,7 +290,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             ?: jwtExpMs(newToken).takeIf { it > 0L } ?: account.expiresAtMs
         account.copy(
             accessToken = newToken,
-            refreshToken = data.optString("refresh_token", account.refreshToken),
+            refreshToken = data.optString("refresh_token")
+                .takeIf { it.isNotEmpty() && it != "null" } ?: account.refreshToken,
             expiresAtMs = expiresMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
@@ -598,7 +599,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             val expiresMs = when {
                 rawExp > 1_000_000_000_000.0 -> rawExp.toLong()
                 rawExp > 0.0 -> (rawExp * 1000.0).toLong()
-                else -> 0L
+                else -> runCatching { jwtExpMs(token) }.getOrDefault(0L)
             }
             Account(
                 uid = uid,

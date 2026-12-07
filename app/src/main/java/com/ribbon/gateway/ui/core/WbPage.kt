@@ -68,7 +68,8 @@ fun WbPageHost(
 private inline fun safeInvoke(block: () -> Unit) {
     try {
         block()
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+        com.ribbon.gateway.core.RLog.e("WbPage", "页面显示/隐藏回调失败", t)
     }
 }
 

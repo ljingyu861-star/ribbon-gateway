@@ -208,14 +208,13 @@ class RefreshScheduler(
         val renewed = try {
             onRefresh(accountUid)
         } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             onError(accountUid, e)
             val retryMs = synchronized(slot) {
                 if (gen != slot.generation) return
                 if (e is RefreshFailure.TokenExpired) return
-                if (slot.retryCount >= MAX_RETRY) {
-                    RLog.w("Refresh", "账号 $accountUid 已连续重试 $MAX_RETRY 次，停等下一轮调度")
-                    return
-                }
+                // 到顶不丢链：清零计数后按最长退避再试
+                if (slot.retryCount >= MAX_RETRY) slot.retryCount = 0
                 slot.retryCount++
                 val base = if (e is RefreshFailure.Network) RETRY_NETWORK_MS else RETRY_OTHER_MS
                 retryDelayMs(base, slot.retryCount)
@@ -226,7 +225,7 @@ class RefreshScheduler(
         if (!renewed) {
             val retryMs = synchronized(slot) {
                 if (gen != slot.generation) return
-                if (slot.retryCount >= MAX_RETRY) return
+                if (slot.retryCount >= MAX_RETRY) slot.retryCount = 0
                 slot.retryCount++
                 retryDelayMs(RETRY_OTHER_MS, slot.retryCount)
             }

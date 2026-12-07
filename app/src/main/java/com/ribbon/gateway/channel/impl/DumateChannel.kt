@@ -692,7 +692,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             if (before.optBoolean("hasIssued", false)) {
                 return@withContext CheckinResult.AlreadyClaimed
             }
-            val beforePoints = numOf(before, "totalPoints") ?: 0.0
+            val beforePoints = numOf(before, "totalPoints")
 
             webPost(account, WEB + EP_CHECKIN_CLAIM, JSONObject(), ChannelErrors.CHECKIN)
                 ?: return@withContext CheckinResult.Failed(
@@ -706,7 +706,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             }
             val afterPoints = numOf(after, "totalPoints") ?: beforePoints
             CheckinResult.Claimed(
-                credit = (afterPoints - beforePoints).coerceAtLeast(0.0),
+                credit = if (beforePoints != null && afterPoints != null) (afterPoints - beforePoints).coerceAtLeast(0.0) else 0.0,
                 unit = "积分",
             )
         }

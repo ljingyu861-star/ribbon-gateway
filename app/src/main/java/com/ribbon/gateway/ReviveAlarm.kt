@@ -124,6 +124,12 @@ object ReviveAlarm {
      *
      * Android 12 (S) 起需要 `SCHEDULE_EXACT_ALARM`，用户可在设置里撤销。
      */
+    /** 系统是否允许本应用排精确闹钟；界面据此如实提示。 */
+    fun hasExactAlarmPermission(ctx: Context): Boolean {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        return canScheduleExact(am)
+    }
+
     private fun canScheduleExact(am: AlarmManager): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             am.canScheduleExactAlarms()
@@ -153,6 +159,8 @@ object ReviveAlarm {
             runCatching { pending?.finish() }
             return
         }
+        // 先排下一次：工作线程执行期间进程被杀，闹钟链也不断
+        runCatching { ensureScheduled(app) }
 
         // 拉起网关。lateinit 未注入时直接读会抛，闹钟可能在 App.onCreate 之前就响
         val gatewayRunning = runCatching {

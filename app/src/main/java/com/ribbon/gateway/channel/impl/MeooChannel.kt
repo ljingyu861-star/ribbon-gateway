@@ -231,7 +231,7 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             val acc = if (account.extra.optString("meoo_project_ak").isEmpty()) {
                 runCatching { issueApiKey(account) }.getOrElse {
                     return@withContext ChatResult.Failed(
-                        code = 401, kind = ErrorKind.AuthInvalid,
+                        code = 502, kind = ErrorKind.Unknown,
                         message = "Meoo 凭证签发失败：" + (it.message ?: "未知错误"),
                     )
                 }
@@ -686,7 +686,7 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         when {
             delta != null && delta > 0.0 -> CheckinResult.Claimed(delta, "积分")
             granted && amount > 0.0 && delta == null -> CheckinResult.Claimed(amount, "积分")
-            else -> CheckinResult.AlreadyClaimed
+            else -> CheckinResult.Failed("上游已初始化，但今日没有发放积分记录")
         }
     }
 

@@ -653,7 +653,9 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     enterpriseId = if (orgId.isNotEmpty() || orgName.isNotEmpty()) "$orgId|$orgName" else "",
                 ))
             }
-        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
+            Poll.Pending
+        } catch (e: Exception) {
             Poll.Fail(e.message ?: "网络错误")
         }
     }

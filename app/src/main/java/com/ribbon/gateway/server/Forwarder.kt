@@ -172,8 +172,16 @@ class Forwarder {
         val nonStreamBinding = (result as? ChatResult.Streaming)
             ?.takeIf { !wantStream }
             ?.let { streaming ->
+                // 非流式：到总时限直接关上游流解除阻塞读；正常读完由 Job 完成回调取消定时并关流
+                val budgetMs = runCatching {
+                    com.ribbon.gateway.data.StrategyPrefs.requestTimeoutMs
+                }.getOrNull() ?: 0L
+                val closeTask = if (budgetMs > 0L) scheduleStreamClose(streaming.stream, budgetMs) else null
                 kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
-                    ?.invokeOnCompletion { runCatching { streaming.stream.close() } }
+                    ?.invokeOnCompletion {
+                        closeTask?.cancel(false)
+                        runCatching { streaming.stream.close() }
+                    }
             }
         try {
         when (result) {
@@ -551,7 +559,7 @@ class Forwarder {
             runCatching { result.stream.close() }
         }
         // EOF 但没 [DONE] = 截断：不算成功；聚合尚未写客户端，可 failover
-        if (!doneSeen) {
+        if (!doneSeen && choices.values.none { it.finishReason.isNotEmpty() }) {
             return ForwardOutcome(false, 502, reason = "上游流截断（未收到 [DONE]）")
         }
         val hasContent = choices.values.any {

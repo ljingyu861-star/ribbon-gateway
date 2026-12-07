@@ -447,6 +447,8 @@ class AccountStore(
                 lastErrorMsg = "",
             )
         } ?: return null
+        // 一次性 refresh_token 用一次就作废：写回后立刻落盘，进程被杀也不丢
+        if (policyOf(acc.provider)?.oneShot == true) pool.save()
         logRenew(acc, ok = true)
         return merged
     }

@@ -34,19 +34,23 @@ class BootReceiver : BroadcastReceiver() {
         val wantFloating = prefs.getBool(app, prefs.KEY_FLOATING, false)
         val wantAlarm = prefs.getBool(app, prefs.KEY_ALARM_TASK, false)
         val wantWakeRenew = runCatching { prefs.anyChannelWakeRenewOn(app) }.getOrDefault(false)
-        if (!wantFloating && !wantAlarm && !wantWakeRenew) {
-            RLog.i("BootReceiver", "保活与定时任务都未开启，跳过")
+        if (!wantFloating && !wantAlarm && !wantWakeRenew &&
+            com.ribbon.gateway.data.NetworkPrefs.isUserStopped(app)
+        ) {
+            RLog.i("BootReceiver", "保活与定时任务都未开启且用户手动停过网关，跳过")
             return
         }
 
         RLog.i("BootReceiver", "开机自启：按开关恢复网关/保活/闹钟")
         // 手动停止标记优先于开机恢复；原开机自启总闸仍保留
         val userStopped = com.ribbon.gateway.data.NetworkPrefs.isUserStopped(app)
-        if (wantFloating && !userStopped) {
-            runCatching {
-                GatewayService.start(app, manual = false)
-                FloatingService.start(app)
-            }.onFailure { RLog.e("BootReceiver", "恢复网关保活失败", it) }
+        if (!userStopped) {
+            runCatching { GatewayService.start(app, manual = false) }
+                .onFailure { RLog.e("BootReceiver", "恢复网关失败", it) }
+            if (wantFloating) {
+                runCatching { FloatingService.start(app) }
+                    .onFailure { RLog.e("BootReceiver", "恢复悬浮保活失败", it) }
+            }
         }
         if (wantAlarm || wantWakeRenew) {
             runCatching { ReviveAlarm.restoreIfEnabled(app) }

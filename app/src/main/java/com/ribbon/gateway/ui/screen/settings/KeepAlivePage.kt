@@ -251,6 +251,9 @@ private fun KaSwitchGroup(
                         !applied ->
                             "定时唤醒没能排上，开关已恢复原状。请到系统设置里给本应用放行" +
                                 "「闹钟和提醒」与后台运行后重试"
+                        on && !ReviveAlarm.hasExactAlarmPermission(context) ->
+                            "已开启，但系统没给精确闹钟权限，唤醒时间可能有偏差；" +
+                                "到系统设置里给本应用放行「闹钟和提醒」"
                         on -> "已开启，App 被划掉后仍会按点跑活动任务"
                         else -> "已关闭，App 被划掉后不再跑活动任务"
                     },

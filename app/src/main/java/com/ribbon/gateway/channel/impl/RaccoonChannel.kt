@@ -629,7 +629,18 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
         account.copy(
             accessToken = newAccess,
-            refreshToken = data.optString("refresh_token").ifEmpty { account.refreshToken },
+            refreshToken = data.optString("refresh_token").takeIf { it.isNotEmpty() }?.let { newRt ->
+                // refreshToken 存的是整串 cookie：新票只替换其中 raccoon_refresh_token 一项
+                val old = account.refreshToken
+                when {
+                    old.isEmpty() -> "raccoon_refresh_token=$newRt"
+                    old.contains("raccoon_refresh_token=") -> old.split(";").joinToString(";") { part ->
+                        if (part.trim().startsWith("raccoon_refresh_token=")) " raccoon_refresh_token=$newRt"
+                        else part
+                    }
+                    else -> "$old; raccoon_refresh_token=$newRt"
+                }
+            } ?: account.refreshToken,
             expiresAtMs = jwtExp(newAccess).takeIf { it > 0 } ?: account.expiresAtMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,

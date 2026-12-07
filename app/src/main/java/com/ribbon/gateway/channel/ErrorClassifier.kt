@@ -25,7 +25,10 @@ object ErrorClassifier {
             if (kind != null) return kind
         }
 
-        // ③ HTTP 状态码
+        // ③ 模型级 403（无该模型权限）不按账号级拦截处理
+        if (code == 403 && "model" in body.lowercase()) return ErrorKind.ModelGone
+
+        // ④ HTTP 状态码
         val byHttp = fromHttp(code)
         if (byHttp != null) return byHttp
 

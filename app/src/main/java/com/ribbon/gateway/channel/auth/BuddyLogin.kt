@@ -195,6 +195,8 @@ object BuddyLogin {
                     domain = data.optString("domain"),
                 )
             }
+        } catch (e: java.io.IOException) {
+            TokenResult.Pending
         } catch (e: Exception) {
             TokenResult.Fail(networkFail(e))
         }

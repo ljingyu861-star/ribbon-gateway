@@ -71,7 +71,7 @@ class GatewayServer(
         /** 保存请求超时。 */
         fun saveRequestTimeout(ctx: android.content.Context, ms: Long) {
             com.ribbon.gateway.data.StrategyPrefs.setRequestTimeoutSec(
-                ctx, (ms / 1000).coerceAtLeast(1))
+                ctx, (ms / 1000).coerceAtLeast(0))
         }
 
         /** 模型名 → 渠道 id；裸名返回空串（路由时才确定）。 */
@@ -1002,7 +1002,7 @@ class GatewayServer(
                 }
                 break
             }
-            if (buf.size() + size > MAX_BODY_BYTES) return null
+            if (size > MAX_BODY_BYTES - buf.size()) return null
             var remaining = size
             val chunk = ByteArray(8192)
             while (remaining > 0L) {
@@ -1015,6 +1015,34 @@ class GatewayServer(
             readLine(input)
         }
         return buf.toByteArray()
+    }
+
+    /** 401 后当场续期一次；续期成功返回 true，账号已恢复、不再标凭据失效。 */
+    private fun renewAfterAuthInvalid(account: Account): Boolean {
+        val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(account.provider)
+            as? com.ribbon.gateway.channel.CredentialChannel ?: return false
+        val caps = com.ribbon.gateway.channel.capabilitiesOf(ch)
+        if (!caps.supportsRefresh) return false
+        val latest = pool.get(account.provider, account.uid) ?: return false
+        if (latest.refreshToken.isEmpty()) return false
+        val renewed = runCatching {
+            kotlinx.coroutines.runBlocking { ch.refresh(latest) }
+        }.getOrNull() ?: return false
+        pool.update(account.provider, account.uid) { cur ->
+            cur.copy(
+                accessToken = renewed.accessToken,
+                refreshToken = renewed.refreshToken,
+                expiresAtMs = renewed.expiresAtMs,
+                issuedAtMs = renewed.issuedAtMs,
+                refreshExpiresAtMs = renewed.refreshExpiresAtMs,
+                extra = renewed.extra,
+                authInvalid = false,
+                lastErrorKind = "",
+                lastErrorMsg = "",
+            )
+        } ?: return false
+        if (caps.refresh?.oneShot == true) pool.save()
+        return true
     }
 
     /** 成功请求后清掉账号的上次错误标记。原子读改写。 */
@@ -1033,6 +1061,8 @@ class GatewayServer(
         account: Account, kind: ErrorKind, reason: String, model: String,
         retryAfterSec: Long = 0L,
     ) {
+        // 401 先当场续期一次：续期成功说明只是票据过期，不标凭据失效
+        if (kind == ErrorKind.AuthInvalid && renewAfterAuthInvalid(account)) return
         val now = com.ribbon.gateway.core.TimeSource.millis()
         val prefs = com.ribbon.gateway.data.StrategyPrefs
         // 上游给了重置时间就按它冷却（不超过本地上限），没给用本地默认
@@ -1087,6 +1117,8 @@ class GatewayServer(
             MessageDigest.isEqual(direct.toByteArray(Charsets.UTF_8), exp)
     }
 
+    private val MAX_LINE_BYTES = 16 * 1024
+
     private fun readLine(input: BufferedInputStream): String? {
         val sb = StringBuilder()
         while (true) {
@@ -1094,6 +1126,7 @@ class GatewayServer(
             if (b < 0) return if (sb.isEmpty()) null else sb.toString()
             if (b == '\n'.code) break
             if (b != '\r'.code) sb.append(b.toChar())
+            if (sb.length > MAX_LINE_BYTES) throw java.io.IOException("HTTP 行超过长度上限")
         }
         return sb.toString()
     }

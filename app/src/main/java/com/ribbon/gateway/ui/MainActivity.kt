@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
                 // 直接进入主界面，不播放任何开屏动画
                 WbAppRoot(
                     tabs = pages,
+                    darkTheme = true,
                     pagerState = pagerState,
                     wallpaper = {
                         // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark

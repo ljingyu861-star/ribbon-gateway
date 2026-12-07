@@ -50,6 +50,12 @@ object DailyLogStore {
     /** 落盘节流间隔。 */
     private const val SAVE_INTERVAL_MS = 5_000L
 
+    /** 节流窗口内最后一批计数到期后补落盘，避免突发结束后尾部丢失。 */
+    private val trailingExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "ribbon-dailylog-trail").apply { isDaemon = true }
+    }
+    private val trailingScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** 失败原因桶上限：超出归入「其他」。 */
     private const val FAIL_REASON_CAP = 50
 
@@ -337,6 +343,12 @@ object DailyLogStore {
             changeVersion++
             // 计数锁内不做磁盘 IO，到点由单线程异步落盘
             if (now - lastSaveAtMs >= SAVE_INTERVAL_MS) schedulePersist()
+            else if (trailingScheduled.compareAndSet(false, true)) {
+                trailingExecutor.schedule({
+                    trailingScheduled.set(false)
+                    schedulePersist()
+                }, SAVE_INTERVAL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
         }
     }
 

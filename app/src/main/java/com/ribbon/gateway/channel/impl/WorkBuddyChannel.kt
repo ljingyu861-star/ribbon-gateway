@@ -609,6 +609,7 @@ open class WorkBuddyBase(
             val accounts = inner.optJSONArray("Accounts") ?: return@withContext null
             var total = 0.0
             val packages = mutableListOf<CreditPackage>()
+            var sawRemaining = false
             for (i in 0 until accounts.length()) {
                 val item = accounts.getJSONObject(i)
                 // 包名优先 SubProductName（产品名），回退 PackageName / PackageCode
@@ -634,6 +635,7 @@ open class WorkBuddyBase(
                     !(expiredAt > 0 && TimeSource.millis() >= expiredAt) &&
                     !(deductionEnd > 0 && TimeSource.millis() >= deductionEnd)
                 val remaining = preciseNum(item, "CycleCapacityRemain")
+                sawRemaining = sawRemaining || item.has("CycleCapacityRemain")
                 val amount = preciseNum(item, "CycleCapacitySize")
                 if (active && remaining > 0) total += remaining
                 packages.add(
@@ -646,7 +648,9 @@ open class WorkBuddyBase(
                     )
                 )
             }
-            Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages)
+            // 一项余额都没取到时返回 null（未知），不能当成「已用光」
+            if (!sawRemaining) null
+            else Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages)
         } catch (e: Exception) {
             RLog.e("WorkBuddy", "查询积分失败", e)
             null

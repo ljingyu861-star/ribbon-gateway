@@ -127,8 +127,6 @@ class CircuitBreaker(
                     }
                 }
                 // 迟到许可（代次不符）：不碰槽、不改状态
-            } else if (state.get() != BreakerState.HALF_OPEN) {
-                state.set(BreakerState.CLOSED)
             }
         }
     }
