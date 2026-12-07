@@ -72,11 +72,18 @@ android {
 
     buildTypes {
         debug {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // R8 全开：与 release 同一套规则，包更小、启动更快；崩溃堆栈按 mapping 反查。
+            // debuggable 构建会被 AGP 强制关闭优化和混淆，所以这里关掉 debuggable（仍用 debug 签名）。
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             signingConfig = signingConfigs.getByName("fixedDebug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
         release {
             isMinifyEnabled = true
