@@ -49,7 +49,8 @@ fun WbButton(
     }
     val contentColor: Color = when (style) {
         WbButtonStyle.Danger, WbButtonStyle.Primary -> colors.onAccent
-        WbButtonStyle.Secondary -> if (active) colors.accent else colors.textTertiary
+        // 次要按钮底色是半透明强调色，文字用与主按钮相同的对比色（深色主题下为白）
+        WbButtonStyle.Secondary -> if (active) colors.onAccent else colors.textTertiary
     }
     val borderColor: Color = when (style) {
         WbButtonStyle.Secondary -> if (active) colors.accentBorder else colors.divider

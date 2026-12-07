@@ -111,7 +111,7 @@ internal fun toneColor(tone: ChTone): Color = when (tone) {
     ChTone.OK -> WbTheme.colors.ok
     ChTone.WARN -> WbTheme.colors.warn
     ChTone.BAD -> WbTheme.colors.bad
-    ChTone.ACCENT -> WbTheme.colors.accent
+    ChTone.ACCENT -> WbTheme.colors.textPrimary
     ChTone.NEUTRAL -> WbTheme.colors.textSecondary
 }
 

@@ -1234,8 +1234,9 @@ private suspend fun loadOneChannel(
                         ModelCatalog.putIds(catalogTicket, fetched)
                         for (id in fetched) {
                             if (id.isNotEmpty()) {
-                                models[id] = ModelCatalog.Entry(
-                                    name = ModelCatalog.prettyName(id))
+                                // 优先用渠道同步回来的上游显示名，目录里没有才用 id 拼名
+                                models[id] = ModelCatalog.entryOf(provider, id)
+                                    ?: ModelCatalog.Entry(name = ModelCatalog.prettyName(id))
                             }
                         }
                         if (models.isNotEmpty()) {
@@ -1271,7 +1272,11 @@ private suspend fun loadOneChannel(
             list.forEach { a ->
                 a.knownModels.forEach { mid ->
                     if (mid.isNotEmpty()) {
-                        models.putIfAbsent(mid, ModelCatalog.Entry(ModelCatalog.prettyName(mid)))
+                        models.putIfAbsent(
+                            mid,
+                            ModelCatalog.entryOf(provider, mid)
+                                ?: ModelCatalog.Entry(ModelCatalog.prettyName(mid)),
+                        )
                     }
                 }
             }
