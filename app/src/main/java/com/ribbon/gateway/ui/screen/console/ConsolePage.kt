@@ -1130,7 +1130,8 @@ private const val CREDITS_BATCH = 5
 /** 积分卡片的重读间隔：只重读账号池版本，不发网络请求。 */
 private const val CREDITS_TICK_MS = 2_000L
 
-private const val CREDITS_BATCH_GAP_MS = 350L
+/** 刷新积分时相邻两批账号之间的间隔，与渠道页手动刷新的 2s 同口径。 */
+private const val CREDITS_BATCH_GAP_MS = 2_000L
 
 private const val CREDITS_BATCH_TIMEOUT_MS = 30_000L
 
