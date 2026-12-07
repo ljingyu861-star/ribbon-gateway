@@ -185,8 +185,11 @@ class ChannelsPage(
 
 
 private const val CREDITS_UI_TIMEOUT_MS = 90_000L
-/** 积分查询同渠道连发间隔：自动补查与手动刷新共用，防上游限流。 */
-private const val CREDITS_SAME_PROVIDER_GAP_MS = 2_000L
+/** 积分刷新并发数：同一渠道最多同时查几个号。 */
+private const val CREDITS_REFRESH_WORKERS = 4
+
+/** 同渠道相邻两个号的发出间隔，避免瞬时打满上游。 */
+private const val CREDITS_SAME_PROVIDER_GAP_MS = 300L
 private const val CHECKIN_UI_TIMEOUT_MS = 90_000L
 
 @Composable
@@ -1134,25 +1137,36 @@ private fun refreshCredits(
     val done = java.util.concurrent.atomic.AtomicInteger(0)
     val main = android.os.Handler(android.os.Looper.getMainLooper())
     onProgress(0, targets.size)
-    // 单线程顺序刷新，同渠道连发间隔 2s 防上游限流
+    // 最多 4 个号并发，同渠道相邻两个号错开 300ms 发出：比逐个串行快，又不会瞬时打满上游
     val started = runCatching {
         Thread {
+            val workers = java.util.concurrent.Executors.newFixedThreadPool(CREDITS_REFRESH_WORKERS)
+            val gate = java.util.concurrent.Semaphore(CREDITS_REFRESH_WORKERS)
             var lastProvider = ""
             for (a in targets) {
                 if (a.provider == lastProvider) {
                     runCatching { Thread.sleep(CREDITS_SAME_PROVIDER_GAP_MS) }
                 }
                 lastProvider = a.provider
-                main.post { onAccountStart(a) }
-                val info = runCatching { store.refreshCreditsBlocking(a) }.getOrNull()
-                if (info != null) ok.incrementAndGet() else bad.incrementAndGet()
-                val finished = done.incrementAndGet()
-                main.post {
-                    onAccountResult(a, info)
-                    onProgress(finished, targets.size)
-                    onChanged()
+                if (runCatching { gate.acquire() }.isFailure) return@Thread
+                workers.execute {
+                    try {
+                        main.post { onAccountStart(a) }
+                        val info = runCatching { store.refreshCreditsBlocking(a) }.getOrNull()
+                        if (info != null) ok.incrementAndGet() else bad.incrementAndGet()
+                        val finished = done.incrementAndGet()
+                        main.post {
+                            onAccountResult(a, info)
+                            onProgress(finished, targets.size)
+                            onChanged()
+                        }
+                    } finally {
+                        gate.release()
+                    }
                 }
             }
+            workers.shutdown()
+            runCatching { workers.awaitTermination(15, java.util.concurrent.TimeUnit.MINUTES) }
             main.post {
                 val msg = when {
                     bad.get() == 0 -> "积分已刷新 " + ok.get() + " 个"
