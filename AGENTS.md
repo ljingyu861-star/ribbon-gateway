@@ -122,7 +122,7 @@
 | 7 | 对话报 400「model not found」 | 上游只认真实模型 id。用户可能写 `provider/model` 或友好名，`Router` 解析出的 `resolution.model` 必须写回 body | `server/GatewayServer.kt` |
 | 8 | 上游是 Anthropic / 非 OpenAI 协议，直发 OpenAI body 必然 400 | 渠道内自己转：`buildAnthropicBody`（OpenAI→上游）+ SSE 逐帧转回 OpenAI chunk，**不能**原样透传 | `MiniMaxChannel.kt` / `ZCodeChannel.kt` |
 | 9 | 轮询型登录界面永远停在「等待用户输入」，取消/过期不显示 | 轮询里**必须**捕获终止型错误并显示，不能 `runCatching` 吞掉 | `ui/LoginPanels.kt` 的 `DeviceCodeLoginPanel` |
-| 10 | 关了授权页后登录永远不完成 | poll 型渠道（`waitForCallback=false`）没有回调 URL，必须在**关闭路径**里调 `complete(null)` | `ui/LoginDialog.kt` 的 OAUTH 分支 |
+| 10 | 点「关闭」登录面板卡住不关 | poll 型渠道（`waitForCallback=false`）的换票只由面板的「完成登录」按钮触发；关闭路径里调 `complete(null)` 会让轮询型渠道卡在面板里 | `ui/LoginDialog.kt` 的 OAUTH 分支 |
 | 11 | 共用一个共享登录实现的渠道，一个能登一个不能登 | 共享层里按 `provider` 分派域名 / UA / 平台标识，**不能写死默认值**让所有渠道打同一个站 | `channel/auth/BuddyLogin.kt` |
 | 12 | 国际版账号请求打到国内域名，回 401 | 国/际站账号池不互通，每个渠道用自己的域名和自己的会话 cookie | 0.3 |
 | 13 | UI 现场生成的 PKCE / DPoP 与授权 URL 里的不是同一套，续期必废 | 会话（PKCE verifier、DPoP 密钥、ticket id、state）必须由**一次** `start()` 生成并落盘，UI 不要再生成一份 | 各渠道的 OAuth 会话实现 |

@@ -162,8 +162,6 @@ fun StLoginDialog(
             var startError by remember(channel.id) { mutableStateOf("") }
             var finishError by remember(channel.id) { mutableStateOf("") }
             var busy by remember(channel.id) { mutableStateOf(false) }
-            // 换票失败过一次后，关窗直接关闭，不再触发第二次换票
-            var finishTried by remember(channel.id) { mutableStateOf(false) }
             // 进行中的换票任务，「取消」时终止它
             var finishJob by remember(channel.id) {
                 mutableStateOf<kotlinx.coroutines.Job?>(null)
@@ -174,7 +172,6 @@ fun StLoginDialog(
                 val p = proto ?: return
                 if (busy) return
                 busy = true
-                finishTried = true
                 finishError = ""
                 finishJob = appScope.launch {
                     val result = runCatching { p.complete(payload) }
@@ -244,7 +241,7 @@ fun StLoginDialog(
                     busy = busy,
                     errorText = finishError,
                     expectState = s.expectState,
-                    // poll 型：面板给「完成登录」按钮与复制链接入口
+                    // poll 型：面板给「完成登录」按钮，换票只在点它时触发
                     pollOnly = !s.waitForCallback &&
                         com.ribbon.gateway.channel.auth.CookieLoginChannel.of(channel) == null,
                     onResult = { result -> finish(result) },
@@ -252,20 +249,8 @@ fun StLoginDialog(
                         // busy 时「取消」＝放弃登录：终止换票任务并关窗。
                         if (busy) {
                             finishJob?.cancel()
-                            onDismiss()
-                            return@BrowserLoginPanel
                         }
-                        // poll 型渠道没有回调 URL，关页时由 complete(null) 内部轮询；
-                        // cookie 捕获交付走 onResult，已换过票就不再重复触发。
-                        // 双协议渠道（Dumate/QwenOffice：complete 只吃 cookie 捕获体）
-                        // 关页不触发 complete(null)，那只会失败。
-                        val cookieCapture = com.ribbon.gateway.channel.auth
-                            .CookieLoginChannel.of(channel) != null
-                        if (!s.waitForCallback && !cookieCapture && !finishTried) {
-                            finish(null)
-                        } else {
-                            onDismiss()
-                        }
+                        onDismiss()
                     },
                 )
             }
