@@ -1144,10 +1144,9 @@ private fun recentLabel(r: RequestRecord): String {
 private const val CREDITS_TICK_MS = 2_000L
 
 /** 全渠道刷新积分的并发数。 */
-private const val CREDITS_WORKERS = 6
+private const val CREDITS_WORKERS = 12
 
 /** 同渠道相邻两个号的发出间隔，避免瞬时打满上游。 */
-private const val CREDITS_STAGGER_MS = 300L
 
 /** 整轮刷新的兜底时限（分钟）；到点把没结算的号记为失败并收尾。 */
 private const val CREDITS_ALL_TIMEOUT_MIN = 20L
@@ -1231,25 +1230,24 @@ private fun refreshAllCredits(
         if (settled.size >= total) finish()
     }
 
-    // 固定并发提交：同渠道两次发车至少间隔 300ms；不再按批等待
-    // 提交循环跑在后台线程：发车间隔会阻塞调用线程，不能占着主线程
+    // 每个渠道一个号同时跑：渠道内串行，渠道间并发；提交与查询都在后台线程
     fun submitAll() {
-        val workers = java.util.concurrent.Executors.newFixedThreadPool(CREDITS_WORKERS)
-        val gate = java.util.concurrent.Semaphore(CREDITS_WORKERS)
-        val lastSentAt = HashMap<String, Long>()
+        val groups = targets.groupBy { it.provider }.values.toList()
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(
+            minOf(CREDITS_WORKERS, groups.size.coerceAtLeast(1))
+        )
         Thread {
             try {
-                for (a in targets) {
-                    if (!isCurrent(generation)) break
-                    val wait = CREDITS_STAGGER_MS - (System.currentTimeMillis() - (lastSentAt[a.provider] ?: 0L))
-                    if (wait > 0 && runCatching { Thread.sleep(wait) }.isFailure) break
-                    lastSentAt[a.provider] = System.currentTimeMillis()
-                    if (runCatching { gate.acquire() }.isFailure) break
+                groups.forEach { list ->
                     workers.execute {
                         try {
-                            store.refreshCredits(a) { info -> settle(a, info != null) }
-                        } finally {
-                            gate.release()
+                            for (a in list) {
+                                if (!isCurrent(generation)) break
+                                val info = runCatching { store.refreshCreditsBlocking(a) }.getOrNull()
+                                settle(a, info != null)
+                            }
+                        } catch (t: Throwable) {
+                            list.forEach { a -> settle(a, false) }
                         }
                     }
                 }
