@@ -1146,6 +1146,9 @@ private const val CREDITS_TICK_MS = 2_000L
 /** 全渠道刷新积分的并发数。 */
 private const val CREDITS_WORKERS = 12
 
+/** 同渠道相邻两个号之间的间隔。 */
+private const val CREDITS_STAGGER_MS = 300L
+
 /** 同渠道相邻两个号的发出间隔，避免瞬时打满上游。 */
 
 /** 整轮刷新的兜底时限（分钟）；到点把没结算的号记为失败并收尾。 */
@@ -1230,7 +1233,7 @@ private fun refreshAllCredits(
         if (settled.size >= total) finish()
     }
 
-    // 每个渠道一个号同时跑：渠道内串行，渠道间并发；提交与查询都在后台线程
+    // 每个渠道一个号同时跑：渠道内串行且相邻两号隔 CREDITS_STAGGER_MS，渠道间并发
     fun submitAll() {
         val groups = targets.groupBy { it.provider }.values.toList()
         val workers = java.util.concurrent.Executors.newFixedThreadPool(
@@ -1241,8 +1244,9 @@ private fun refreshAllCredits(
                 groups.forEach { list ->
                     workers.execute {
                         try {
-                            for (a in list) {
+                            for ((i, a) in list.withIndex()) {
                                 if (!isCurrent(generation)) break
+                                if (i > 0 && runCatching { Thread.sleep(CREDITS_STAGGER_MS) }.isFailure) break
                                 val info = runCatching { store.refreshCreditsBlocking(a) }.getOrNull()
                                 settle(a, info != null)
                             }

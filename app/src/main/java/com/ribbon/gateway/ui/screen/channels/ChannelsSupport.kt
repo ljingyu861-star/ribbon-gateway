@@ -740,20 +740,27 @@ internal data class ImportCheckState(
     val finished: Boolean,
 )
 
-/** 导入健康检查：返回空串表示通过，否则是失败原因。 */
-private suspend fun importHealthReason(store: AccountStore, acc: Account): String =
+/**
+ * 导入健康检查：返回失败原因（空串表示通过）与可落盘的账号。
+ * 直接调渠道接口，不经过账号池——候选账号此刻还没落盘。
+ */
+private suspend fun importHealthCheck(acc: Account): Pair<String, Account> =
     withContext(Dispatchers.IO) {
-        if (acc.accessToken.isEmpty() && acc.refreshToken.isEmpty()) return@withContext "无凭据"
+        if (acc.accessToken.isEmpty() && acc.refreshToken.isEmpty()) return@withContext "无凭据" to acc
         val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
             as? com.ribbon.gateway.channel.CredentialChannel
-        if (ch?.refreshPolicy()?.supported == true) {
-            val renewed = runCatching { store.renewOne(acc) }.getOrNull()
-            if (renewed == null) return@withContext "续期失败"
+            ?: return@withContext "渠道不支持" to acc
+        var cur = acc
+        if (ch.refreshPolicy()?.supported == true) {
+            val renewed = runCatching { ch.refresh(acc) }.getOrNull()
+                ?: return@withContext "续期失败" to acc
+            cur = renewed
         }
-        val latest = store.pool.get(acc.provider, acc.uid) ?: acc
-        val credits = runCatching { store.refreshCreditsBlocking(latest, silent = true) }.getOrNull()
-        if (credits == null) return@withContext "积分查询失败"
-        ""
+        if (ch.supportsCredits) {
+            val credits = runCatching { ch.credits(cur) }.getOrNull()
+            if (credits == null) return@withContext "积分查询失败" to cur
+        }
+        "" to cur
     }
 
 /** 逐个检查候选账号，只把健康的落盘；进度经 [onProgress] 回到主线程。 */
@@ -770,9 +777,9 @@ internal fun startImportCheck(
         var state = ImportCheckState(parsed.accounts.size, 0, emptyList(), 0, 0, false)
         var done = 0
         for (acc in parsed.accounts) {
-            val reason = importHealthReason(store, acc)
+            val (reason, checked) = importHealthCheck(acc)
             if (reason.isEmpty()) {
-                healthy += acc
+                healthy += checked
             } else {
                 rows += ImportIssue(
                     channel = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)?.displayName
