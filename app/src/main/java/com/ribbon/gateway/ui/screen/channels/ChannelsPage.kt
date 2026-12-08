@@ -1046,7 +1046,9 @@ private fun refreshCredits(
     onAccountResult: (Account, com.ribbon.gateway.channel.Credits?) -> Unit,
     onDone: () -> Unit,
 ): Boolean {
+    // 刷新顺序与列表显示一致：积分从高到低
     val targets = mine.filter { ChannelRegistry.of(it)?.supportsCredits != false }
+        .sortedByDescending { creditsSortKey(it) }
     if (mine.isEmpty()) {
         chToast(context, "该渠道没有账号")
         onDone()

@@ -1,5 +1,6 @@
 package com.ribbon.gateway.ui.screen.console
 
+import com.ribbon.gateway.ui.screen.channels.creditsSortKey
 import com.ribbon.gateway.ui.screen.channels.isCredentialDead
 
 import android.content.ClipData
@@ -1159,9 +1160,16 @@ private fun refreshAllCredits(
     onProgress: (Int, Int) -> Unit,
     onDone: () -> Unit,
 ) {
-    val targets = store.snapshot().filter { a ->
+    // 刷新顺序与渠道页一致：渠道按积分总和从高到低，渠道内账号按积分从高到低
+    val snapshot = store.snapshot()
+    val channelCreditSum = snapshot.groupBy { it.provider }
+        .mapValues { (_, list) -> list.filter { it.credits >= 0 }.sumOf { it.credits } }
+    val targets = snapshot.filter { a ->
         a.enabled && com.ribbon.gateway.channel.ChannelRegistry.of(a)?.supportsCredits != false
-    }
+    }.sortedWith(
+        compareByDescending<Account> { channelCreditSum[it.provider] ?: -1.0 }
+            .thenByDescending { creditsSortKey(it) }
+    )
     if (targets.isEmpty()) {
         if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow("没有可刷新积分的账号")) com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, "没有可刷新积分的账号", Toast.LENGTH_SHORT)
         onDone()
@@ -1220,18 +1228,17 @@ private fun refreshAllCredits(
         if (settled.size >= total) finish()
     }
 
-    // 固定并发提交：同渠道相邻两个号错开 300ms；不再按批等待
+    // 固定并发提交：同渠道两次发车至少间隔 300ms；不再按批等待
     fun submitAll() {
         val workers = java.util.concurrent.Executors.newFixedThreadPool(CREDITS_WORKERS)
         val gate = java.util.concurrent.Semaphore(CREDITS_WORKERS)
-        var lastProvider = ""
+        val lastSentAt = HashMap<String, Long>()
         try {
             for (a in targets) {
                 if (!isCurrent(generation)) break
-                if (a.provider == lastProvider) {
-                    if (runCatching { Thread.sleep(CREDITS_STAGGER_MS) }.isFailure) break
-                }
-                lastProvider = a.provider
+                val wait = CREDITS_STAGGER_MS - (System.currentTimeMillis() - (lastSentAt[a.provider] ?: 0L))
+                if (wait > 0 && runCatching { Thread.sleep(wait) }.isFailure) break
+                lastSentAt[a.provider] = System.currentTimeMillis()
                 if (runCatching { gate.acquire() }.isFailure) break
                 workers.execute {
                     try {
