@@ -96,6 +96,8 @@ object AccountTransfer {
         val failed: Int,
         val channels: Map<String, Int> = emptyMap(),
         val error: String = "",
+        /** 包里凭据不比现有账号新的条数：跳过不覆盖。 */
+        val skipped: Int = 0,
     )
 
     /** 限长读入整个流，超过上限抛 IOException。 */
@@ -235,10 +237,23 @@ object AccountTransfer {
             val acc = parsed.copy(accessToken = at, refreshToken = rt)
             pending[acc.provider + "/" + acc.uid] = acc
         }
-        val added = pending.values.count { pool.get(it.provider, it.uid) == null }
-        val updated = pending.size - added
-        val channels = pending.values.groupingBy { it.provider }.eachCount()
-        pool.putAll(pending.values.toList()) { cur, acc ->
+        // 不可续期的凭据不顶掉可续期的；都能续期或都不能续期时按签发时间取新
+        val writable = pending.values.filter { acc ->
+            val cur = pool.get(acc.provider, acc.uid) ?: return@filter true
+            val curRenewable = cur.refreshToken.isNotEmpty()
+            val accRenewable = acc.refreshToken.isNotEmpty()
+            when {
+                curRenewable && !accRenewable -> false
+                !curRenewable && accRenewable -> true
+                acc.issuedAtMs != cur.issuedAtMs -> acc.issuedAtMs > cur.issuedAtMs
+                else -> acc.expiresAtMs >= cur.expiresAtMs
+            }
+        }
+        val skipped = pending.size - writable.size
+        val added = writable.count { pool.get(it.provider, it.uid) == null }
+        val updated = writable.size - added
+        val channels = writable.groupingBy { it.provider }.eachCount()
+        pool.putAll(writable) { cur, acc ->
             cur.copy(
                 nickname = acc.nickname.ifEmpty { cur.nickname },
                 accessToken = acc.accessToken,
@@ -268,6 +283,7 @@ object AccountTransfer {
             updated = updated,
             failed = failed,
             channels = channels,
+            skipped = skipped,
         )
         }
     }

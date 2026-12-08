@@ -254,6 +254,7 @@ private fun ChannelListScreen(
             "解析 " + r.total + " 个\n新增 " + r.added + " 个" +
                     (if (r.updated > 0) "\n更新凭据 " + r.updated + " 个" else "") +
                     (if (r.failed > 0) "\n解析失败 " + r.failed + " 条" else "") +
+                    (if (r.skipped > 0) "\n跳过旧凭据 " + r.skipped + " 个" else "") +
                     "\n\n渠道分布：\n" + chText
         }
     }
@@ -594,7 +595,8 @@ private fun ChannelDetailScreen(
             r.error.ifEmpty {
                 "解析 " + r.total + " 个 · 新增 " + r.added + " 个" +
                         (if (r.updated > 0) " · 更新 " + r.updated + " 个" else "") +
-                        (if (r.failed > 0) " · 失败 " + r.failed + " 条" else "")
+                        (if (r.failed > 0) " · 失败 " + r.failed + " 条" else "") +
+                        (if (r.skipped > 0) " · 跳过旧凭据 " + r.skipped + " 个" else "")
             },
         )
     }
