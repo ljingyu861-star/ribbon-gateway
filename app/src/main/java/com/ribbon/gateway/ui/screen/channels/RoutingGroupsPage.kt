@@ -57,6 +57,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class RoutingGroupsPage : WbPage {
 
@@ -856,6 +857,9 @@ private fun MemberCard(
     }
 }
 
+/** 单个渠道拉取模型表的上限；到点用本地缓存继续显示。 */
+private const val MODEL_FETCH_TIMEOUT_MS = 8_000L
+
 @Composable
 private fun AddMembersDialog(
     store: AccountStore,
@@ -894,7 +898,7 @@ private fun AddMembersDialog(
                 // 并发度 6：不是无限。同一上游的多台号同时打太多会触发风控，
                 // 反而更慢甚至封号；6 足够让常见十余个渠道在一轮内完成。
                 val groups = accounts.groupBy { it.provider }.entries.toList()
-                val sem = Semaphore(6)
+                val sem = Semaphore(12)
                 val results = coroutineScope {
                     groups.map { entry ->
                         async(Dispatchers.IO) {
@@ -1202,18 +1206,22 @@ private suspend fun loadOneChannel(
                 var anySucceeded = false
                 // 目录为空或已过期时向上游拉一次；拉完统一读目录，不在这里自己拼名字
                 if (!ModelCatalog.isFresh(provider) || ModelCatalog.entriesOf(provider).isEmpty()) {
-                    for (a in list) {
-                        // 凭据不可用或已标失效的号在发请求前跳过，避免无关失败污染 lastErr
-                        if (a.authInvalid || !store.isCredentialUsable(a)) continue
-                        val r = runCatching {
-                            store.fetchAndCacheModels(a)
-                        }
-                        if (r.isSuccess) {
-                            anySucceeded = true
-                            if (r.getOrNull().orEmpty().isNotEmpty()) break
-                        } else {
-                            lastErr = r.exceptionOrNull()?.let {
-                                it.message ?: it.javaClass.simpleName
+                    // 网络拉取设上限：某个号卡在读超时也不能拖住整个弹窗，
+                    // 到点就用本地已缓存的模型继续显示。
+                    withTimeoutOrNull(MODEL_FETCH_TIMEOUT_MS) {
+                        for (a in list) {
+                            // 凭据不可用或已标失效的号在发请求前跳过，避免无关失败污染 lastErr
+                            if (a.authInvalid || !store.isCredentialUsable(a)) continue
+                            val r = runCatching {
+                                store.fetchAndCacheModels(a)
+                            }
+                            if (r.isSuccess) {
+                                anySucceeded = true
+                                if (r.getOrNull().orEmpty().isNotEmpty()) break
+                            } else {
+                                lastErr = r.exceptionOrNull()?.let {
+                                    it.message ?: it.javaClass.simpleName
+                                }
                             }
                         }
                     }
