@@ -18,6 +18,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import com.ribbon.gateway.ui.core.wbJellyClickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -238,23 +244,31 @@ private fun ChannelListScreen(
     }
     var importResult by remember { mutableStateOf<String?>(null) }
     var importTitle by remember { mutableStateOf("导入完成") }
+    var importCheck by remember { mutableStateOf<ImportCheckState?>(null) }
     var loginChannel by remember { mutableStateOf<Channel?>(null) }
     var orphanConfirm by remember { mutableStateOf(false) }
 
-    val importLauncher = rememberImportLauncher(store) { r ->
+    val importLauncher = rememberImportLauncher { parsed ->
         accounts = store.snapshot()
-        // error 是非空 String（成功为空串），按 isNotEmpty 判失败。
-        importTitle = if (r.error.isNotEmpty()) "导入失败" else "导入完成"
-        importResult = if (r.error.isNotEmpty()) {
-            r.error
-        } else {
-            val chText = r.channels.entries.joinToString("\n") { e ->
-                "  " + (ChannelRegistry.byId(e.key)?.displayName ?: e.key) + "：" + e.value + " 个"
+        if (parsed.error.isNotEmpty()) {
+            importTitle = "导入失败"
+            importResult = parsed.error
+            return@rememberImportLauncher
+        }
+        if (parsed.accounts.isEmpty()) {
+            importTitle = "导入失败"
+            importResult = if (parsed.failed > 0) {
+                "解析失败 " + parsed.failed + " 条，没有可导入的账号"
+            } else {
+                "文件里没有账号条目"
             }
-            "解析 " + r.total + " 个\n新增 " + r.added + " 个" +
-                    (if (r.updated > 0) "\n更新凭据 " + r.updated + " 个" else "") +
-                    (if (r.failed > 0) "\n解析失败 " + r.failed + " 条" else "") +
-                    "\n\n渠道分布：\n" + chText
+            return@rememberImportLauncher
+        }
+        importResult = null
+        importCheck = ImportCheckState(parsed.accounts.size, 0, emptyList(), 0, 0, false)
+        startImportCheck(context, store, parsed) { st ->
+            importCheck = st
+            if (st.finished) accounts = store.snapshot()
         }
     }
 
@@ -435,6 +449,8 @@ private fun ChannelListScreen(
         )
     }
 
+    ImportCheckDialog(importCheck) { importCheck = null }
+
     if (exportPickOpen) {
         val countEnabled = accounts.count { it.enabled }
         ChDialog(
@@ -586,17 +602,27 @@ private fun ChannelDetailScreen(
         }
     }
 
-    val importLauncher = rememberImportLauncher(store) { r ->
+    var importCheck by remember { mutableStateOf<ImportCheckState?>(null) }
+
+    val importLauncher = rememberImportLauncher { parsed ->
         accounts = store.snapshot()
-        // error 是非空 String（成功为空串），按 isNotEmpty 判失败。
-        dialog = DetailDialog.Info(
-            if (r.error.isNotEmpty()) "导入失败" else "导入完成",
-            r.error.ifEmpty {
-                "解析 " + r.total + " 个 · 新增 " + r.added + " 个" +
-                        (if (r.updated > 0) " · 更新 " + r.updated + " 个" else "") +
-                        (if (r.failed > 0) " · 失败 " + r.failed + " 条" else "")
-            },
-        )
+        if (parsed.error.isNotEmpty()) {
+            dialog = DetailDialog.Info("导入失败", parsed.error)
+            return@rememberImportLauncher
+        }
+        if (parsed.accounts.isEmpty()) {
+            dialog = DetailDialog.Info(
+                "导入失败",
+                if (parsed.failed > 0) "解析失败 " + parsed.failed + " 条，没有可导入的账号"
+                else "文件里没有账号条目",
+            )
+            return@rememberImportLauncher
+        }
+        importCheck = ImportCheckState(parsed.accounts.size, 0, emptyList(), 0, 0, false)
+        startImportCheck(context, store, parsed) { st ->
+            importCheck = st
+            if (st.finished) accounts = store.snapshot()
+        }
     }
 
     val detailState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -928,6 +954,8 @@ private fun ChannelDetailScreen(
             )
         }
     }
+
+    ImportCheckDialog(importCheck) { importCheck = null }
 
 }
 
@@ -1282,3 +1310,4 @@ internal fun ChSelectRow(
         )
     }
 }
+

@@ -666,8 +666,7 @@ internal class CreateZipDocumentContract : ActivityResultContract<String, Uri?>(
 
 @Composable
 internal fun rememberImportLauncher(
-    store: AccountStore,
-    onResult: (com.ribbon.gateway.data.AccountTransfer.ImportResult) -> Unit,
+    onParsed: (com.ribbon.gateway.data.AccountTransfer.ParsedImport) -> Unit,
 ): ManagedActivityResultLauncher<Array<String>, Uri?> {
     val context = LocalContext.current
     // 进程级作用域：切页/退后台不取消解析，结果回调仍回主线程。
@@ -677,14 +676,13 @@ internal fun rememberImportLauncher(
         chToast(context, "正在解析")
         scope.launch(Dispatchers.IO) {
             val r = runCatching {
-                com.ribbon.gateway.data.AccountTransfer.import(context, store, uri)
+                com.ribbon.gateway.data.AccountTransfer.parse(context, uri)
             }.getOrElse { e ->
-                com.ribbon.gateway.data.AccountTransfer.ImportResult(
-                    total = 0, added = 0, updated = 0, failed = 0, channels = emptyMap(),
+                com.ribbon.gateway.data.AccountTransfer.ParsedImport(
                     error = e.message ?: e.javaClass.simpleName,
                 )
             }
-            withContext(Dispatchers.Main) { onResult(r) }
+            withContext(Dispatchers.Main) { onParsed(r) }
         }
     }
 }
@@ -699,6 +697,7 @@ internal fun rememberExportLauncher(
     val context = LocalContext.current
     // 进程级作用域：写盘中切页/退后台不取消，避免写出半个文件。
     val scopeCtx = (context.applicationContext as com.ribbon.gateway.RibbonApp).appScope
+
     val latestProvider by rememberUpdatedState(provider)
     val latestScope by rememberUpdatedState(scope)
     val latestStore by rememberUpdatedState(store)
@@ -726,4 +725,107 @@ internal fun rememberExportLauncher(
 internal object ExportScope {
     const val ALL = 0
     const val ENABLED_ONLY = 1
+}
+
+/** 导入健康检查里的一条不健康账号。 */
+internal data class ImportIssue(val channel: String, val name: String, val reason: String)
+
+/** 导入健康检查的进度与结果。 */
+internal data class ImportCheckState(
+    val total: Int,
+    val done: Int,
+    val rows: List<ImportIssue>,
+    val healthy: Int,
+    val committed: Int,
+    val finished: Boolean,
+)
+
+/** 导入健康检查：返回空串表示通过，否则是失败原因。 */
+private suspend fun importHealthReason(store: AccountStore, acc: Account): String =
+    withContext(Dispatchers.IO) {
+        if (acc.accessToken.isEmpty() && acc.refreshToken.isEmpty()) return@withContext "无凭据"
+        val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
+            as? com.ribbon.gateway.channel.CredentialChannel
+        if (ch?.refreshPolicy()?.supported == true) {
+            val renewed = runCatching { store.renewOne(acc) }.getOrNull()
+            if (renewed == null) return@withContext "续期失败"
+        }
+        val latest = store.pool.get(acc.provider, acc.uid) ?: acc
+        val credits = runCatching { store.refreshCreditsBlocking(latest, silent = true) }.getOrNull()
+        if (credits == null) return@withContext "积分查询失败"
+        ""
+    }
+
+/** 逐个检查候选账号，只把健康的落盘；进度经 [onProgress] 回到主线程。 */
+internal fun startImportCheck(
+    context: android.content.Context,
+    store: AccountStore,
+    parsed: com.ribbon.gateway.data.AccountTransfer.ParsedImport,
+    onProgress: (ImportCheckState) -> Unit,
+) {
+    val scope = (context.applicationContext as com.ribbon.gateway.RibbonApp).appScope
+    scope.launch {
+        val healthy = mutableListOf<Account>()
+        val rows = mutableListOf<ImportIssue>()
+        var state = ImportCheckState(parsed.accounts.size, 0, emptyList(), 0, 0, false)
+        var done = 0
+        for (acc in parsed.accounts) {
+            val reason = importHealthReason(store, acc)
+            if (reason.isEmpty()) {
+                healthy += acc
+            } else {
+                rows += ImportIssue(
+                    channel = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)?.displayName
+                        ?: acc.provider,
+                    name = acc.nickname.ifEmpty { acc.uid.takeLast(6) },
+                    reason = reason,
+                )
+            }
+            done++
+            state = state.copy(done = done, rows = rows.toList(), healthy = healthy.size)
+            withContext(Dispatchers.Main) { onProgress(state) }
+        }
+        val r = withContext(Dispatchers.IO) {
+            com.ribbon.gateway.data.AccountTransfer.commit(context, store, healthy, parsed.failed)
+        }
+        state = state.copy(finished = true, committed = r.added + r.updated)
+        withContext(Dispatchers.Main) { onProgress(state) }
+    }
+}
+
+/** 导入检查弹窗：显示进度与不健康账号列表。 */
+@Composable
+internal fun ImportCheckDialog(state: ImportCheckState?, onDismiss: () -> Unit) {
+    val st = state ?: return
+    com.ribbon.gateway.ui.core.components.WbDialog(
+        title = "导入检查",
+        onDismiss = onDismiss,
+        confirmText = "知道了",
+        onConfirm = onDismiss,
+        cancelText = null,
+    ) {
+        androidx.compose.material3.Text(
+            text = when {
+                !st.finished -> "正在检查 " + st.done + " / " + st.total
+                st.rows.isEmpty() ->
+                    "检查完成：全部 " + st.total + " 个账号可用，已导入 " + st.committed + " 个"
+                else ->
+                    "检查完成：已导入 " + st.committed + " 个，" + st.rows.size + " 个不健康未导入"
+            },
+            style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+        )
+        androidx.compose.foundation.layout.Column(
+            modifier = androidx.compose.ui.Modifier
+                .heightIn(max = 320.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            st.rows.forEach { row ->
+                androidx.compose.material3.Text(
+                    text = row.channel + " · " + row.name + "：" + row.reason,
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    modifier = androidx.compose.ui.Modifier.padding(vertical = 2.dp),
+                )
+            }
+        }
+    }
 }
