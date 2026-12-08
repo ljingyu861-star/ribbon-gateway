@@ -13,12 +13,13 @@ import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
 import com.ribbon.gateway.channel.RefreshCapability
+import com.ribbon.gateway.channel.RefreshFailure
 import com.ribbon.gateway.channel.auth.QwenworkCosy
-import com.ribbon.gateway.channel.auth.CookieCredential
-import com.ribbon.gateway.channel.auth.CookieLoginChannel
 import com.ribbon.gateway.channel.auth.OAuthProtocol
 import com.ribbon.gateway.channel.auth.OAuthStart
+import com.ribbon.gateway.channel.auth.Pkce
 import com.ribbon.gateway.core.RLog
+import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.Http
 import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
@@ -26,6 +27,7 @@ import com.ribbon.gateway.net.SseParser
 import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -33,6 +35,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -45,16 +48,23 @@ import java.util.UUID
  * | 对话 | `gateway.qwenwork.cn` | `/algo/api/v2/service/pro/sse/agent_chat_generation` |
  * | 模型列表 | `gateway.qwenwork.cn` | `/algo/api/v2/model/list?Encode=1` |
  * | 用户信息 | `qwenwork.cn` | `/user/info` |
+ * | 设备授权 | `gateway.qwenwork.cn` | `/device/selectAccounts` |
+ * | 令牌轮询 | `gateway.qwenwork.cn` | `/api/v1/deviceToken/poll` |
+ * | 令牌刷新 | `gateway.qwenwork.cn` | `/api/v1/deviceToken/refresh` |
  *
  * 鉴权走 cosy 协议，细节见 [QwenworkCosy]。
- * 该渠道不续期、不签到；额度走网页端 /user/balance。
+ * 登录走设备授权流；续期用 refresh_token 换新的设备令牌；不签到；额度走网页端 /user/balance。
  */
 object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities,
-    CookieLoginChannel, OAuthProtocol {
+    OAuthProtocol {
 
     override val capabilities = ChannelCapabilities(
         checkin = null,
-        refresh = RefreshCapability(supported = false),
+        refresh = RefreshCapability(
+            supported = true, oneShot = false,
+            lifespanMs = 604_800_000L, renewAtPercent = 50,
+            mode = RefreshCapability.RefreshMode.TOKEN,
+        ),
         supportsCredits = true,
         creditUnit = "积分",
         supportsStreaming = true,
@@ -71,7 +81,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     override val vendor = "阿里"
     override val brandColor = 0xFF008F3A
 
-    /** 登录方式：网页授权捕获 JWT，对外按 OAUTH 暴露。 */
+    /** 登录方式：设备授权流，用户在网页里登录，本机轮询换设备令牌。 */
     override val loginKind = Channel.LoginKind.OAUTH
     override val defaultModel = "flash"
 
@@ -93,7 +103,24 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     /** 业务码 101：签名验不过，按凭据失效处理。 */
     private const val BIZ_SIGNATURE_INVALID = 101
 
-    private val JWT = Regex("eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}")
+    /** 设备授权入口：用户在网页里登录并授权。 */
+    private const val EP_DEVICE_SELECT = "/device/selectAccounts"
+
+    /** 设备令牌轮询。 */
+    private const val EP_DEVICE_POLL = "/api/v1/deviceToken/poll"
+
+    /** 设备令牌刷新。 */
+    private const val EP_DEVICE_REFRESH = "/api/v1/deviceToken/refresh"
+
+    /** 设备授权的客户端标识。 */
+    private const val OAUTH_CLIENT_ID = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
+
+    /** 设备授权的回调协议，网页授权完成后跳它。 */
+    private const val OAUTH_REDIRECT = "qwenwork-cn://"
+
+    private const val POLL_INTERVAL_MS = 1_000L
+
+    private const val POLL_TIMEOUT_MS = 300_000L
 
     // ── 对话 ────────────────────────────────────────────────────────
 
@@ -680,134 +707,124 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     /** 签到：上游没有接口。 */
     override suspend fun checkin(account: Account): CheckinResult? = null
 
-    /** 续期：不续期。 */
-    override suspend fun refresh(account: Account): Account? = null
-
-    // ── 网页登录 ────────────────────────────────────────────────────
-
-    /**
-     * 网页登录捕获体 → 账号。
-     *
-     * JWT 来源依次：`---REQUESTS---` 段、`---STORAGE---` 段、cookie 段。
-     * cookie 存进 refreshToken，`/user/info` 靠它取。
-     */
-    override suspend fun loginFromCookie(raw: String, nickname: String): Account? {
-        val merged = raw.trim()
-        if (merged.isEmpty()) return null
-        val cap = CookieCredential.split(merged)
-
-        // 依次扫三段里的 JWT，跳过访客态与无用户标识的票
-        var jwt = ""
-        if (cap.requests.isNotEmpty()) {
-            jwt = firstUsableJwt(cap.requests)
+    /** 续期：用 refresh_token 换新的设备令牌，续期票一并换新。 */
+    override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
+        if (account.refreshToken.isEmpty()) return@withContext null
+        val body = JSONObject()
+            .put("refresh_token", account.refreshToken)
+            .put("target", "c")
+        val req = Request.Builder()
+            .url(GATEWAY + EP_DEVICE_REFRESH)
+            .header("Accept", "application/json")
+            .header("X-QwenWork-Version", QwenworkCosy.APP_VERSION)
+            .post(body.toString().toRequestBody(JSON_TYPE))
+            .build()
+        val resp = try {
+            Http.client.newCall(req).execute()
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }
-        if (jwt.isEmpty()) {
-            for (line in cap.storage.split("\n")) {
-                val v = line.substringAfter("=", "").trim()
-                if (v.isEmpty()) continue
-                if (isJwt(v) && isUserJwt(v)) {
-                    jwt = v
-                    break
-                }
-                if (v.startsWith("{") && v.contains("eyJ")) {
-                    jwt = firstUsableJwt(v)
-                    if (jwt.isNotEmpty()) break
-                }
+        resp.use {
+            if (it.code == 401 || it.code == 403) {
+                throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录")
             }
+            if (!it.isSuccessful) throw RefreshFailure.Other("续期 HTTP ${it.code}")
+            val root = JSONObject(it.body?.string().orEmpty())
+            val token = root.optString("device_token").ifEmpty { root.optString("token") }
+            if (token.isEmpty()) throw RefreshFailure.Other("续期响应缺少 token")
+            val expiresIn = root.optLong("expires_in", 0L)
+            account.copy(
+                accessToken = token,
+                refreshToken = root.optString("refresh_token").ifEmpty { account.refreshToken },
+                expiresAtMs = if (expiresIn > 0) TimeSource.millis() + expiresIn * 1000L else account.expiresAtMs,
+                issuedAtMs = TimeSource.millis(),
+            )
         }
-        if (jwt.isEmpty()) {
-            for (kv in cap.cookie.split(";")) {
-                val v = kv.substringAfter("=", "").trim()
-                if (isJwt(v) && isUserJwt(v)) {
-                    jwt = v
-                    break
-                }
-            }
-        }
-        if (jwt.isEmpty()) return null
+    }
 
-        val claims = QwenworkCosy.jwtClaims(jwt)
-        val identity = claims.first.ifEmpty { jwt }
-        val uid = "qwen-" + MessageDigest.getInstance("SHA-256")
-            .digest(identity.toByteArray(Charsets.UTF_8))
-            .take(8).joinToString("") { "%02x".format(it) }
-        return Account(
-            uid = uid,
-            provider = id,
-            nickname = claims.second.trim()
-                .ifEmpty { nickname }.ifEmpty { displayName + " " + uid.takeLast(6) },
-            accessToken = jwt,
-            refreshToken = cap.cookie,
-            expiresAtMs = jwtExpiresAt(jwt),
+    // ── 设备授权登录 ────────────────────────────────────────────────
+
+    /** 一次设备授权的会话：start() 生成，complete() 拿它轮询。 */
+    @Volatile private var deviceFlow: DeviceFlow? = null
+
+    private class DeviceFlow(
+        val verifier: String,
+        val challenge: String,
+        val nonce: String,
+        val machineId: String,
+    )
+
+    /** 授权页地址：用户在网页里登录并授权，本机轮询换设备令牌。 */
+    override suspend fun start(): OAuthStart {
+        val (verifier, challenge) = Pkce.generate()
+        val flow = DeviceFlow(verifier, challenge, UUID.randomUUID().toString(), UUID.randomUUID().toString())
+        deviceFlow = flow
+        val query = "challenge=" + flow.challenge +
+            "&challenge_method=S256" +
+            "&nonce=" + flow.nonce +
+            "&machine_id=" + flow.machineId +
+            "&client_id=" + OAUTH_CLIENT_ID +
+            "&redirect_uri=" + URLEncoder.encode(OAUTH_REDIRECT, "UTF-8")
+        return OAuthStart(
+            authUrl = GATEWAY + EP_DEVICE_SELECT + "?" + query,
+            callbackPrefix = "",
+            waitForCallback = false,
         )
     }
 
-    /** 文本里第一个可用的用户 JWT；没有返回空串。 */
-    private fun firstUsableJwt(text: String): String {
-        for (m in JWT.findAll(text)) {
-            if (isUserJwt(m.value)) return m.value
+    /** 轮询设备令牌直到授权完成或超时。 */
+    override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
+        val flow = deviceFlow ?: throw IllegalStateException("请先打开授权页")
+        val deadline = TimeSource.millis() + POLL_TIMEOUT_MS
+        while (TimeSource.millis() < deadline) {
+            val account = pollOnce(flow)
+            if (account != null) {
+                deviceFlow = null
+                return@withContext account
+            }
+            delay(POLL_INTERVAL_MS)
         }
-        return ""
+        throw IllegalStateException("等待授权超时，请在授权页完成登录后重试")
     }
 
-    /** 用户态 JWT：有 user_id/sub，且不是访客票、未过期。 */
-    private fun isUserJwt(jwt: String): Boolean {
-        val payload = jwtPayloadOf(jwt) ?: return false
-        if (payload.optString("owner_type") == "visitors") return false
-        val uid = payload.optString("user_id").ifEmpty { payload.optString("sub") }
-        if (uid.isEmpty()) return false
-        val exp = payload.optLong("exp", 0L)
-        if (exp > 0 && exp * 1000L <= System.currentTimeMillis()) return false
-        return true
-    }
-
-    /** JWT payload JSON；解析失败返回 null。 */
-    private fun jwtPayloadOf(jwt: String): JSONObject? = runCatching {
-        val parts = jwt.split(".")
-        if (parts.size < 2) return null
-        val p = parts[1]
-        val padded = p + "=".repeat((4 - p.length % 4) % 4)
-        JSONObject(String(android.util.Base64.decode(
-            padded, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)))
-    }.getOrNull()
-
-    /** 三段都是 JWT 形状才算。 */
-    private fun isJwt(s: String): Boolean {
-        if (!s.startsWith("eyJ")) return false
-        val parts = s.split(".")
-        return parts.size == 3 && parts.all { it.length >= 8 }
-    }
-
-    /** JWT 的 exp 秒 → 毫秒；解析失败返回 0。 */
-    private fun jwtExpiresAt(jwt: String): Long = runCatching {
-        val parts = jwt.split(".")
-        if (parts.size < 2) return 0L
-        val p = parts[1]
-        val padded = p + "=".repeat((4 - p.length % 4) % 4)
-        val json = JSONObject(String(android.util.Base64.decode(
-            padded, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)))
-        json.optLong("exp", 0L) * 1000L
-    }.getOrDefault(0L)
-
-    // ── 授权登录 ────────────────────────────────────────────────────
-
-    /** 授权页地址：网页端登录后由内置浏览器捕获 cookie 与 JWT。 */
-    fun buildAuthUrl(): String = WEB_HOST + "/app/"
-
-    /** 上游不回调本机端口，授权页靠 cookie 捕获回传。 */
-    override suspend fun start(): OAuthStart = OAuthStart(
-        authUrl = buildAuthUrl(),
-        callbackPrefix = "",
-        waitForCallback = false,
-    )
-
-    /** 捕获体换账号。换不到用户态 JWT 时抛出可指导重试的原因。 */
-    override suspend fun complete(payload: String?): Account? {
-        val raw = payload.orEmpty()
-        if (raw.isEmpty()) {
-            throw IllegalStateException("没有拿到网页登录态，请在授权页完成登录后再试")
+    /** 查一次设备令牌；网页还没授权时返回 null。 */
+    private fun pollOnce(flow: DeviceFlow): Account? {
+        val req = Request.Builder()
+            .url(GATEWAY + EP_DEVICE_POLL + "?nonce=" + flow.nonce +
+                "&verifier=" + flow.verifier + "&challenge_method=S256")
+            .header("Accept", "application/json")
+            .header("X-QwenWork-Version", QwenworkCosy.APP_VERSION)
+            .get().build()
+        return try {
+            Http.client.newCall(req).execute().use { resp ->
+                if (resp.code == 404) return null
+                if (!resp.isSuccessful) throw IllegalStateException("授权查询失败：HTTP " + resp.code)
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val token = root.optString("token").ifEmpty { root.optString("device_token") }
+                if (token.isEmpty()) return null
+                accountOf(root, token)
+            }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            throw IllegalStateException("授权查询失败：" + (e.message ?: e.javaClass.simpleName))
         }
-        return loginFromCookie(raw, "")
-            ?: throw IllegalStateException("网页里还没有登录成功的凭据（访客态不算），请完成登录后重试")
+    }
+
+    /** 轮询响应 → 账号。 */
+    private fun accountOf(root: JSONObject, token: String): Account {
+        val identity = root.optString("user_id").ifEmpty { QwenworkCosy.jwtClaims(token).first }
+        val uid = "qwen-" + MessageDigest.getInstance("SHA-256")
+            .digest(identity.toByteArray(Charsets.UTF_8))
+            .take(8).joinToString("") { "%02x".format(it) }
+        val expiresIn = root.optLong("expires_in", 0L)
+        val now = TimeSource.millis()
+        return Account(
+            uid = uid,
+            provider = id,
+            nickname = root.optString("user_name").ifEmpty { displayName + " " + uid.takeLast(6) },
+            accessToken = token,
+            refreshToken = root.optString("refresh_token"),
+            issuedAtMs = now,
+            expiresAtMs = if (expiresIn > 0) now + expiresIn * 1000L else 0L,
+        )
     }
 }
