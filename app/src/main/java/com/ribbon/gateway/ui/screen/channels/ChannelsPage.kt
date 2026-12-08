@@ -165,7 +165,6 @@ class ChannelsPage(
                 onOpenLoomyRedeem = { openAutomation = "loomy" },
                 onOpenXfyunTasks = { openAutomation = "xfyun" },
                 onOpenAutoClawTasks = { openAutomation = "autoclaw-cn" },
-                onOpenRenewalLog = { openRenewalLog = openChannel },
             )
 
             openRouting -> routingPage.Content()
@@ -515,14 +514,12 @@ private fun ChannelDetailScreen(
     onOpenLoomyRedeem: () -> Unit = {},
     onOpenXfyunTasks: () -> Unit = {},
     onOpenAutoClawTasks: () -> Unit = {},
-    onOpenRenewalLog: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val now = rememberNow(active = active)
     val channel = remember(channelId) { ChannelRegistry.byId(channelId) }
 
     var accounts by remember(revision) { mutableStateOf(store.snapshot()) }
-    var sortMode by androidx.compose.runtime.saveable.rememberSaveable(channelId) { mutableStateOf(0) }
     var checkinLabel by remember(channelId) { mutableStateOf("签到") }
     var checkinBusy by remember(channelId) { mutableStateOf(false) }
     var creditsBusy by remember(channelId) { mutableStateOf(false) }
@@ -531,10 +528,9 @@ private fun ChannelDetailScreen(
         mutableStateOf<Map<String, com.ribbon.gateway.ui.core.components.WbRefreshState>>(emptyMap())
     }
     var dialog by remember { mutableStateOf<DetailDialog?>(null) }
-    var loginChannel by remember { mutableStateOf<Channel?>(null) }
 
     val mine = accounts.filter { it.provider == channelId }
-    val shown = remember(accounts, sortMode) { applySort(accounts, channelId, sortMode) }
+    val shown = remember(accounts) { applySort(accounts, channelId) }
     val callbackGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val creditsQueryGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val manualCheckinGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
@@ -660,14 +656,7 @@ private fun ChannelDetailScreen(
             DetailActionBar(
                 showCheckin = checkinEntryVisible(channel, accounts),
                 checkinLabel = checkinLabel,
-                sortLabel = sortLabel(sortMode),
-                sortActive = sortMode != 0,
-                showLogin = channel != null && channel.loginKind != Channel.LoginKind.NONE,
-                // 判据与列表页卡片一致（ChannelCards 的 ChannelCard：有账号 且 渠道支持续期）。
-                // 只判 mine.isNotEmpty() 会让不支持续期的渠道也显示
-                // 「续期设置」，点进去是一句「此渠道不支持续期」——入口通向死页面。
-                showRenewalLog = mine.isNotEmpty() && channel?.supportsRefresh == true,
-                allDisabled = mine.isNotEmpty() && mine.none { it.enabled },
+
                 refreshBusy = creditsBusy,
                 refreshDone = creditsProgress.first,
                 refreshTotal = creditsProgress.second,
@@ -790,33 +779,7 @@ private fun ChannelDetailScreen(
                         }, CHECKIN_UI_TIMEOUT_MS)
                     }
                 },
-                onLogin = { channel?.let { loginChannel = it } },
-                onSort = { sortMode = (sortMode + 1) % 5 },
-                onRenewalLog = { onOpenRenewalLog(channelId) },
-                onToggleAll = {
-                    val allDisabled = mine.isNotEmpty() && mine.none { it.enabled }
-                    val n = mine.size
-                    if (n == 0) {
-                        chToast(context, "该渠道没有账号")
-                    } else {
-                        dialog = DetailDialog.Confirm(
-                            title = if (!allDisabled) {
-                                "全部停用 " + n + " 个账号"
-                            } else {
-                                "全部启用 " + n + " 个账号"
-                            },
-                            message = if (!allDisabled) {
-                                "停用后这些账号不再参与选号，该渠道将没有可用账号。可以随时再启用。"
-                            } else {
-                                "启用后这些账号会立刻参与选号。"
-                            },
-                            onConfirm = {
-                                store.setProviderEnabled(channelId, allDisabled)
-                                accounts = store.snapshot()
-                            },
-                        )
-                    }
-                },
+
             )
         }
 
@@ -878,8 +841,6 @@ private fun ChannelDetailScreen(
                     text = when {
                         mine.isEmpty() ->
                             "这个渠道还没有账号\n\n点右上角「导入」添加，或点「登录」"
-                        sortMode == 4 ->
-                            "这个渠道的额度都确认为 0\n\n点「刷新」重新查询，或再点排序切回全部"
                         else -> "没有账号"
                     }
                 )
@@ -968,16 +929,6 @@ private fun ChannelDetailScreen(
         }
     }
 
-    loginChannel?.let { ch ->
-        StLoginDialog(
-            channel = ch,
-            onDismiss = { loginChannel = null },
-            onDone = {
-                loginChannel = null
-                accounts = store.snapshot()
-            },
-        )
-    }
 }
 
 private sealed class DetailDialog {
@@ -1031,21 +982,14 @@ internal fun DetailHeader(
 private fun DetailActionBar(
     showCheckin: Boolean,
     checkinLabel: String,
-    sortLabel: String,
-    sortActive: Boolean,
-    showLogin: Boolean,
-    showRenewalLog: Boolean,
-    allDisabled: Boolean,
+
     refreshBusy: Boolean,
     refreshDone: Int,
     refreshTotal: Int,
     checkinBusy: Boolean,
     onRefresh: () -> Unit,
     onCheckin: () -> Unit,
-    onLogin: () -> Unit,
-    onSort: () -> Unit,
-    onRenewalLog: () -> Unit,
-    onToggleAll: () -> Unit,
+
 ) {
     Row(
         Modifier
@@ -1070,26 +1014,7 @@ private fun DetailActionBar(
                 onClick = onCheckin,
             )
         }
-        if (showLogin) {
-            ChTextButton(text = "登录", onClick = onLogin)
-        }
-        ChTextButton(
-            text = sortLabel,
-            onClick = onSort,
-            tone = if (sortActive) ChTone.ACCENT else ChTone.NEUTRAL,
-        )
-        // 这两个参数自 task-15 删 showAutomation 起就没被读过，是摆设参数：
-        // 调用点一直在传，函数体一次没读。补渲染而不是删参数——
-        // 调用点传的「有账号才显示续期入口」表达的是真实设计意图，
-        // 且列表页卡片上的同名按钮是活的（ChannelCards 的 ChannelCard）。
-        if (showRenewalLog) {
-            ChTextButton(text = "续期设置", onClick = onRenewalLog)
-        }
-        ChTextButton(
-            text = if (allDisabled) "全部启用" else "全部停用",
-            onClick = onToggleAll,
-            tone = if (allDisabled) ChTone.ACCENT else ChTone.NEUTRAL,
-        )
+
     }
 }
 
@@ -1240,36 +1165,10 @@ private fun startCheckin(
     return true
 }
 
-internal fun sortLabel(mode: Int): String = when (mode) {
-    1 -> "积分↓"
-    2 -> "积分↑"
-    3 -> "状态"
-    4 -> "只看有额度"
-    else -> "排序"
-}
 
-internal fun applySort(accounts: List<Account>, provider: String, mode: Int): List<Account> {
-    var mine = accounts.filter { it.provider == provider }
-    if (mode == 4) mine = mine.filter { it.credits != 0.0 }
-    return when (mode) {
-        1 -> mine.sortedByDescending { creditsSortKey(it) }
-        2 -> {
-            val (hasQuota, noQuota) = mine.partition { it.credits > 0 }
-            hasQuota.sortedBy { it.credits } + noQuota.sortedByDescending { it.priority }
-        }
-        3 -> mine.sortedBy {
-            when {
-                it.riskActive(System.currentTimeMillis()) ||
-                    isCredentialDead(it, System.currentTimeMillis()) -> 0
-                System.currentTimeMillis() < it.rateLimitedUntilMs -> 1
-                it.enabled -> 2
-                else -> 3
-            }
-        }
-        else -> mine
-    }
-}
-
+/** 渠道详情账号列表：固定按积分从高到低。 */
+internal fun applySort(accounts: List<Account>, provider: String): List<Account> =
+    accounts.filter { it.provider == provider }.sortedByDescending { creditsSortKey(it) }
 internal fun creditsSortKey(a: Account): Double = when {
     a.credits > 0 -> a.credits
     a.credits == 0.0 -> -1.0

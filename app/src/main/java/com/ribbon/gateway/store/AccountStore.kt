@@ -187,57 +187,6 @@ class AccountStore(
         }
     }
 
-    /** 刷新额度：内部起线程，onProgress(已完成, 总数)，onDone(完成数)。
-     *  自动路径跳过 10 分钟内查过的号与 30 分钟内失败过的号（失败退避）。
-     *  onlyKeys 非空时只刷这些 "provider/uid" 且不受节流限制（定点刷新）。
-     *  同渠道连发间隔 1s、跨渠道 300ms，防上游限流。 */
-    fun fetchAllCredits(
-        provider: String? = null,
-        onlyKeys: Set<String> = emptySet(),
-        onProgress: (Int, Int) -> Unit = { _, _ -> },
-        onDone: (Int) -> Unit = {},
-    ) {
-        Thread {
-            val now = TimeSource.millis()
-            val accounts = pool.all().filter { acc ->
-                if (!acc.enabled || acc.authInvalid) return@filter false
-                if (provider != null && acc.provider != provider) return@filter false
-                if (onlyKeys.isNotEmpty()) {
-                    return@filter (acc.provider + "/" + acc.uid) in onlyKeys
-                }
-                if (now - acc.creditsCheckedAtMs < 10 * 60_000L) return@filter false
-                // 失败退避：失败与成功同记尝试时间，失败号 30 分钟内不自动重查
-                if (acc.creditDetail?.failed == true &&
-                    now - acc.creditsCheckedAtMs < 30 * 60_000L
-                ) return@filter false
-                true
-            }
-            var done = 0
-            var lastProvider = ""
-            for (acc in accounts) {
-                if (lastProvider.isNotEmpty()) {
-                    val gap = if (acc.provider == lastProvider) 1000L else 300L
-                    runCatching { Thread.sleep(gap) }
-                }
-                lastProvider = acc.provider
-                // 与单号刷新共用同号锁；响应按发起顺序串行写回
-                synchronized(creditsLock(acc.provider, acc.uid)) {
-                    val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
-                        as? com.ribbon.gateway.channel.CredentialChannel
-                    val info = ch?.let {
-                        runCatching { kotlinx.coroutines.runBlocking { it.credits(acc) } }.getOrNull()
-                    }
-                    // 与 refreshCredits 同一写回口径
-                    writeCreditResult(acc, info)
-                }
-                done++
-                val d = done
-                mainHandler.post { onProgress(d, accounts.size) }
-            }
-            mainHandler.post { onDone(done) }
-        }.start()
-    }
-
     /**
      * 批量读取池内已有签到缓存：不发请求、不领取、不写池。
      * 渠道层提供真只读查询接口后再接网络；无缓存的账号界面显示未知。
@@ -465,11 +414,7 @@ class AccountStore(
     }
 
     /** 拉取账号可用模型并写回 knownModels，供 Router 解析裸模型名。 */
-    suspend fun fetchAndCacheModels(
-        acc: Account,
-        // 兼容既有调用方；ticket 由渠道内部管理，外层不再 beginFetch 顶掉渠道写入。
-        ticket: com.ribbon.gateway.data.ModelCatalog.FetchTicket? = null,
-    ): List<String> {
+    suspend fun fetchAndCacheModels(acc: Account): List<String> {
         val ch = com.ribbon.gateway.channel.ChannelRegistry.of(acc) ?: return emptyList()
         val models = runCatching {
             kotlinx.coroutines.withContext(

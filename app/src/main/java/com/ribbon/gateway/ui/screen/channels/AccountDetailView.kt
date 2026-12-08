@@ -42,7 +42,6 @@ import com.ribbon.gateway.store.Account
 import com.ribbon.gateway.store.AccountStore
 import com.ribbon.gateway.ui.core.WbShapes
 import com.ribbon.gateway.ui.core.WbTheme
-import com.ribbon.gateway.ui.StLoginDialog
 import com.ribbon.gateway.channel.CreditPackage
 
 @androidx.compose.foundation.ExperimentalFoundationApi
@@ -182,7 +181,6 @@ private fun AccountWorkbench(
         accounts = store.snapshot()
         onChanged()
     }
-    var loginChannel by remember(provider, uid) { mutableStateOf<Channel?>(null) }
 
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     com.ribbon.gateway.ui.core.WbGlassScrollEffects(scrolling = listState.isScrollInProgress) {
@@ -523,34 +521,11 @@ private fun AccountWorkbench(
                         ChDivider()
                     }
                 }
-                if (acc.accessToken.isNotEmpty()) {
-                    ChRow(
-                        title = "复制 token",
-                        subtitle = "当前值 " + chMaskToken(acc.accessToken),
-                        onClick = {
-                            copyToClipboard(context, acc.accessToken)
-                            chToast(context, "已复制 token")
-                        },
-                    )
-                    ChDivider()
-                }
-                if (ch != null && ch.loginKind != Channel.LoginKind.NONE) {
-                    ChRow(
-                        title = "重新登录",
-                        onClick = { loginChannel = ch },
-                    )
-                    ChDivider()
-                }
+
                 ChRow(
                     title = "优先级",
                     value = acc.priority.toString(),
                     onClick = { dialog = DetailAction.EditPriority },
-                )
-                ChDivider()
-                ChRow(
-                    title = "删除账号",
-                    danger = true,
-                    onClick = { dialog = DetailAction.Delete },
                 )
             }
         }
@@ -559,19 +534,6 @@ private fun AccountWorkbench(
 
     dialog?.let { dlg ->
         when (dlg) {
-            DetailAction.Delete -> ChDialog(
-                title = "删除账号",
-                message = "确定删除「" + acc.nickname + "」？",
-                confirmText = "删除",
-                danger = true,
-                onConfirm = {
-                    store.remove(acc.provider, acc.uid)
-                    dialog = null
-                    onChanged()
-                    onBack()
-                },
-                onDismiss = { dialog = null },
-            )
 
             DetailAction.EditPriority -> PriorityDialog(
                 current = acc.priority,
@@ -595,20 +557,10 @@ private fun AccountWorkbench(
         }
     }
 
-    loginChannel?.let { c ->
-        StLoginDialog(
-            channel = c,
-            onDismiss = { loginChannel = null },
-            onDone = {
-                loginChannel = null
-                refresh()
-            },
-        )
-    }
+
 }
 
 private sealed class DetailAction {
-    data object Delete : DetailAction()
     data object EditPriority : DetailAction()
     data object CreateApiKey : DetailAction()
 }

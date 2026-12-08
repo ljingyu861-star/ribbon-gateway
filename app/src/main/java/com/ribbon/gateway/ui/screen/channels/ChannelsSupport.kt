@@ -399,10 +399,12 @@ internal fun ChRow(
         if (value != null) {
             ChText(
                 text = value,
-                modifier = Modifier.padding(start = WbTheme.dimens.sm),
+                // 与标题平分剩余宽度，过长时省略，不把标题挤没
+                modifier = Modifier.weight(1f, fill = false).padding(start = WbTheme.dimens.sm),
                 style = WbTheme.type.label,
                 color = WbTheme.colors.textSecondary,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (trailing != null) {
@@ -644,8 +646,6 @@ internal fun chErrorText(t: Throwable, action: String): String {
     }
     return action + "：" + why + "，请检查网络后重试"
 }
-
-internal fun chMaskToken(t: String): String =    if (t.length <= 8) t.take(2) + "…" else t.take(4) + "…" + t.takeLast(4)
 
 internal fun chHits(acc: Account): Int =
     runCatching { com.ribbon.gateway.GatewayService.accountHits[acc.uid] ?: 0 }.getOrDefault(0)

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.ribbon.gateway.channel.ChannelRegistry
 import com.ribbon.gateway.store.AccountStore
 import com.ribbon.gateway.store.GroupMember
+import com.ribbon.gateway.data.ModelPrefs
 import com.ribbon.gateway.data.ModelCatalog
 import com.ribbon.gateway.store.RoutingGroup
 import com.ribbon.gateway.data.RoutingGroups
@@ -897,7 +898,7 @@ private fun AddMembersDialog(
                 val results = coroutineScope {
                     groups.map { entry ->
                         async(Dispatchers.IO) {
-                            sem.withPermit { loadOneChannel(entry.key, entry.value, store) }
+                            sem.withPermit { loadOneChannel(context, entry.key, entry.value, store) }
                         }
                     }.awaitAll()
                 }
@@ -1039,7 +1040,10 @@ private fun AddMembersDialog(
                         ModelPickRow(
                             displayName = entry.name,
                             rawId = model,
-                            rate = rateText(entry),
+                            rate = ModelPrefs.rateLabel(
+                                entry.credits, entry.isFree,
+                                ModelPrefs.isFreeQuota(context, "$provider/$model"),
+                            ).ifEmpty { null },
                             already = already,
                             chosen = chosen,
                             onClick = {
@@ -1154,13 +1158,7 @@ private val CAP_OUTPUT = listOf(
     64000 to "64K", 128000 to "128K", 256000 to "256K",
 )
 
-private fun rateText(entry: ModelCatalog.Entry?): String? {
-    if (entry == null) return null
-    if (entry.isFree) return "免费"
-    val c = entry.credits
-    if (c.isEmpty()) return null
-    return if (c == "x0" || c == "x0.0" || c == "x0.00") "免费" else c
-}
+
 
 /**
  * 成员级编辑的统一出口，返回是否落盘成功；组不存在或写盘失败返回 false，
@@ -1183,6 +1181,7 @@ private fun saveMembers(
  * @return (成功: (渠道名, 模型表)?, 失败: (渠道名, 原因)?) —— 二者必有一个非 null
  */
 private suspend fun loadOneChannel(
+    ctx: android.content.Context,
     provider: String,
     list: List<com.ribbon.gateway.store.Account>,
     store: com.ribbon.gateway.store.AccountStore,
@@ -1199,84 +1198,47 @@ private suspend fun loadOneChannel(
             if (ch == null) {
                 fail = "未注册该渠道"
             } else {
-                val fresh = ModelCatalog.isFresh(provider)
-                val cached = if (fresh) ModelCatalog.entriesOf(provider) else emptyMap()
-                if (cached.isNotEmpty()) {
-                    models.putAll(cached)
-                    
-                } else {
-                    var fetched: List<String> = emptyList()
-                    var lastErr: String? = null
-                    var anySucceeded = false
-                    val catalogTicket = ModelCatalog.beginFetch(provider)
+                var lastErr: String? = null
+                var anySucceeded = false
+                // 目录为空或已过期时向上游拉一次；拉完统一读目录，不在这里自己拼名字
+                if (!ModelCatalog.isFresh(provider) || ModelCatalog.entriesOf(provider).isEmpty()) {
                     for (a in list) {
                         // 凭据不可用或已标失效的号在发请求前跳过，避免无关失败污染 lastErr
                         if (a.authInvalid || !store.isCredentialUsable(a)) continue
                         val r = runCatching {
-                            store.fetchAndCacheModels(a, catalogTicket)
+                            store.fetchAndCacheModels(a)
                         }
                         if (r.isSuccess) {
                             anySucceeded = true
-                            val got = r.getOrNull().orEmpty()
-                            if (got.isNotEmpty()) {
-                                fetched = got
-                                break
-                            }
+                            if (r.getOrNull().orEmpty().isNotEmpty()) break
                         } else {
                             lastErr = r.exceptionOrNull()?.let {
                                 it.message ?: it.javaClass.simpleName
                             }
                         }
                     }
-                    if (fetched.isNotEmpty()) {
-                        // 新接口 fetchModels 直接给模型 id 列表（元数据由 ModelCatalog 拉取时补），
-                        // 这里只需把 id 铺进本地展示用的 models 表。
-                        ModelCatalog.putIds(catalogTicket, fetched)
-                        for (id in fetched) {
-                            if (id.isNotEmpty()) {
-                                // 优先用渠道同步回来的上游显示名，目录里没有才用 id 拼名
-                                models[id] = ModelCatalog.entryOf(provider, id)
-                                    ?: ModelCatalog.Entry(name = ModelCatalog.prettyName(id))
-                            }
-                        }
-                        if (models.isNotEmpty()) {
-                            
-                        }
-                    } else {
-                        val stale = ModelCatalog.entriesOf(provider)
-                        if (stale.isNotEmpty()) {
-                            models.putAll(stale)
-                        } else {
-                            list.forEach { a ->
-                                a.knownModels?.forEach { mid ->
-                                    models.putIfAbsent(
-                                        mid,
-                                        ModelCatalog.Entry(mid, "", false),
-                                    )
-                                }
-                            }
-                        }
-                        if (models.isEmpty()) {
-                            fail = when {
-                                lastErr != null -> lastErr
-                                anySucceeded -> "上游没有返回任何模型"
-                                else -> "所有账号都没拉到模型"
-                            }
+                }
+                // 与模型页同一份真源：渠道并集；下线标记的模型与模型页一样不列
+                ModelCatalog.entriesOf(provider).forEach { (id, e) ->
+                    if (!ModelPrefs.isModelGone(ctx, "$provider/$id")) models[id] = e
+                }
+                // 各账号 knownModels 并入，避免少列上游实际存在的模型
+                list.forEach { a ->
+                    a.knownModels.forEach { mid ->
+                        if (mid.isNotEmpty() && !ModelPrefs.isModelGone(ctx, "$provider/$mid")) {
+                            models.putIfAbsent(
+                                mid,
+                                ModelCatalog.entryOf(provider, mid)
+                                    ?: ModelCatalog.Entry(ModelCatalog.prettyName(mid)),
+                            )
                         }
                     }
                 }
-            }
-            // 与模型页保持同一份真源：把目录缓存与各账号 knownModels 并入，
-            // 避免路由组少列上游实际存在的模型（如国际版/Dumate 的 GPT 系列）。
-            ModelCatalog.entriesOf(provider).forEach { (id, e) -> models.putIfAbsent(id, e) }
-            list.forEach { a ->
-                a.knownModels.forEach { mid ->
-                    if (mid.isNotEmpty()) {
-                        models.putIfAbsent(
-                            mid,
-                            ModelCatalog.entryOf(provider, mid)
-                                ?: ModelCatalog.Entry(ModelCatalog.prettyName(mid)),
-                        )
+                if (models.isEmpty()) {
+                    fail = when {
+                        lastErr != null -> lastErr
+                        anySucceeded -> "上游没有返回任何模型"
+                        else -> "所有账号都没拉到模型"
                     }
                 }
             }

@@ -85,6 +85,8 @@ private data class ConsoleAgg(
     val risk: Int,
     val dead: Int,
     val cooldown: Int,
+    val disabled: Int,
+    val expired: Int,
 )
 
 class ConsolePage(
@@ -128,9 +130,8 @@ class ConsolePage(
             }
         }
 
-        val scope = rememberCoroutineScope()
-        val creditsGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
-        androidx.compose.runtime.DisposableEffect(scope) {
+            val creditsGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+        androidx.compose.runtime.DisposableEffect(Unit) {
             onDispose { creditsGeneration.incrementAndGet() }
         }
 
@@ -166,6 +167,7 @@ class ConsolePage(
             var pointCount = 0
             var queriedCount = 0
             var deadCount = 0
+            var disabledCount = 0
             for (a in accounts) {
                 val registered = ChannelRegistry.byId(a.provider)
                 if (a.enabled && !a.authInvalid && registered?.creditUnit == "积分") {
@@ -174,6 +176,7 @@ class ConsolePage(
                 }
                 // 失效判定读结构化标记（authInvalid/lastErrorKind），不随时间翻转。
                 if (isCredentialDead(a, now)) deadCount++
+                if (!a.enabled) disabledCount++
             }
             ConsoleAgg(
                 pointCount = pointCount,
@@ -183,6 +186,8 @@ class ConsolePage(
                 risk = 0,
                 dead = deadCount,
                 cooldown = 0,
+                disabled = disabledCount,
+                expired = 0,
             )
         }
         val agg = remember(accounts, staticAgg, now) {
@@ -190,26 +195,31 @@ class ConsolePage(
             var riskCount = 0
             var coolCount = 0
             var usableNow = 0
+            var expiredCount = 0
+            var deadNow = 0
             for (a in accounts) {
                 val registered = ChannelRegistry.byId(a.provider)
                 if (a.enabled && !a.authInvalid && registered?.creditUnit == "积分" &&
                     a.creditsCheckedAtMs > 0 && now - a.creditsCheckedAtMs < 6 * 3600_000L) {
                     creditSum += a.credits.coerceAtLeast(0.0)
                 }
-                val risk = a.riskActive(now)
-                if (risk) riskCount++
-                if (!risk && now < a.rateLimitedUntilMs) coolCount++
-                // 与静态段的 isUsable 判据叠加风控/冷却，得到「此刻可用」。
-                if (registered != null && a.isUsable() && store.isCredentialUsable(a) &&
-                    !risk && (a.rateLimitedUntilMs <= 0 || now >= a.rateLimitedUntilMs)) {
-                    usableNow++
+                // 互斥分类：停用 > 失效 > 过期 > 风控 > 冷却 > 可用，各项之和等于账号总数
+                when {
+                    !a.enabled -> Unit
+                    isCredentialDead(a, now) -> deadNow++
+                    registered == null || !store.isCredentialUsable(a) -> expiredCount++
+                    a.riskActive(now) -> riskCount++
+                    now < a.rateLimitedUntilMs -> coolCount++
+                    else -> usableNow++
                 }
             }
             staticAgg.copy(
                 totalCredits = creditSum,
                 usable = usableNow,
                 risk = riskCount,
+                dead = deadNow,
                 cooldown = coolCount,
+                expired = expiredCount,
             )
         }
         val unqueried = agg.pointCount - agg.queriedCount
@@ -283,7 +293,6 @@ class ConsolePage(
                             refreshAllCredits(
                                 context = context,
                                 store = store,
-                                scope = scope,
                                 generation = creditsGeneration.incrementAndGet(),
                                 isCurrent = { creditsGeneration.get() == it },
                                 onProgress = { d, t -> creditsProgress = d to t },
@@ -302,6 +311,8 @@ class ConsolePage(
                     allUnknown = allUnknown,
                     accountCount = accounts.size,
                     today = today,
+                disabledCount = agg.disabled,
+                expiredCount = agg.expired,
                     riskCount = agg.risk,
                     authCount = agg.dead,
                     cooldownCount = agg.cooldown,
@@ -657,6 +668,8 @@ private fun OverviewCard(
     riskCount: Int,
     authCount: Int,
     cooldownCount: Int,
+    disabledCount: Int,
+    expiredCount: Int,
     onOpenChannels: () -> Unit,
 ) {
     WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
@@ -709,11 +722,11 @@ private fun OverviewCard(
         if (accountCount > 0 && !allUnknown) {
             CcDivider(tokens, Modifier.padding(vertical = tokens.gapMd))
             CcText(
-                text = "可用 " + usable + " · 风控 " + riskCount + " · 失效 " + authCount +
-                    " · 冷却 " + cooldownCount,
+                text = "可用 " + usable + " · 停用 " + disabledCount + " · 风控 " + riskCount +
+                    " · 失效 " + authCount + " · 冷却 " + cooldownCount + " · 过期 " + expiredCount,
                 style = tokens.caption,
                 color = tokens.textTertiary,
-                maxLines = 1,
+                maxLines = 2,
             )
             // 不重复展示「今日 N 请求 · 失败 · 均耗时」「累计 N 请求 · 命中」：
             // 四格已有今日请求/缓存命中；要看明细去日志页统计视图。
@@ -1126,19 +1139,21 @@ private fun recentLabel(r: RequestRecord): String {
     return if (providerLabel.isEmpty()) niceName else providerLabel + " · " + niceName
 }
 
-private const val CREDITS_BATCH = 5
 /** 积分卡片的重读间隔：只重读账号池版本，不发网络请求。 */
 private const val CREDITS_TICK_MS = 2_000L
 
-/** 刷新积分时相邻两批账号之间的间隔，与渠道页手动刷新的 2s 同口径。 */
-private const val CREDITS_BATCH_GAP_MS = 2_000L
+/** 全渠道刷新积分的并发数。 */
+private const val CREDITS_WORKERS = 6
 
-private const val CREDITS_BATCH_TIMEOUT_MS = 30_000L
+/** 同渠道相邻两个号的发出间隔，避免瞬时打满上游。 */
+private const val CREDITS_STAGGER_MS = 300L
+
+/** 整轮刷新的兜底时限（分钟）；到点把没结算的号记为失败并收尾。 */
+private const val CREDITS_ALL_TIMEOUT_MIN = 20L
 
 private fun refreshAllCredits(
     context: Context,
     store: AccountStore,
-    scope: kotlinx.coroutines.CoroutineScope,
     generation: Long,
     isCurrent: (Long) -> Boolean,
     onProgress: (Int, Int) -> Unit,
@@ -1164,8 +1179,7 @@ private fun refreshAllCredits(
     val before = pointSum()
     val ok = java.util.concurrent.atomic.AtomicInteger(0)
     val fail = java.util.concurrent.atomic.AtomicInteger(0)
-    // 每个账号按 provider/uid 记 started/settled：同渠道多号与跨渠道同 uid 都不会互相顶掉
-    val started = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // 每个账号按 provider/uid 记 settled：同渠道多号与跨渠道同 uid 都不会互相顶掉
     val settled = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     val done = java.util.concurrent.atomic.AtomicInteger(0)
     val finished = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1206,46 +1220,41 @@ private fun refreshAllCredits(
         if (settled.size >= total) finish()
     }
 
-    fun runBatch(from: Int) {
-        if (!isCurrent(generation)) {
-            finish()
-            return
-        }
-        if (from >= total) {
-            finish()
-            return
-        }
-
-        val end = minOf(from + CREDITS_BATCH, total)
-        val batch = targets.subList(from, end)
-        val remain = java.util.concurrent.atomic.AtomicInteger(batch.size)
-        val advanced = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        fun advance() {
-            if (!advanced.compareAndSet(false, true)) return
-            scope.launch {
-                delay(CREDITS_BATCH_GAP_MS)
-                runBatch(end)
+    // 固定并发提交：同渠道相邻两个号错开 300ms；不再按批等待
+    fun submitAll() {
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(CREDITS_WORKERS)
+        val gate = java.util.concurrent.Semaphore(CREDITS_WORKERS)
+        var lastProvider = ""
+        try {
+            for (a in targets) {
+                if (!isCurrent(generation)) break
+                if (a.provider == lastProvider) {
+                    if (runCatching { Thread.sleep(CREDITS_STAGGER_MS) }.isFailure) break
+                }
+                lastProvider = a.provider
+                if (runCatching { gate.acquire() }.isFailure) break
+                workers.execute {
+                    try {
+                        store.refreshCredits(a) { info -> settle(a, info != null) }
+                    } finally {
+                        gate.release()
+                    }
+                }
             }
-        }
-
-        batch.forEach { a ->
-            if (!started.add(keyOf(a))) return@forEach
-            store.refreshCredits(a) { info ->
-                settle(a, info != null)
-                if (remain.decrementAndGet() <= 0) advance()
+        } finally {
+            workers.shutdown()
+            runCatching {
+                workers.awaitTermination(CREDITS_ALL_TIMEOUT_MIN, java.util.concurrent.TimeUnit.MINUTES)
             }
+            // 兜底：没结算的号统一记一次失败（settle 幂等，回调随后到达不会重复计）
+            targets.forEach { a -> settle(a, false) }
+            finish()
         }
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            // 超时：本批未结算的号统一记一次失败（settle 幂等，回调随后到达不会重复计）
-            batch.forEach { a -> settle(a, false) }
-            advance()
-        }, CREDITS_BATCH_TIMEOUT_MS)
     }
 
     onProgress(0, total)
     try {
-        runBatch(0)
+        submitAll()
     } catch (t: Throwable) {
         // 异常中断：剩余账号按失败结算后收尾，不悬挂进度
         targets.forEach { a -> settle(a, false) }

@@ -375,8 +375,7 @@ private fun buildItems(
     pid: String,
     models: List<String>,
 ): List<ModelItem> {
-    // 新接口 fetchModels 只给模型 id（元数据由 ModelCatalog 维护）。
-    // 名字与费率此时未知：名字先用 id，费率交给 ModelPrefs 的本地标记。
+
     val alive = models.filter { id ->
         id.isNotEmpty() && !ModelPrefs.isModelGone(ctx, pid + "/" + id)
     }
@@ -384,13 +383,12 @@ private fun buildItems(
         val quotaFree = ModelPrefs.isFreeQuota(ctx, "$pid/$id")
         val entry = ModelCatalog.entryOf(pid, id)
         val name = entry?.name?.ifEmpty { id } ?: id
-        // 元数据可能缺失（渠道列表接口只给 id）：未知费率不标免费，rateText 留空。
-        val creditsText = entry?.credits.orEmpty()
+        // 倍率与路由组共用同一计算；元数据缺失时留空，不猜免费。
         val free = quotaFree || entry?.isFree == true
         ModelItem(
             id = id,
             name = name,
-            rateText = if (creditsText.isNotBlank()) creditsText else if (free) "免费" else "",
+            rateText = ModelPrefs.rateLabel(entry?.credits.orEmpty(), entry?.isFree == true, quotaFree),
             free = free,
         )
     }

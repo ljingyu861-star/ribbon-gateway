@@ -86,6 +86,14 @@ object ModelPrefs {
     fun isFreeQuota(ctx: Context, modelKey: String): Boolean =
         sp(ctx).getBoolean("$K_FREE_QUOTA/$modelKey", false)
 
+    /** 模型页与路由组共用的倍率文案：有上游倍率显示倍率，否则免费时显示「免费」，都没有返回空串。 */
+    fun rateLabel(credits: String, isFree: Boolean, quotaFree: Boolean): String =
+        when {
+            credits.isNotBlank() -> credits
+            isFree || quotaFree -> "免费"
+            else -> ""
+        }
+
     fun unmarkFreeQuota(ctx: Context, modelKey: String) {
         sp(ctx).edit().remove("$K_FREE_QUOTA/$modelKey").apply()
     }
