@@ -98,13 +98,6 @@ object AccountTransfer {
         val error: String = "",
     )
 
-    /** 解析结果：候选账号、解析失败条数与错误信息。 */
-    data class ParsedImport(
-        val accounts: List<Account> = emptyList(),
-        val failed: Int = 0,
-        val error: String = "",
-    )
-
     /** 限长读入整个流，超过上限抛 IOException。 */
     private fun readBounded(input: java.io.InputStream, limit: Long, what: String): ByteArray {
         val out = java.io.ByteArrayOutputStream()
@@ -138,21 +131,24 @@ object AccountTransfer {
         return out.toByteArray()
     }
 
-    /** 导入 token 清洗：trim 后剔除控制字符。 */
-    private fun cleanImportToken(raw: String): String =
-        raw.trim().filter { it.code >= 0x20 && it.code != 0x7f }
+    /** 导入 token 清洗：trim 后含控制字符判坏票。 */
+    private fun cleanImportToken(raw: String): String? {
+        val t = raw.trim()
+        if (t.any { it.code < 0x20 || it.code == 0x7f }) return null
+        return t
+    }
 
-    /** 只解析不落盘：返回候选账号与解析失败条数。支持 JSON 文件、zip 账号包与裸数组。 */
-    fun parse(ctx: Context, uri: Uri): ParsedImport {
+    /** 从 SAF URI 导入。支持 JSON 文件、zip 账号包（manifest + accounts 目录每号一文件）与裸数组。 */
+    fun import(ctx: Context, store: AccountStore, uri: Uri): ImportResult {
         return synchronized(uriLock(uri)) {
         val bytes = runCatching {
             ctx.contentResolver.openInputStream(uri)?.use {
                 readBounded(it, MAX_IMPORT_BYTES, "账号包")
             }
         }.getOrElse { e ->
-            return ParsedImport(error = "读取文件失败：${e.message}")
-        } ?: return ParsedImport(error = "文件为空")
-        if (bytes.isEmpty()) return ParsedImport(error = "文件为空")
+            return ImportResult(0, 0, 0, 0, emptyMap(), "读取文件失败：${e.message}")
+        } ?: return ImportResult(0, 0, 0, 0, emptyMap(), "文件为空")
+        if (bytes.isEmpty()) return ImportResult(0, 0, 0, 0, emptyMap(), "文件为空")
 
         // zip 魔数 PK\x03\x04：收集全部 .json 账号条目（manifest.json 跳过）
         val arr = if (bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
@@ -184,13 +180,14 @@ object AccountTransfer {
                 }
             }.exceptionOrNull()
             if (zipResult != null) {
-                return ParsedImport(error = zipResult.message ?: "zip 解包失败")
+                return ImportResult(0, 0, 0, 0, emptyMap(), zipResult.message ?: "zip 解包失败")
             }
             plainWrapper?.optJSONArray("accounts")?.let { inner ->
                 for (i in 0 until inner.length()) inner.optJSONObject(i)?.let { collected.put(it) }
             }
             if (collected.length() == 0) {
-                return ParsedImport(error = "zip 包里没有账号条目；请选导出的账号文件")
+                return ImportResult(0, 0, 0, 0, emptyMap(),
+                    "zip 包里没有账号条目；请选导出的账号文件")
             }
             collected
         } else {
@@ -206,15 +203,21 @@ object AccountTransfer {
                     }
                 }
             }.getOrElse {
-                return ParsedImport(error = "解析失败：不是账号 JSON（需要 {\"accounts\":[...]}、裸数组或单账号对象）")
+                return ImportResult(0, 0, 0, 0, emptyMap(),
+                    "解析失败：不是账号 JSON（需要 {\"accounts\":[...]}、裸数组或单账号对象）")
             }
         }
         if (arr.length() == 0) {
-            return ParsedImport(error = "文件里没有账号条目")
+            return ImportResult(0, 0, 0, 0, emptyMap(), "文件里没有账号条目")
         }
 
         var failed = 0
         val pending = LinkedHashMap<String, Account>()
+
+        // 拿 pool 做实际写入。AccountStore 只是 UI 兼容层，真正落盘在 AccountPool。
+        val app = ctx.applicationContext as? com.ribbon.gateway.RibbonApp
+            ?: return ImportResult(0, 0, 0, 0, emptyMap(), "无法获取账号池")
+        val pool = app.pool
 
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: run { failed++; continue }
@@ -223,28 +226,19 @@ object AccountTransfer {
                 failed++
                 continue
             }
-            // 只丢解析失败与缺 uid/provider 的条目；凭据为空或含控制字符的号照样导入
-            // 导入不碰启用状态：新账号固定启用，已存在账号由 merge 保留原值
-            val acc = parsed.copy(
-                accessToken = cleanImportToken(parsed.accessToken),
-                refreshToken = cleanImportToken(parsed.refreshToken),
-                enabled = true,
-            )
+            val at = cleanImportToken(parsed.accessToken)
+            val rt = cleanImportToken(parsed.refreshToken)
+            if (at == null || rt == null || (at.isEmpty() && rt.isEmpty())) {
+                failed++
+                continue
+            }
+            val acc = parsed.copy(accessToken = at, refreshToken = rt)
             pending[acc.provider + "/" + acc.uid] = acc
         }
-        ParsedImport(accounts = pending.values.toList(), failed = failed)
-        }
-    }
-
-    /** 候选账号落盘：新增或更新凭据，并挂上自动续期调度。 */
-    fun commit(ctx: Context, store: AccountStore, accounts: List<Account>, failed: Int = 0): ImportResult {
-        val app = ctx.applicationContext as? com.ribbon.gateway.RibbonApp
-            ?: return ImportResult(0, 0, 0, 0, emptyMap(), "无法获取账号池")
-        val pool = app.pool
-        val added = accounts.count { pool.get(it.provider, it.uid) == null }
-        val updated = accounts.size - added
-        val channels = accounts.groupingBy { it.provider }.eachCount()
-        pool.putAll(accounts) { cur, acc ->
+        val added = pending.values.count { pool.get(it.provider, it.uid) == null }
+        val updated = pending.size - added
+        val channels = pending.values.groupingBy { it.provider }.eachCount()
+        pool.putAll(pending.values.toList()) { cur, acc ->
             cur.copy(
                 nickname = acc.nickname.ifEmpty { cur.nickname },
                 accessToken = acc.accessToken,
@@ -269,12 +263,13 @@ object AccountTransfer {
         }
 
         return ImportResult(
-            total = accounts.size + failed,
+            total = arr.length(),
             added = added,
             updated = updated,
             failed = failed,
             channels = channels,
         )
+        }
     }
 
     /**
