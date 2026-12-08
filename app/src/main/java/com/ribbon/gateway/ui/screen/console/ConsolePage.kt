@@ -1177,6 +1177,7 @@ private fun refreshAllCredits(
     }
 
     val total = targets.size
+    val main = android.os.Handler(android.os.Looper.getMainLooper())
     // 与卡片大数字同一口径：只累加积分渠道的新鲜额度。
     fun pointSum(): Double = store.snapshot().filter {
         it.enabled && !it.authInvalid &&
@@ -1200,7 +1201,7 @@ private fun refreshAllCredits(
         if (current && settled.size < total) return
         if (!finished.compareAndSet(false, true)) return
         if (!current) {
-            onDone()
+            main.post { onDone() }
             return
         }
         // 0 结果（既没成功也没失败）不能显示成功
@@ -1215,8 +1216,10 @@ private fun refreshAllCredits(
             gained > 0.0001 -> "积分已刷新，新增 " + formatCredits(gained)
             else -> "积分已刷新，共 " + formatCredits(after)
         }
-        if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(msg)) com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, msg, Toast.LENGTH_SHORT)
-        onDone()
+        main.post {
+            if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(msg)) com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, msg, Toast.LENGTH_SHORT)
+            onDone()
+        }
     }
 
     // 单账号幂等结算：超时与正常回调谁先到都算一次，后到的不重复计数
@@ -1224,39 +1227,42 @@ private fun refreshAllCredits(
         if (!settled.add(keyOf(a))) return
         if (success) ok.incrementAndGet() else fail.incrementAndGet()
         val d = done.incrementAndGet()
-        if (isCurrent(generation)) onProgress(d, total)
+        main.post { if (isCurrent(generation)) onProgress(d, total) }
         if (settled.size >= total) finish()
     }
 
     // 固定并发提交：同渠道两次发车至少间隔 300ms；不再按批等待
+    // 提交循环跑在后台线程：发车间隔会阻塞调用线程，不能占着主线程
     fun submitAll() {
         val workers = java.util.concurrent.Executors.newFixedThreadPool(CREDITS_WORKERS)
         val gate = java.util.concurrent.Semaphore(CREDITS_WORKERS)
         val lastSentAt = HashMap<String, Long>()
-        try {
-            for (a in targets) {
-                if (!isCurrent(generation)) break
-                val wait = CREDITS_STAGGER_MS - (System.currentTimeMillis() - (lastSentAt[a.provider] ?: 0L))
-                if (wait > 0 && runCatching { Thread.sleep(wait) }.isFailure) break
-                lastSentAt[a.provider] = System.currentTimeMillis()
-                if (runCatching { gate.acquire() }.isFailure) break
-                workers.execute {
-                    try {
-                        store.refreshCredits(a) { info -> settle(a, info != null) }
-                    } finally {
-                        gate.release()
+        Thread {
+            try {
+                for (a in targets) {
+                    if (!isCurrent(generation)) break
+                    val wait = CREDITS_STAGGER_MS - (System.currentTimeMillis() - (lastSentAt[a.provider] ?: 0L))
+                    if (wait > 0 && runCatching { Thread.sleep(wait) }.isFailure) break
+                    lastSentAt[a.provider] = System.currentTimeMillis()
+                    if (runCatching { gate.acquire() }.isFailure) break
+                    workers.execute {
+                        try {
+                            store.refreshCredits(a) { info -> settle(a, info != null) }
+                        } finally {
+                            gate.release()
+                        }
                     }
                 }
+            } finally {
+                workers.shutdown()
+                runCatching {
+                    workers.awaitTermination(CREDITS_ALL_TIMEOUT_MIN, java.util.concurrent.TimeUnit.MINUTES)
+                }
+                // 兜底：没结算的号统一记一次失败（settle 幂等，回调随后到达不会重复计）
+                targets.forEach { a -> settle(a, false) }
+                finish()
             }
-        } finally {
-            workers.shutdown()
-            runCatching {
-                workers.awaitTermination(CREDITS_ALL_TIMEOUT_MIN, java.util.concurrent.TimeUnit.MINUTES)
-            }
-            // 兜底：没结算的号统一记一次失败（settle 幂等，回调随后到达不会重复计）
-            targets.forEach { a -> settle(a, false) }
-            finish()
-        }
+        }.start()
     }
 
     onProgress(0, total)
