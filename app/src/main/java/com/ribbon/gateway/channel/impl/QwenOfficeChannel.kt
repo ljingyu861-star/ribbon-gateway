@@ -725,21 +725,43 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }
         resp.use {
+            // 先把响应体读出来再判错：上游的真实原因（invalid_grant 等）要透出去，
+            // 以前一律笼统报「续期凭据已失效」，排查时看不出是票被吊销还是参数不对。
+            val text = it.body?.string().orEmpty()
+            val root = runCatching { JSONObject(text) }.getOrNull()
             if (it.code == 401 || it.code == 403) {
-                throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录")
+                throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录" + upstreamReason(root))
             }
-            if (!it.isSuccessful) throw RefreshFailure.Other("续期 HTTP ${it.code}")
-            val root = JSONObject(it.body?.string().orEmpty())
-            val token = root.optString("device_token").ifEmpty { root.optString("token") }
+            if (!it.isSuccessful) {
+                throw RefreshFailure.Other("续期 HTTP ${it.code}" + upstreamReason(root))
+            }
+            val token = root?.optString("device_token").orEmpty()
+                .ifEmpty { root?.optString("token").orEmpty() }
             if (token.isEmpty()) throw RefreshFailure.Other("续期响应缺少 token")
-            val expiresIn = root.optLong("expires_in", 0L)
+            val expiresIn = root?.optLong("expires_in", 0L) ?: 0L
             account.copy(
                 accessToken = token,
-                refreshToken = root.optString("refresh_token").ifEmpty { account.refreshToken },
+                refreshToken = root?.optString("refresh_token").orEmpty()
+                    .ifEmpty { account.refreshToken },
                 expiresAtMs = if (expiresIn > 0) TimeSource.millis() + expiresIn * 1000L else account.expiresAtMs,
                 issuedAtMs = TimeSource.millis(),
             )
         }
+    }
+
+    /**
+     * 从上游错误体里摘出原因，拼到续期失败信息后面。
+     *
+     * 网关的错误形如 `{"errorCode":..,"upstreamError":{"code":"invalid_grant","message":"令牌未激活或缺少用户ID"}}`，
+     * 字段缺一就少拼一段，全部没有时返回空串。
+     */
+    private fun upstreamReason(root: JSONObject?): String {
+        if (root == null) return ""
+        val upstream = root.optJSONObject("upstreamError")
+        val code = upstream?.optString("code").orEmpty().ifEmpty { root.optString("errorCode") }
+        val msg = upstream?.optString("message").orEmpty().ifEmpty { root.optString("errorMessage") }
+        if (code.isEmpty() && msg.isEmpty()) return ""
+        return "（上游：" + code + (if (msg.isNotEmpty()) " " + msg else "") + "）"
     }
 
     // ── 设备授权登录 ────────────────────────────────────────────────
