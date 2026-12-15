@@ -274,8 +274,47 @@ object BuddyLogin {
             extra = JSONObject()
                 .put("login_via", "oauth")
                 .put("domain", token.domain)
-                .put("account_type", info?.accountType.orEmpty()),
+                .put("account_type", info?.accountType.orEmpty())
+                .apply { putJwtClaims(token.accessToken) },
         )
+    }
+
+    /**
+     * 把 JWT 里对排查/展示有用的 claim 落进 extra。
+     *
+     * 实测 buddy 的 access/refresh 两个 token 的 claim 完全一致（除 exp/jti/typ），
+     * 所以只解 access_token。上游共 28 个 claim，这里只留有信息量的；
+     * `exp`/`iat` 已有专门字段，`jti`/`aud`/`iss`/`azp`/`acr` 这类每 token 变或无用的不存。
+     */
+    private fun JSONObject.putJwtClaims(accessToken: String) {
+        val p = jwtPayload(accessToken) ?: return
+        // 登录方式与登录账号：界面展示「手机号登录」一类，也便于排查
+        p.optString("login_method").takeIf { it.isNotEmpty() }?.let { put("login_method", it) }
+        p.optString("preferred_username").takeIf { it.isNotEmpty() }
+            ?.let { put("preferred_username", it) }
+        p.optString("email").takeIf { it.isNotEmpty() }?.let { put("email", it) }
+        p.optBoolean("email_verified", false).takeIf { it }?.let { put("email_verified", true) }
+        // 登录环境
+        p.optString("platform").takeIf { it.isNotEmpty() }?.let { put("platform", it) }
+        p.optString("terminal_type").takeIf { it.isNotEmpty() }?.let { put("terminal_type", it) }
+        p.optString("app_type").takeIf { it.isNotEmpty() }?.let { put("app_type", it) }
+        p.optString("token_source").takeIf { it.isNotEmpty() }?.let { put("token_source", it) }
+        // 会话：同一登录会话共享 sid，续期后不变，可用来判断是否同一会话
+        p.optString("sid").takeIf { it.isNotEmpty() }?.let { put("sid", it) }
+        // 认证时刻（秒 → 毫秒），与 issuedAt 区分：这是上游记的登录时间
+        p.optLong("auth_time", 0L).takeIf { it > 0 }?.let { put("auth_time_ms", it * 1000L) }
+        // 权限范围与角色
+        p.optString("scope").takeIf { it.isNotEmpty() }?.let { put("scope", it) }
+        p.optJSONObject("realm_access")?.optJSONArray("roles")?.let { roles ->
+            val out = org.json.JSONArray()
+            for (i in 0 until roles.length()) {
+                roles.optString(i).takeIf { it.isNotEmpty() }?.let { out.put(it) }
+            }
+            if (out.length() > 0) put("roles", out)
+        }
+        // 登录来源 IP：上游放在 ctx.client_host
+        p.optJSONObject("ctx")?.optString("client_host")?.takeIf { it.isNotEmpty() }
+            ?.let { put("client_host", it) }
     }
 
     /**

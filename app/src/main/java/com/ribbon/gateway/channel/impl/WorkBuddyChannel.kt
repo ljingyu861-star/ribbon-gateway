@@ -151,8 +151,9 @@ open class WorkBuddyBase(
     /**
      * 对话请求头。
      *
-     * 官方客户端每个请求都带全套 IDE 标识与三个会话 ID，缺任何一个
-     * 上游按「请求不合法」拒绝。
+     * 实测（逐个去掉验证）：只有 Authorization 是必需的，去掉回 401；
+     * 其余 13 个头（含三个会话 ID 与全套 IDE 标识）去掉都照样 200。
+     * 仍然全带：贴近官方客户端，上游收紧校验时不会突然失效。
      */
     private fun headers(account: Account): Map<String, String> {
         val n = convSeq.incrementAndGet()
@@ -333,7 +334,9 @@ open class WorkBuddyBase(
 
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         val url = "$BASE$EP_REFRESH"
-        // 这套头缺一个就 403
+        // 实测（逐个去掉验证）：只有 X-Refresh-Token 是必需的，去掉回 400
+        // code=10001 refreshToken is empty；其余 8 个头去掉都照样 200。
+        // 仍然全带：贴近官方客户端，且上游收紧校验时不会突然失效。
         val headers = mapOf(
             "Authorization" to "Bearer " + account.accessToken,
             "X-Domain" to DOMAIN,
