@@ -191,7 +191,8 @@ object BuddyLogin {
                     accessToken = at,
                     refreshToken = rt,
                     expiresAt = absExpiry(data, "expiresAt", "expiresIn", at),
-                    refreshExpiresAt = absExpiry(data, "refreshExpiresAt", "refreshExpiresIn", rt),
+                    // refresh_token 不是 JWT，不能走 absExpiry 的 JWT 兜底
+                    refreshExpiresAt = plainExpiry(data, "refreshExpiresAt", "refreshExpiresIn"),
                     domain = data.optString("domain"),
                 )
             }
@@ -357,12 +358,21 @@ object BuddyLogin {
     }
 
     /** 绝对到期时间：绝对秒/毫秒 → 相对秒 → JWT exp，取第一个有效的。 */
-    internal fun absExpiry(o: JSONObject, absKey: String, relKey: String, token: String): Long {
+    private fun absExpiry(o: JSONObject, absKey: String, relKey: String, token: String): Long {
         val abs = o.optLong(absKey, 0L)
         if (abs > 0) return if (abs > 1_000_000_000_000L) abs else abs * 1000
         val rel = o.optLong(relKey, 0L)
         if (rel > 0) return TimeSource.millis() + rel * 1000
         return jwtExp(token) ?: 0L
+    }
+
+    /** 只认响应里的绝对/相对到期字段，没有就返回 0；不做 JWT 兜底。 */
+    private fun plainExpiry(o: JSONObject, absKey: String, relKey: String): Long {
+        val abs = o.optLong(absKey, 0L)
+        if (abs > 0) return if (abs > 1_000_000_000_000L) abs else abs * 1000
+        val rel = o.optLong(relKey, 0L)
+        if (rel > 0) return TimeSource.millis() + rel * 1000
+        return 0L
     }
 
     private fun jwtPayload(token: String): JSONObject? = runCatching {
