@@ -708,7 +708,10 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 // 本项目 isUsable 以 accessToken 非空为准，cookie 同时存两份
                 accessToken = cookie,
                 refreshToken = cookie,
-                extra = JSONObject().put("login_via", "cookie"),
+                extra = JSONObject()
+                    .put("login_via", "cookie")
+                    .put("user_id", strOf(me, "user_id", "userId"))
+                    .put("open_id", strOf(me, "open_id", "openId")),
             )
         }
 

@@ -382,7 +382,13 @@ object TraeLogin {
         }
         is CachedToken.Ok -> {
             RLog.i("TraeLogin", "TRAE 网页登录态换票成功，refreshToken 长度=${t.refreshToken.length}")
-            exchange(CallbackData(t.refreshToken, "", "", "", ""), machineId, deviceId)
+            exchange(
+                data = CallbackData(t.refreshToken, "", "", "", ""),
+                machineId = machineId,
+                deviceId = deviceId,
+                loginVia = "cookie",
+                refreshExpiresAtMs = t.expireAtMs,
+            )
         }
     }
 
@@ -393,7 +399,13 @@ object TraeLogin {
      * - `POST $OAUTH_HOST/cloudide/api/v3/trae/oauth/ExchangeToken`
      * - `POST $OAUTH_HOST/cloudide/api/v3/trae/GetUserInfo`
      */
-    fun exchange(data: CallbackData, machineId: String, deviceId: String): Account? {
+    fun exchange(
+        data: CallbackData,
+        machineId: String,
+        deviceId: String,
+        loginVia: String = "oauth",
+        refreshExpiresAtMs: Long = 0L,
+    ): Account? {
         val body1 = JSONObject()
             .put("ClientID", CLIENT_ID)
             .put("RefreshToken", data.refreshToken)
@@ -488,12 +500,13 @@ object TraeLogin {
             accessToken = accessToken,
             refreshToken = newRefresh,
             expiresAtMs = expMs,
+            refreshExpiresAtMs = refreshExpiresAtMs,
             issuedAtMs = TimeSource.millis(),
             enterpriseId = entId,
             extra = JSONObject()
                 .put("machine_id", machineId)
                 .put("device_id", deviceId)
-                .put("login_via", "oauth"),
+                .put("login_via", loginVia),
         )
     }
 

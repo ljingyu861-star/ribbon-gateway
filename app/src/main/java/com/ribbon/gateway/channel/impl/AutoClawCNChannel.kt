@@ -610,7 +610,10 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 expiresAtMs = expiresMs,
                 issuedAtMs = TimeSource.millis(),
                 // 续期要用登录时的同一个 device_id
-                extra = JSONObject().put("device_id", deviceId),
+                extra = JSONObject()
+                    .put("login_via", "sms")
+                    .put("device_id", deviceId)
+                    .put("user_id", data.optString("user_id").ifEmpty { data.optString("uid") }),
             )
         }
 
@@ -754,140 +757,4 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             emptyList()
         }
     }
-
-    // ── 一次性任务 ──────────────────────────────────────────────────
-
-    /** 一次性任务条目。 */
-    data class TaskItem(
-        val id: String,
-        val title: String,
-        val desc: String,
-        val btnText: String,
-        val points: Int,
-        val type: String,
-        val clientTriggered: Boolean,
-        val status: String,
-        val statusDesc: String,
-        val currentCount: Int,
-        val targetCount: Int,
-        val url: String,
-    )
-
-    /** 最近一次任务列表调用的失败原因。成功时为空串。 */
-    @Volatile
-    var lastTaskError: String = ""
-        private set
-
-    /** 拉取任务列表（含每日与一次性）。 */
-    suspend fun fetchTasks(account: Account): List<TaskItem>? =
-        withContext(Dispatchers.IO) {
-            try {
-                val req = Request.Builder()
-                    .url(BASE.trimEnd('/') + EP_TASKS)
-                    .headers(authHeaders(account).toHeaders())
-                    .get()
-                    .build()
-                val resp = Http.client.newCall(req).executeCancellable()
-                val text = resp.readTextCancellable()
-                if (!resp.isSuccessful) {
-                    lastTaskError = "HTTP ${resp.code} ${text.take(120)}"
-                    return@withContext null
-                }
-                val root = runCatching { JSONObject(text) }.getOrNull()
-                if (root == null) {
-                    lastTaskError = "任务列表响应不是 JSON"
-                    return@withContext null
-                }
-                if (root.has("code") && codeOf(root) != 0) {
-                    lastTaskError = root.optString("msg").ifEmpty { "code=" + codeOf(root) }
-                    return@withContext null
-                }
-                val arr = root.optJSONArray("data")
-                    ?: root.optJSONArray("list")
-                    ?: root.optJSONArray("tasks")
-                    ?: root.optJSONObject("data")?.let { d ->
-                        d.optJSONArray("list") ?: d.optJSONArray("tasks")
-                    }
-                if (arr == null) {
-                    lastTaskError = "响应缺少任务数组"
-                    return@withContext null
-                }
-                val out = ArrayList<TaskItem>(arr.length())
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val tid = o.optString("task_id").ifEmpty { o.optString("id") }
-                    if (tid.isEmpty()) continue
-                    if (!o.optBoolean("display", true)) continue
-                    val meta = o.optJSONObject("metadata")
-                    out.add(TaskItem(
-                        id = tid,
-                        title = o.optString("title").ifEmpty { tid },
-                        desc = meta?.optString("task_desc").orEmpty()
-                            .ifEmpty { o.optString("point_description") },
-                        btnText = o.optString("btn_text"),
-                        points = numOf(o.opt("reward_points"))?.toInt() ?: 0,
-                        type = o.optString("task_type"),
-                        clientTriggered = o.optBoolean("client_triggered", false),
-                        status = o.optString("status"),
-                        statusDesc = o.optString("status_description"),
-                        currentCount = numOf(o.opt("current_count"))?.toInt() ?: 0,
-                        targetCount = numOf(o.opt("target_count"))?.toInt() ?: 0,
-                        url = meta?.optString("url").orEmpty(),
-                    ))
-                }
-                lastTaskError = ""
-                out
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastTaskError = e.message ?: "网络错误"
-                null
-            }
-        }
-
-    /** 领取任务奖励。 */
-    suspend fun claimTask(account: Account, taskId: String): CheckinResult =
-        withContext(Dispatchers.IO) {
-            if (taskId.isEmpty()) return@withContext CheckinResult.Failed("任务 id 为空")
-            try {
-                val body = JSONObject().put("task_id", taskId).toString()
-                val req = Request.Builder()
-                    .url(BASE.trimEnd('/') + EP_TASK_COMPLETE)
-                    .headers(authHeaders(account).toHeaders())
-                    .post(body.toRequestBody(JSON))
-                    .build()
-                val resp = Http.client.newCall(req).executeCancellable()
-                val text = resp.readTextCancellable()
-                if (!resp.isSuccessful) {
-                    return@withContext CheckinResult.Failed("领取失败 HTTP ${resp.code}")
-                }
-                val root = runCatching { JSONObject(text) }.getOrNull()
-                    ?: return@withContext CheckinResult.Failed("响应不是 JSON")
-                if (root.has("code") && codeOf(root) != 0) {
-                    return@withContext CheckinResult.Failed(
-                        root.optString("msg").ifEmpty { "业务码 " + codeOf(root) })
-                }
-                val data = root.optJSONObject("data") ?: root
-                val msg = data.optString("msg")
-                    .ifEmpty { root.optString("msg") }
-                    .ifEmpty { data.optString("message") }
-                    .ifEmpty { root.optString("message") }
-                if (msg.contains("不支持客户端触发")) {
-                    return@withContext CheckinResult.Failed("这个任务要在客户端里操作，App 代不了")
-                }
-                val already = data.optBoolean("already_completed", false)
-                val ok = data.optBoolean("success", false)
-                val points = numOf(data.opt("reward_points")) ?: 0.0
-                when {
-                    already -> CheckinResult.AlreadyClaimed
-                    ok && points > 0.0 -> CheckinResult.Claimed(points, "积分")
-                    ok -> CheckinResult.Claimed(0.0, "积分")
-                    else -> CheckinResult.Failed(msg.ifEmpty { "任务未完成" })
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                CheckinResult.Failed(e.message ?: "网络错误")
-            }
-        }
 }

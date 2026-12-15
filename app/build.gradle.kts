@@ -22,12 +22,12 @@ fun signingValue(key: String): String =
         ?: ""
 
 android {
-    namespace = "com.ribbon.gateway"
+    namespace = "com.ribbon.app"
     compileSdk = 37
     compileSdkMinor = 1
 
     defaultConfig {
-        applicationId = "com.ribbon.gateway"
+        applicationId = "com.ribbon.app"
         minSdk = 26
         targetSdk = 37
 

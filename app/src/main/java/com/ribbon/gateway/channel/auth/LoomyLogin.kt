@@ -101,6 +101,9 @@ object LoomyLogin {
                 refreshToken = "",
                 expiresAtMs = TimeSource.millis() + SESSION_TTL_SECONDS * 1000,
                 issuedAtMs = TimeSource.millis(),
+                extra = JSONObject()
+                    .put("login_via", "sms")
+                    .put("user_id", userId),
             )
         )
     }

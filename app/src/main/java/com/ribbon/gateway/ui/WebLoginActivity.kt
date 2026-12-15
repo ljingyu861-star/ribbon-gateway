@@ -20,7 +20,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
 import androidx.core.net.toUri
-import com.ribbon.gateway.R
+import com.ribbon.app.R
 import com.ribbon.gateway.channel.auth.CookieCredential
 
 class WebLoginActivity : android.app.Activity() {

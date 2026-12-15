@@ -824,15 +824,15 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 val root = JSONObject(resp.body?.string().orEmpty())
                 val token = root.optString("token").ifEmpty { root.optString("device_token") }
                 if (token.isEmpty()) return null
-                accountOf(root, token)
+                accountOf(root, token, flow.machineId)
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw IllegalStateException("授权查询失败：" + (e.message ?: e.javaClass.simpleName))
         }
     }
 
-    /** 轮询响应 → 账号。 */
-    private fun accountOf(root: JSONObject, token: String): Account {
+    /** 轮询响应 → 账号；[machineId] 是本次授权会话的设备标识。 */
+    private fun accountOf(root: JSONObject, token: String, machineId: String): Account {
         val identity = root.optString("user_id").ifEmpty { QwenworkCosy.jwtClaims(token).first }
         val uid = "qwen-" + MessageDigest.getInstance("SHA-256")
             .digest(identity.toByteArray(Charsets.UTF_8))
@@ -847,6 +847,10 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             refreshToken = root.optString("refresh_token"),
             issuedAtMs = now,
             expiresAtMs = if (expiresIn > 0) now + expiresIn * 1000L else 0L,
+            extra = JSONObject()
+                .put("login_via", "device_code")
+                .put("machine_id", machineId)
+                .put("user_id", identity),
         )
     }
 }

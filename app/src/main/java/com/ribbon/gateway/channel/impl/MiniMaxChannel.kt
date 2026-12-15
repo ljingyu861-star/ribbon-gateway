@@ -1073,10 +1073,10 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 if (at.isEmpty()) return Poll.Fail("响应缺少 access_token")
                 val rt = o.optString("refresh_token")
                 if (rt.isEmpty()) return Poll.Fail("响应缺少 refresh_token")
-                val uid = o.optString("account_id").trim()
+                val upstreamUid = o.optString("account_id").trim()
                     .ifEmpty { o.optString("user_id").trim() }
                     .ifEmpty { o.optString("uid").trim() }
-                    .ifEmpty { jwtUid(at) }
+                val uid = upstreamUid.ifEmpty { jwtUid(at) }
                 Poll.Ok(
                     Account(
                         uid = uid,
@@ -1087,7 +1087,9 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                         expiresAtMs = o.optLong("expires_in", 0L)
                             .let { s -> if (s > 0L) TimeSource.millis() + s * 1000 else jwtExp(at) },
                         issuedAtMs = TimeSource.millis(),
-                        extra = JSONObject().put("login_via", "device_code"),
+                        extra = JSONObject()
+                            .put("login_via", "device_code")
+                            .put("user_id", upstreamUid),
                     )
                 )
             }

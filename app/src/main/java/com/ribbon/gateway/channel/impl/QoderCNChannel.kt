@@ -595,7 +595,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         var clientId = flow.clientId
         var triedFallback = false
         while (TimeSource.millis() < deadline) {
-            when (val r = pollOnce(flow.nonce, flow.verifier, clientId)) {
+            when (val r = pollOnce(flow.nonce, flow.verifier, clientId, flow.machineId)) {
                 is Poll.Ok -> { pendingFlow = null; return@withContext r.account }
                 is Poll.Pending -> Unit
                 is Poll.Fail -> {
@@ -616,7 +616,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         data class Fail(val message: String) : Poll()
     }
 
-    private fun pollOnce(nonce: String, verifier: String, clientId: String): Poll {
+    private fun pollOnce(nonce: String, verifier: String, clientId: String, machineId: String): Poll {
         val url = "$OPENAPI$EP_DEVICE_POLL?nonce=${enc(nonce)}&verifier=${enc(verifier)}" +
             "&challenge_method=$CHALLENGE_METHOD"
         val req = Request.Builder().url(url)
@@ -632,16 +632,16 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 if (token.isEmpty()) return Poll.Pending
                 val refresh = root.optString("refresh_token").ifEmpty { root.optString("refreshToken") }
                 val expiresAtMs = expiryMsOf(root.opt("expires_at") ?: root.opt("expiresAt"))
-                val provisionalUid = root.optString("user_id").ifEmpty { root.optString("userId") }
-                    .ifEmpty { token.take(16) }
+                val pollUserId = root.optString("user_id").ifEmpty { root.optString("userId") }
+                val provisionalUid = pollUserId.ifEmpty { token.take(16) }
                 val provisional = Account(
                     uid = provisionalUid, provider = id,
                     nickname = root.optString("user_name").ifEmpty { root.optString("userName") }.ifEmpty { "Qoder" },
                     accessToken = token, refreshToken = refresh, expiresAtMs = expiresAtMs,
                 )
                 val info = fetchUserinfo(provisional)
-                val uid = info?.optString("user_id")?.ifEmpty { info?.optString("userId") }.orEmpty()
-                    .ifEmpty { provisional.uid }.ifEmpty { token.take(16) }
+                val infoUserId = info?.optString("user_id")?.ifEmpty { info?.optString("userId") }.orEmpty()
+                val uid = infoUserId.ifEmpty { provisional.uid }.ifEmpty { token.take(16) }
                 val nick = info?.optString("user_name")?.ifEmpty { info?.optString("userName") }.orEmpty()
                     .ifEmpty { provisional.nickname }
                 val orgId = info?.optString("organization_id").orEmpty()
@@ -651,6 +651,12 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     accessToken = token, refreshToken = refresh, expiresAtMs = expiresAtMs,
                     issuedAtMs = TimeSource.millis(),
                     enterpriseId = if (orgId.isNotEmpty() || orgName.isNotEmpty()) "$orgId|$orgName" else "",
+                    extra = JSONObject()
+                        .put("login_via", "device_code")
+                        .put("machine_id", machineId)
+                        .put("user_id", infoUserId.ifEmpty { pollUserId })
+                        .put("organization_id", orgId)
+                        .put("organization_name", orgName),
                 ))
             }
         } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {

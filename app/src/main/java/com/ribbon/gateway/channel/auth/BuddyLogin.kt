@@ -270,7 +270,10 @@ object BuddyLogin {
             issuedAtMs = TimeSource.millis(),
             refreshExpiresAtMs = token.refreshExpiresAt,
             enterpriseId = info?.enterpriseId.orEmpty(),
-            extra = JSONObject().put("login_via", "oauth"),
+            extra = JSONObject()
+                .put("login_via", "oauth")
+                .put("domain", token.domain)
+                .put("account_type", info?.accountType.orEmpty()),
         )
     }
 

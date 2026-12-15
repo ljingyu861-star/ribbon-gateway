@@ -117,6 +117,7 @@ object CookieCredential {
         if (cookie.isEmpty()) return null
         val token = tokenOf(channel.id, captured)
         if (token.isEmpty()) return null
+        val identity = identityOf(cookie)
         val uid = uidOf(channel.id, cookie, token)
         return Account(
             uid = uid,
@@ -124,7 +125,9 @@ object CookieCredential {
             nickname = nicknameOf(cookie).ifEmpty { channel.displayName + " " + uid.takeLast(6) },
             accessToken = token,
             refreshToken = cookie,
-            extra = JSONObject().put("login_via", "cookie"),
+            extra = JSONObject()
+                .put("login_via", "cookie")
+                .put("user_id", identity),
         )
     }
 
@@ -143,6 +146,15 @@ object CookieCredential {
             cand.ifEmpty { cookie }
         }
     }
+
+    /** 上游账号标识：只认账号类 cookie 键，会话票据类不算。 */
+    private fun identityOf(cookie: String): String = USER_ID_KEYS.firstNotNullOfOrNull { key ->
+        cookieValue(cookie, key).takeIf { it.isNotEmpty() }
+    }.orEmpty()
+
+    private val USER_ID_KEYS = listOf(
+        "account_id", "bce-login-accountid", "bce-login-userid", "user_id", "userId", "uid",
+    )
 
     /** 稳定 uid：取身份类 cookie 键，取不到用整串 cookie。 */
     private fun uidOf(channelId: String, cookie: String, token: String): String {
