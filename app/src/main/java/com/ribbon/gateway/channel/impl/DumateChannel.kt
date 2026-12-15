@@ -756,10 +756,14 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 refreshToken = clean,
             )
             val got = fetchToken(probe) ?: return@withContext null
+            // cookie 里自带展示名（实测 bce-login-display-name=A201172350），
+            // 优先用它；没有再退到调用方给的昵称，最后才是哈希指纹。
+            val displayName = cookieValueOf(clean, "bce-login-display-name")
             Account(
                 uid = stableUidOf(clean),
                 provider = id,
-                nickname = nickname.ifEmpty { "搭子 " + sha256Prefix(clean).take(6) },
+                nickname = nickname.ifEmpty { displayName }
+                    .ifEmpty { "搭子 " + sha256Prefix(clean).take(6) },
                 accessToken = got.first,
                 refreshToken = clean,
                 expiresAtMs = got.second,
@@ -767,9 +771,33 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 extra = JSONObject()
                     .put("login_via", "cookie")
                     .put("account_id", cookieValueOf(clean, "bce-login-accountid")
-                        .ifEmpty { cookieValueOf(clean, "bce-login-userid") }),
+                        .ifEmpty { cookieValueOf(clean, "bce-login-userid") })
+                    .apply { putCookieProfile(clean) },
             )
         }
+
+    /**
+     * 把 cookie 里的账号画像落进 extra。
+     *
+     * 实测 cookie 带这些业务键：bce-login-display-name / bce-login-domain-account /
+     * bce-login-type / bce-login-expire-time / bce-user-info。
+     * 登录过期时间取 bce-login-expire-time 的 ISO 部分（值形如 "2026-11-17T13:01:00Z|签名"）。
+     */
+    private fun JSONObject.putCookieProfile(clean: String) {
+        cookieValueOf(clean, "bce-login-display-name").takeIf { it.isNotEmpty() }
+            ?.let { put("display_name", it) }
+        cookieValueOf(clean, "bce-login-domain-account").takeIf { it.isNotEmpty() }
+            ?.let { put("domain_account", it) }
+        cookieValueOf(clean, "bce-login-type").takeIf { it.isNotEmpty() }
+            ?.let { put("login_type", it) }
+        cookieValueOf(clean, "bce-login-expire-time").takeIf { it.isNotEmpty() }
+            ?.let { raw ->
+                // "2026-11-17T13:01:00Z|<sig>" → 取竖线前的时间部分
+                val iso = raw.substringBefore('|').trim().trim('"')
+                runCatching { java.time.Instant.parse(iso).toEpochMilli() }.getOrNull()
+                    ?.takeIf { it > 0 }?.let { put("cookie_expire_ms", it) }
+            }
+    }
 
     /** 稳定 uid：优先账号类 cookie，其次登录票据，最后用非易变键拼串。 */
     private fun stableUidOf(clean: String): String {
