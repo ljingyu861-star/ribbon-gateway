@@ -682,6 +682,46 @@ open class WorkBuddyBase(
     }
 
     /**
+     * 签到活动状态（只读）。实测响应字段：
+     * active / today_checked_in / streak_days / week_checkin_days / week_progress。
+     */
+    override suspend fun checkinStatus(account: Account):
+        com.ribbon.gateway.store.CheckinStatus? = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url(BASE + EP_CHECKIN_STATUS)
+                .headers(billingHeaders(account).toHeaders())
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            val resp = Http.client.newCall(req).execute()
+            val text = resp.body?.string().orEmpty()
+            val code = resp.code
+            resp.close()
+            if (code !in 200..299) return@withContext null
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
+            if (o.optInt("code", -1) != 0) return@withContext null
+            val d = o.optJSONObject("data") ?: return@withContext null
+            val week = d.optJSONArray("week_progress")
+            val weekDays = if (week == null) -1
+            else (0 until week.length()).count { week.optBoolean(it, false) }
+            com.ribbon.gateway.store.CheckinStatus(
+                active = d.optBoolean("active", false),
+                todayCheckedIn = d.optBoolean("today_checked_in", false),
+                streakDays = d.optInt("streak_days", 0),
+                weekCheckinDays = weekDays,
+                // 上游有活动名就用它（实测 theme_name=「Buddy加油站」），否则回落到通用文案
+                weekProgressTitle = if (week == null) "" else {
+                    d.optString("theme_name").ifEmpty { "本周签到" }
+                },
+                atMs = TimeSource.millis(),
+            )
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            RLog.e("WorkBuddy", "查询签到状态失败", e)
+            null
+        }
+    }
+
+    /**
      * 每日签到。
      *
      * 流程：
