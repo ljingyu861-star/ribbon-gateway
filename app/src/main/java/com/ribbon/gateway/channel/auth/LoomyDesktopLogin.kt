@@ -1,0 +1,309 @@
+package com.ribbon.gateway.channel.auth
+
+import com.ribbon.gateway.core.RLog
+import com.ribbon.gateway.core.TimeSource
+import com.ribbon.gateway.net.Http
+import com.ribbon.gateway.store.Account
+import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Loomy 桌面客户端登录（OAuth 授权码 + PKCE）。
+ *
+ * 协议从官方客户端 2.0.2 反编译得到，`loomy-release.json` 里 `authProtocol: "workspace"`、
+ * `workspaceBaseUrl: https://loomy.xunfei.cn`。
+ *
+ * 流程：
+ * 1. `POST /api/auth/desktop/requests` 提交 PKCE 与客户端身份，拿 requestId 与 authorizeUrl
+ * 2. 用户在浏览器打开 authorizeUrl 完成登录，上游跳 `loomy-desktop://auth/callback?code=…`
+ * 3. `POST /api/auth/desktop/token` 用 code + codeVerifier 换 completionToken
+ * 4. `POST /api/auth/desktop/complete` 确认安装（可选，失败不影响登录）
+ *
+ * 凭据就是 completionToken 背后那串 session，后续带 `token` 头打
+ * `/api/workspace/auth/me`，与旧短信登录拿到的 session 通用。
+ */
+object LoomyDesktopLogin {
+
+    private const val BASE = "https://loomy.xunfei.cn"
+    private const val CLIENT_ID = "loomy-desktop"
+    private const val REDIRECT_URI = "loomy-desktop://auth/callback"
+
+    /** 客户端身份头。值形如 `loomy-desktop/<版本>`，上游据此识别桌面端。 */
+    private const val H_CLIENT = "X-Loomy-Client"
+    private const val CLIENT_VERSION = "2.0.2"
+    private const val UA = "Loomy/2.0.2 (Macintosh; Intel Mac OS X 10_15_7)"
+
+    /** 上游要求 state / codeVerifier 正好 43 字符（base64url 的 32 字节）。 */
+    private const val RANDOM_BYTES = 32
+
+    /** 授权有效期由上游给，实测 600 秒；本地留 5 秒余量。 */
+    private const val EXPIRY_MARGIN_MS = 5_000L
+
+    private val JSON = "application/json".toMediaType()
+    private val random = SecureRandom()
+
+    /** 发起结果。 */
+    sealed class StartResult {
+        data class Ok(
+            val requestId: String,
+            val authUrl: String,
+            val state: String,
+            val codeVerifier: String,
+            val expiresAtMs: Long,
+        ) : StartResult()
+
+        data class Fail(val message: String) : StartResult()
+    }
+
+    /** 换票结果。 */
+    sealed class ExchangeResult {
+        /** [session] 就是后续请求要带的 token。 */
+        data class Ok(val session: String, val completionToken: String) : ExchangeResult()
+        data class Pending(val message: String) : ExchangeResult()
+        data class Fail(val message: String) : ExchangeResult()
+    }
+
+    /** 第一步：发起授权。 */
+    fun start(deviceId: String = ""): StartResult {
+        val verifier = randomToken()
+        val state = randomToken()
+        val challenge = base64Url(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.UTF_8))
+        )
+        val body = JSONObject()
+            .put("clientId", CLIENT_ID)
+            .put("redirectUri", REDIRECT_URI)
+            .put("state", state)
+            .put("codeChallenge", challenge)
+            .put("codeChallengeMethod", "S256")
+            .put("deviceEvidence", JSONObject().put("version", 1))
+        if (deviceId.isNotEmpty()) body.put("deviceId", deviceId)
+
+        val root = when (val r = post("/api/auth/desktop/requests", body)) {
+            is Post.Fail -> return StartResult.Fail(r.message)
+            is Post.Ok -> r.json
+        }
+        if (!root.optBoolean("success", false)) {
+            return StartResult.Fail(errorTextOf(root))
+        }
+        val data = root.optJSONObject("data")
+            ?: return StartResult.Fail("响应缺少 data")
+        val requestId = data.optString("requestId")
+        val authUrl = data.optString("authorizeUrl")
+        if (requestId.isEmpty() || authUrl.isEmpty()) {
+            return StartResult.Fail("响应缺少 requestId 或 authorizeUrl")
+        }
+        val expiresIn = data.optLong("expiresIn", 600L).coerceAtLeast(1L)
+        return StartResult.Ok(
+            requestId = requestId,
+            authUrl = authUrl,
+            state = state,
+            codeVerifier = verifier,
+            expiresAtMs = TimeSource.millis() + expiresIn * 1000L - EXPIRY_MARGIN_MS,
+        )
+    }
+
+    /**
+     * 第二步：用户授权后换票。
+     *
+     * @param code 回调里的 code；传空串表示「用户还没完成登录」，上游会回等待类错误。
+     */
+    fun exchange(requestId: String, code: String, codeVerifier: String): ExchangeResult {
+        if (requestId.isEmpty() || codeVerifier.isEmpty()) {
+            return ExchangeResult.Fail("缺少 requestId 或 codeVerifier")
+        }
+        val body = JSONObject()
+            .put("requestId", requestId)
+            .put("code", code)
+            .put("codeVerifier", codeVerifier)
+            .put("clientId", CLIENT_ID)
+            .put("redirectUri", REDIRECT_URI)
+        val root = when (val r = post("/api/auth/desktop/token", body)) {
+            is Post.Fail -> {
+                // 授权还没完成时上游回 400 INVALID_REQUEST，轮询期间当作「等待」
+                if (code.isEmpty()) return ExchangeResult.Pending(r.message)
+                return ExchangeResult.Fail(r.message)
+            }
+            is Post.Ok -> r.json
+        }
+        if (!root.optBoolean("success", false)) {
+            val code2 = root.optString("code")
+            val text = errorTextOf(root)
+            return if (code.isEmpty() || code2 == "INVALID_REQUEST") {
+                ExchangeResult.Pending(text)
+            } else {
+                ExchangeResult.Fail(text)
+            }
+        }
+        val data = root.optJSONObject("data") ?: return ExchangeResult.Fail("响应缺少 data")
+        val completionToken = data.optString("completionToken")
+        // session 与 completionToken 同源：上游换出的凭据就是后续 token 头的值
+        val session = data.optString("session")
+            .ifEmpty { data.optString("token") }
+            .ifEmpty { completionToken }
+        if (session.isEmpty()) return ExchangeResult.Fail("响应缺少 session")
+        return ExchangeResult.Ok(session, completionToken)
+    }
+
+    /** 第三步（可选）：确认安装。失败不影响登录结果。 */
+    fun confirmInstalled(requestId: String, codeVerifier: String, completionToken: String) {
+        if (requestId.isEmpty() || codeVerifier.isEmpty() || completionToken.isEmpty()) return
+        runCatching {
+            post("/api/auth/desktop/complete", JSONObject()
+                .put("requestId", requestId)
+                .put("codeVerifier", codeVerifier)
+                .put("completionToken", completionToken))
+        }.onFailure { RLog.w("LoomyDesktop", "确认安装失败（不影响登录）: ${it.message}") }
+    }
+
+    /** 拉用户信息：`GET /api/workspace/auth/me`，带 token 头。 */
+    fun userInfo(session: String): JSONObject? {
+        if (session.isEmpty()) return null
+        val req = Request.Builder()
+            .url("$BASE/api/workspace/auth/me")
+            .headers(Headers.Builder()
+                .add("token", session)
+                .add("Accept", "application/json")
+                .add("User-Agent", UA)
+                .add(H_CLIENT, "$CLIENT_ID/$CLIENT_VERSION")
+                .build())
+            .get().build()
+        return runCatching {
+            Http.client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return null
+                val root = JSONObject(text)
+                if (!root.optBoolean("success", false)) return null
+                root.optJSONObject("data")
+            }
+        }.getOrNull()
+    }
+
+    /** 折成账号。uid 取上游 userId，昵称用脱敏手机号。 */
+    fun build(session: String, info: JSONObject?, deviceId: String = ""): Account? {
+        if (session.isEmpty()) return null
+        val userId = info?.optString("userId").orEmpty()
+        val uid = userId.ifEmpty { "loomy-" + session.take(12) }
+        val masked = info?.optString("maskedPhone").orEmpty()
+        val nick = masked.takeIf { it.isNotEmpty() && it != "****" }
+            ?: LoomyLogin.nicknameFallback("Loomy", uid)
+        return Account(
+            uid = uid,
+            provider = "loomy",
+            nickname = nick,
+            accessToken = session,
+            refreshToken = "",
+            expiresAtMs = TimeSource.millis() + LoomyLogin.SESSION_TTL_SECONDS * 1000,
+            issuedAtMs = TimeSource.millis(),
+            extra = JSONObject()
+                .put("login_via", "desktop_oauth")
+                .put("user_id", userId)
+                .put("client_version", CLIENT_VERSION)
+                .apply {
+                    if (deviceId.isNotEmpty()) put("device_id", deviceId)
+                    info?.optString("loggedInAt")?.takeIf { it.isNotEmpty() }
+                        ?.let { put("logged_in_at", it) }
+                },
+        )
+    }
+
+    /**
+     * 从回调 URL 里取 code。
+     *
+     * 上游跳 `loomy-desktop://auth/callback?code=…&state=…&request_id=…`，
+     * WebView 拦到后原样传进来。
+     */
+    fun codeOf(callbackUrl: String): String {
+        if (callbackUrl.isEmpty()) return ""
+        // 自定义 scheme 的 host 部分是 "auth/callback"，query 照常解析
+        return OAuthLoopback.queryParam(callbackUrl, "code")
+    }
+
+    /** 回调里的 state，用来校验归属。 */
+    fun stateOf(callbackUrl: String): String =
+        OAuthLoopback.queryParam(callbackUrl, "state")
+
+    /** 是不是 Loomy 桌面端的回调地址。 */
+    fun isCallback(url: String): Boolean =
+        url.startsWith("$REDIRECT_URI?") || url == REDIRECT_URI
+
+    // ── 请求层 ────────────────────────────────────────────────────────
+
+    private sealed class Post {
+        data class Ok(val json: JSONObject) : Post()
+        data class Fail(val message: String) : Post()
+    }
+
+    private fun post(path: String, body: JSONObject): Post {
+        val req = Request.Builder()
+            .url(BASE + path)
+            .headers(Headers.Builder()
+                .add("Accept", "application/json")
+                .add("Content-Type", "application/json")
+                .add("User-Agent", UA)
+                .add(H_CLIENT, "$CLIENT_ID/$CLIENT_VERSION")
+                .build())
+            .post(body.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON))
+            .build()
+        return try {
+            Http.client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = runCatching { JSONObject(text) }.getOrNull()
+                if (root == null) {
+                    Post.Fail("HTTP ${resp.code} 响应不是 JSON")
+                } else if (!resp.isSuccessful && !root.has("success")) {
+                    Post.Fail("HTTP ${resp.code}")
+                } else {
+                    Post.Ok(root)
+                }
+            }
+        } catch (e: Exception) {
+            RLog.e("LoomyDesktop", "请求失败 $path", e)
+            Post.Fail("${e.javaClass.simpleName}: ${e.message ?: "请求异常"}")
+        }
+    }
+
+    /** 上游错误码 → 可读文案。 */
+    private fun errorTextOf(root: JSONObject): String {
+        val code = root.optString("code")
+        val error = root.optString("error")
+        val known = when (code) {
+            "AUTH_NOT_CONFIGURED", "DEVICE_NOT_CONFIGURED" -> "官网登录服务配置不完整"
+            "AUTH_STORAGE_NOT_READY" -> "官网登录存储尚未就绪"
+            "AUTH_STORAGE_UNAVAILABLE" -> "官网登录服务暂不可用，请稍后重试"
+            "POINTS_SCHEMA_REQUIRED" -> "官网登录数据初始化尚未就绪"
+            "LOGIN_PROFILE_UNAVAILABLE" -> "登录资料同步暂不可用，请稍后重试"
+            "LOGIN_UNAVAILABLE" -> "登录初始化尚未完成，请稍后重试"
+            "ACCOUNT_UNAVAILABLE" -> "账号服务暂不可用，请稍后重试"
+            "UNAUTHENTICATED" -> "登录已失效，请重新登录"
+            "DESKTOP_LOGIN_EXPIRED" -> "网页登录已过期或已取消，请重新登录"
+            "RATE_LIMITED" -> "登录操作过于频繁，请稍后重试"
+            "INVALID_CLIENT" -> "客户端或回调地址未登记"
+            else -> ""
+        }
+        return when {
+            known.isNotEmpty() -> known
+            error.isNotEmpty() -> error
+            code.isNotEmpty() -> "登录失败 $code"
+            else -> "登录失败"
+        }
+    }
+
+    /** 32 字节随机 → 43 字符 base64url（无填充）。 */
+    private fun randomToken(): String {
+        val bytes = ByteArray(RANDOM_BYTES)
+        random.nextBytes(bytes)
+        return base64Url(bytes)
+    }
+
+    private fun base64Url(bytes: ByteArray): String =
+        android.util.Base64.encodeToString(
+            bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or
+                android.util.Base64.NO_PADDING
+        )
+}

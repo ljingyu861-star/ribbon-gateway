@@ -14,8 +14,9 @@ import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
-import com.ribbon.gateway.channel.auth.LoomyLogin
-import com.ribbon.gateway.channel.auth.SmsProtocol
+import com.ribbon.gateway.channel.auth.LoomyDesktopLogin
+import com.ribbon.gateway.channel.auth.OAuthProtocol
+import com.ribbon.gateway.channel.auth.OAuthStart
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.Http
@@ -32,13 +33,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Loomy（科大讯飞星火）：对话走 loomyad.xunfei.cn，账号走 account.xfinfr.com。
  * 业务码 "000000" 为成功；鉴权用 Authorization Bearer + token 双头；模型名带倍率需拆分。
  */
-object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, SmsProtocol {
+object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, OAuthProtocol {
 
     override val capabilities = ChannelCapabilities(
         // 每日额度手动初始化（points/first-login），幂等：已领返回 alreadyProcessed
@@ -58,13 +58,22 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     override val displayName = "Loomy"
     override val vendor = "讯飞 · 免费积分"
     override val brandColor = 0xFF2F6BFF
-    override val loginKind = Channel.LoginKind.SMS
+    override val loginKind = Channel.LoginKind.OAUTH
 
     /** 主域名（含 /api/v1 前缀）。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
 
-    /** 会话校验端点：确认 session 在上游仍然有效。 */
+    /** 会话校验端点：确认 session 在上游仍然有效（客户端 workspace 协议）。 */
     private const val SESSION_CHECK_URL = "https://loomy.xunfei.cn/api/workspace/auth/me"
+
+    /** 客户端身份头与取值：官方桌面端 2.0.2 的标识。 */
+    private const val H_CLIENT = "X-Loomy-Client"
+    private const val CLIENT_MARK = "loomy-desktop/2.0.2"
+    private const val CLIENT_UA = "Loomy/2.0.2 (Macintosh; Intel Mac OS X 10_15_7)"
+
+    /** complete 阶段没拿到回调时的轮询窗口与间隔。 */
+    private const val POLL_WINDOW_MS = 30_000L
+    private const val POLL_INTERVAL_MS = 3_000L
 
     /** 会话校验通过后本地到期时间顺延的时长。 */
     private const val SESSION_EXTEND_MS = 30 * 24 * 3600_000L
@@ -382,37 +391,76 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         else -> null
     }
 
-    // ── 短信登录（account.xfinfr.com）──────────────────────────────────
+    // ── 客户端 OAuth 登录（loomy.xunfei.cn /api/auth/desktop）────────────
 
-    /** 发码返回的 msgid，按手机号暂存，提交时回传。 */
-    private val pendingMsgIds = ConcurrentHashMap<String, String>()
+    /** 本次登录的 PKCE 上下文；[OAuthProtocol] 整个渠道共用一个实例。 */
+    private var pending: LoomyDesktopLogin.StartResult.Ok? = null
 
-    /** POST /login/phone/sendMsgCode，param = {ccode:"86", phone, expire:300}。 */
-    override suspend fun sendCode(phone: String): Unit = withContext(Dispatchers.IO) {
-        when (val r = LoomyLogin.sendCode(phone)) {
-            is LoomyLogin.SendResult.Ok -> {
-                pendingMsgIds[phone] = r.msgId
-                Unit
+    /**
+     * 打开授权页。
+     *
+     * 上游跳自定义协议 `loomy-desktop://auth/callback`，WebView 拦到后交给
+     * [complete]；用户在授权页关掉时传空串，这里按「等待」处理再轮询几次。
+     */
+    override suspend fun start(): OAuthStart = withContext(Dispatchers.IO) {
+        val r = LoomyDesktopLogin.start()
+        if (r is LoomyDesktopLogin.StartResult.Fail) error(r.message)
+        val ok = r as LoomyDesktopLogin.StartResult.Ok
+        pending = ok
+        OAuthStart(
+            authUrl = ok.authUrl,
+            // 自定义协议回调：WebView 按 scheme 拦，不走本机端口
+            callbackPrefix = "",
+            waitForCallback = true,
+            expectState = ok.state,
+        )
+    }
+
+    /** 用回调 URL 换账号；没回调时轮询 token 端点等用户完成授权。 */
+    override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
+        val p = pending ?: return@withContext null
+        val url = payload.orEmpty()
+        val code = LoomyDesktopLogin.codeOf(url)
+        // 回调里的 state 对不上就丢弃，防止串号
+        val state = LoomyDesktopLogin.stateOf(url)
+        if (code.isNotEmpty() && state.isNotEmpty() && state != p.state) {
+            RLog.w("Loomy", "回调 state 不匹配，忽略本次授权")
+            return@withContext null
+        }
+        var result = LoomyDesktopLogin.exchange(p.requestId, code, p.codeVerifier)
+        // 没拿到 code（用户关掉授权页）时轮询几次：上游可能已完成授权
+        if (result is LoomyDesktopLogin.ExchangeResult.Pending) {
+            val deadline = TimeSource.millis() + POLL_WINDOW_MS
+            while (result is LoomyDesktopLogin.ExchangeResult.Pending &&
+                TimeSource.millis() < deadline
+            ) {
+                kotlinx.coroutines.delay(POLL_INTERVAL_MS)
+                result = LoomyDesktopLogin.exchange(p.requestId, "", p.codeVerifier)
             }
-            is LoomyLogin.SendResult.Fail -> error(r.message)
+        }
+        pending = null
+        when (result) {
+            is LoomyDesktopLogin.ExchangeResult.Ok -> {
+                LoomyDesktopLogin.confirmInstalled(
+                    p.requestId, p.codeVerifier, result.completionToken)
+                val info = LoomyDesktopLogin.userInfo(result.session)
+                LoomyDesktopLogin.build(result.session, info)
+            }
+            is LoomyDesktopLogin.ExchangeResult.Pending -> null
+            is LoomyDesktopLogin.ExchangeResult.Fail -> error(result.message)
         }
     }
 
-    /** POST /login/phone/checkCode，param = {ccode:"86", phone, mcode, msgid, expire:1209600}。 */
-    override suspend fun submit(phone: String, code: String): Account = withContext(Dispatchers.IO) {
-        val msgId = pendingMsgIds.remove(phone) ?: error("请先获取短信验证码")
-        when (val r = LoomyLogin.loginByCode(phone, code, msgId)) {
-            is LoomyLogin.LoginResult.Ok -> r.account
-            is LoomyLogin.LoginResult.Fail -> error(r.message)
-        }
-    }
-    /** 续期：上游没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
+    /** 续期：客户端没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         if (account.accessToken.isEmpty()) return@withContext null
+        // 走客户端身份：与官方桌面端一致，带 X-Loomy-Client
         val req = Request.Builder()
             .url(SESSION_CHECK_URL)
             .header("token", account.accessToken)
             .header("Accept", "application/json")
+            .header("User-Agent", CLIENT_UA)
+            .header(H_CLIENT, CLIENT_MARK)
             .get().build()
         val resp = try {
             Http.client.newCall(req).execute()
