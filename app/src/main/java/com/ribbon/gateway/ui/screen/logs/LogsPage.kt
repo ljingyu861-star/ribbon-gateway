@@ -1178,7 +1178,7 @@ private fun displayModel(rec: RequestRecord): String =
 private fun channelOf(rec: RequestRecord): String {
     val pid = providerOf(rec)
     if (pid.isEmpty()) return "—"
-    return ChannelRegistry.byId(pid)?.displayName ?: pid
+    return ChannelRegistry.labelOf(pid)
 }
 
 private fun durationAndTokens(rec: RequestRecord): String {

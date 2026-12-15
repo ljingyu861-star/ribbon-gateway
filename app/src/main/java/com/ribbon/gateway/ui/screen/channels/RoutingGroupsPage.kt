@@ -704,7 +704,7 @@ private fun MemberCard(
     onPickOutput: () -> Unit,
     onWeightChange: (Int) -> Unit,
 ) {
-    val chName = ChannelRegistry.byId(member.provider)?.displayName ?: member.provider
+    val chName = ChannelRegistry.labelOf(member.provider)
     val entry = ModelCatalog.entryOf(member.provider, member.model)
     val displayName = entry?.name?.takeIf { it.isNotBlank() } ?: member.model
     val modelCtx = entry?.maxInputTokens ?: 0
@@ -1008,10 +1008,9 @@ private fun AddMembersDialog(
         WbGlassScrollEffects(scrolling = pickerState.isScrollInProgress) {
         LazyColumn(Modifier.fillMaxWidth().height(360.dp), state = pickerState) {
             channels.forEach { entryOfChannel ->
-                val chName = entryOfChannel.first
+                val provider = entryOfChannel.first
                 val models = entryOfChannel.second
-                val provider = providerOf(chName)
-                val isOpen = expandedChannel == chName
+                val isOpen = expandedChannel == provider
                 item(key = "channel:$provider") {
                     Row(
                         Modifier
@@ -1020,13 +1019,13 @@ private fun AddMembersDialog(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                            ) { expandedChannel = if (isOpen) null else chName }
+                            ) { expandedChannel = if (isOpen) null else provider }
                             .padding(vertical = WbTheme.dimens.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         ChChevron(modifier = Modifier.width(WbTheme.dimens.lg), down = isOpen)
                         ChText(
-                            text = chName + " · " + models.size + " 个模型",
+                            text = ChannelRegistry.labelOf(provider) + " · " + models.size + " 个模型",
                             modifier = Modifier.weight(1f),
                             style = WbTheme.type.caption,
                             color = WbTheme.colors.textSecondary,
@@ -1070,7 +1069,9 @@ private fun AddMembersDialog(
                         Spacer(Modifier.height(WbTheme.dimens.md))
                         ChText(
                             text = "以下渠道没读到模型：" +
-                                    failures.joinToString("；") { it.first + " " + it.second } +
+                                    failures.joinToString("；") {
+                                        ChannelRegistry.labelOf(it.first) + " " + it.second
+                                    } +
                                     "\n\n可先在「渠道」页点「刷新」确认账号可用，再回来重试；" +
                                     "凭据失效的号需要重新登录。",
                             style = WbTheme.type.micro,
@@ -1084,9 +1085,6 @@ private fun AddMembersDialog(
         }
     }
 }
-
-private fun providerOf(displayName: String): String =
-    ChannelRegistry.all().firstOrNull { it.displayName == displayName }?.id ?: displayName
 
 @Composable
 private fun ModelPickRow(
@@ -1195,7 +1193,8 @@ private suspend fun loadOneChannel(
     var badName: String? = null
     var badReason: String? = null
     run {
-            val chName = ChannelRegistry.byId(provider)?.displayName ?: provider
+            // key 用渠道 id：displayName 可能同名（同产品多区服），用名字做 key 会撞车
+            val chName = provider
             val ch = ChannelRegistry.byId(provider)
             val models = LinkedHashMap<String, ModelCatalog.Entry>()
             var fail: String? = null

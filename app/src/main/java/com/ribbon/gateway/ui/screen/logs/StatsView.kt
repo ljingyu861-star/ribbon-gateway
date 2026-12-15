@@ -674,5 +674,5 @@ private fun rangeLabel(range: Int): String = if (range <= 1) "今天" else "近 
 
 private fun channelName(id: String): String {
     if (id == "-" || id.isEmpty()) return "未标注"
-    return com.ribbon.gateway.channel.ChannelRegistry.byId(id)?.displayName ?: id
+    return com.ribbon.gateway.channel.ChannelRegistry.labelOf(id)
 }

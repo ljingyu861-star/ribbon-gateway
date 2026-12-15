@@ -732,7 +732,7 @@ fun buildInFlightRows(store: AccountStore): Pair<List<FlowRow>, Int> {
         .sortedByDescending { it.startedAtMs }
         .take(FlowMetrics.MAX_NODES_PER_COL)
         .map {
-            val name = ChannelRegistry.byId(it.providerId)?.displayName ?: it.providerId
+            val name = ChannelRegistry.labelOf(it.providerId)
             val gid = it.groupId
             val gname = if (gid.isEmpty()) "" else RoutingGroups.findAny(gid)?.displayName ?: gid
             val uid = it.accountUid ?: ""

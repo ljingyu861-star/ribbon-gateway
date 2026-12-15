@@ -48,7 +48,7 @@ class RenewalLogPage(
 ) : WbPage {
 
     override val title: String
-        get() = "续期设置 · " + (ChannelRegistry.byId(channelId)?.displayName ?: channelId)
+        get() = "续期设置 · " + ChannelRegistry.labelOf(channelId)
 
     @Composable
     override fun Content() = RenewalLogScreen(channelId, onBack)
@@ -286,7 +286,7 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                     weight = FontWeight.SemiBold,
                 )
                 ChText(
-                    text = (channel?.displayName ?: channelId) + " · " + accountCount + " 个账号",
+                    text = ChannelRegistry.labelOf(channelId) + " · " + accountCount + " 个账号",
                     style = WbTheme.type.caption,
                     color = WbTheme.colors.textTertiary,
                 )
@@ -297,7 +297,7 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
         item(key = "renewal_settings") {
             ChCard {
                 if (!supportsRefresh) {
-                    val chName = channel?.displayName ?: channelId
+                    val chName = ChannelRegistry.labelOf(channelId)
                     ChRow(
                         title = "此渠道不支持续期",
                         subtitle = chName + " 的凭据到期后只能重新登录",
@@ -331,7 +331,7 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ChText(
-                        text = (channel?.displayName ?: channelId),
+                        text = ChannelRegistry.labelOf(channelId),
                         style = WbTheme.type.body,
                         weight = FontWeight.Medium,
                         modifier = Modifier.weight(1f),

@@ -402,7 +402,7 @@ internal fun CcMissingAccountsDialog(
             ),
         ) {
             items(accounts, key = { it.provider + "/" + it.uid }) { acc ->
-                val channelName = ChannelRegistry.of(acc)?.displayName ?: acc.provider
+                val channelName = ChannelRegistry.labelOf(acc.provider)
                 Row(
                     Modifier
                         .fillMaxWidth()

@@ -77,6 +77,10 @@ class ModelsPage : WbPage {
         val store = remember { AccountStore.get(context) }
 
         val channels = remember { ChannelRegistry.all() }
+        // 同名渠道（同产品多区服）在 tab 上补区服段，否则两个 tab 文字一样
+        val tabLabels = remember(channels) {
+            channels.associate { ch -> ch.id to ChannelRegistry.labelOf(ch.id) }
+        }
         var selectedId by remember(channels) { mutableStateOf(channels.firstOrNull()?.id ?: "") }
         val cache = remember { mutableStateMapOf<String, List<ModelItem>>() }
         val warningCache = remember { mutableStateMapOf<String, List<String>>() }
@@ -180,7 +184,7 @@ class ModelsPage : WbPage {
                     if (index > 0) Spacer(Modifier.width(tokens.gapSm))
                     ChannelTab(
                         tokens = tokens,
-                        text = ch.displayName,
+                        text = tabLabels[ch.id] ?: ch.displayName,
                         selected = ch.id == selectedId,
                         onClick = {
                             if (ch.id != selectedId) {
@@ -396,8 +400,7 @@ private fun buildItems(
     }
 }
 
-private fun channelName(id: String): String =
-    ChannelRegistry.byId(id)?.displayName ?: id
+private fun channelName(id: String): String = ChannelRegistry.labelOf(id)
 
 @Composable
 private fun ChannelTab(

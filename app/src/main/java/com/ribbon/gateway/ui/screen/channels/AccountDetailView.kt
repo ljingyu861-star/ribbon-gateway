@@ -229,7 +229,7 @@ private fun AccountWorkbench(
                     }
                 }
                 ChText(
-                    text = ch?.displayName ?: acc.provider,
+                    text = com.ribbon.gateway.channel.ChannelRegistry.labelOf(acc.provider),
                     style = WbTheme.type.micro,
                     color = WbTheme.colors.textTertiary,
                     maxLines = 1,

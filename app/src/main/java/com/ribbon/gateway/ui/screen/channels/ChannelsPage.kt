@@ -234,7 +234,7 @@ private fun ChannelListScreen(
             r.error
         } else {
             val chText = r.channels.entries.joinToString("\n") { e ->
-                "  " + (ChannelRegistry.byId(e.key)?.displayName ?: e.key) + "：" + e.value + " 个"
+                "  " + ChannelRegistry.labelOf(e.key) + "：" + e.value + " 个"
             }
             "解析 " + r.total + " 个\n新增 " + r.added + " 个" +
                     (if (r.updated > 0) "\n更新凭据 " + r.updated + " 个" else "") +

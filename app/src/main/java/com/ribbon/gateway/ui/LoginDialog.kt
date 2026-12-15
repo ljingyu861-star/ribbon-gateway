@@ -258,10 +258,9 @@ fun StLoginDialog(
     }
 }
 
-/** 弹窗标题：产品名 + 厂商/区服，同产品两区服靠它区分。 */
+/** 弹窗标题：产品名 + 区服，同产品两区服靠它区分。 */
 private fun loginTitleOf(channel: Channel): String =
-    if (channel.vendor.isBlank()) channel.displayName
-    else channel.displayName + " · " + channel.vendor
+    com.ribbon.gateway.channel.ChannelRegistry.labelOf(channel.id)
 
 /**
  * OAUTH cookie 捕获的换票校验器。只许后台线程调用（内部 runBlocking）。

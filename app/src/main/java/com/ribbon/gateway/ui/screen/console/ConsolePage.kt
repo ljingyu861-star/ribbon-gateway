@@ -959,7 +959,7 @@ private fun GuideClientCard(
 private fun GuideModelRow(tokens: ConsoleTokens, key: String) {
     val provider = key.substringBefore('/')
     val modelId = key.substringAfterLast('/')
-    val channelName = ChannelRegistry.byId(provider)?.displayName.orEmpty()
+    val channelName = ChannelRegistry.labelOf(provider)
     val modelName = ModelCatalog.entryOf(provider, modelId)?.name?.takeIf { it.isNotEmpty() }
         ?: modelId
     Row(
@@ -1132,7 +1132,7 @@ private fun recentMeta(r: RequestRecord): String =
     )
 
 private fun recentLabel(r: RequestRecord): String {
-    val providerLabel = ChannelRegistry.byId(r.provider)?.displayName.orEmpty()
+    val providerLabel = ChannelRegistry.labelOf(r.provider)
     val niceName = ModelCatalog.entryOf(r.provider, r.model)?.name?.takeIf { it.isNotEmpty() }
         ?: r.model
     // 只显示「渠道 · 模型」，不加组名前缀：
