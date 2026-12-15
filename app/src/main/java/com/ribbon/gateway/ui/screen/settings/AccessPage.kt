@@ -3,8 +3,6 @@ package com.ribbon.gateway.ui.screen.settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +29,7 @@ import com.ribbon.gateway.data.ApiKeyStore
 import com.ribbon.gateway.data.LanAddress
 import com.ribbon.gateway.data.NetworkPrefs
 import com.ribbon.gateway.ui.core.WbTheme
+import com.ribbon.gateway.ui.core.wbJellyClickable
 
 @Composable
 internal fun AccessPage(onBack: () -> Unit) {
@@ -174,10 +173,7 @@ internal fun StEndpointRow(
         Modifier
             .fillMaxWidth()
             .clip(shape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onCopy(url) }
+            .wbJellyClickable { onCopy(url) }
             .padding(horizontal = StSpace.lg, vertical = StSpace.md),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

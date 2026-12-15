@@ -1,8 +1,6 @@
 package com.ribbon.gateway.ui.screen.channels
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +48,7 @@ import com.ribbon.gateway.data.RoutingGroups
 import com.ribbon.gateway.ui.core.WbGlassScrollEffects
 import com.ribbon.gateway.ui.core.WbPage
 import com.ribbon.gateway.ui.core.WbTheme
+import com.ribbon.gateway.ui.core.wbJellyClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -353,12 +352,9 @@ private fun GroupDetailScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            // 热区≥44dp：heightIn 在 clickable 之前。
+                            // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
                             .heightIn(min = WbTheme.dimens.touchMin)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { strategyExpanded = true },
+                            .wbJellyClickable { strategyExpanded = true },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
@@ -537,12 +533,9 @@ private fun GroupDetailScreen(
                         .padding(vertical = WbTheme.dimens.xxs)
                         .clip(RoundedCornerShape(WbTheme.dimens.radiusCard))
                         .background(if (selected) softAccent(0.12f) else Color.Transparent)
-                        // 热区≥44dp：heightIn 在 clickable 之前。
+                        // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
                         .heightIn(min = WbTheme.dimens.touchMin)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
+                        .wbJellyClickable {
                             val target = member
                             // 三条路径要分开，原写法把 onChanged 放在 if 之外，
                             // 导致 target == null（根本没保存）与保存失败都刷 UI：
@@ -647,12 +640,9 @@ private fun StrategyOption(
             .padding(vertical = WbTheme.dimens.xxs)
             .clip(RoundedCornerShape(WbTheme.dimens.radiusCard))
             .background(if (selected) softAccent(0.12f) else Color.Transparent)
-            // 热区≥44dp：heightIn 在 clickable 之前。
+            // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
             .heightIn(min = WbTheme.dimens.touchMin)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onClick() }
+            .wbJellyClickable { onClick() }
             .padding(horizontal = WbTheme.dimens.sm, vertical = WbTheme.dimens.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -724,12 +714,9 @@ private fun MemberCard(
             Column(
                 Modifier
                     .weight(1f)
-                    // 热区≥44dp：heightIn 在 clickable 之前。
+                    // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
                     .heightIn(min = WbTheme.dimens.touchMin)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { onToggleExpand() },
+                    .wbJellyClickable { onToggleExpand() },
             ) {
                 // 模型名允许折行：maxLines=2，窄屏放不下时折行；超长再 Ellipsis
                 ChText(
@@ -1016,10 +1003,7 @@ private fun AddMembersDialog(
                         Modifier
                             .fillMaxWidth()
                             .heightIn(min = WbTheme.dimens.touchMin)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { expandedChannel = if (isOpen) null else provider }
+                            .wbJellyClickable { expandedChannel = if (isOpen) null else provider }
                             .padding(vertical = WbTheme.dimens.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1101,12 +1085,9 @@ private fun ModelPickRow(
             .padding(vertical = WbTheme.dimens.xxs)
             .clip(RoundedCornerShape(WbTheme.dimens.radiusCard))
             .background(if (chosen) softAccent(0.12f) else Color.Transparent)
-            // 热区≥44dp：heightIn 在 clickable 之前。
+            // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
             .heightIn(min = WbTheme.dimens.touchMin)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onClick() }
+            .wbJellyClickable { onClick() }
             .padding(horizontal = WbTheme.dimens.xs, vertical = WbTheme.dimens.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
