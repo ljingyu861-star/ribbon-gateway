@@ -20,6 +20,7 @@ import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.Http
 import com.ribbon.gateway.net.executeCancellable
+import kotlinx.coroutines.CancellationException
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.Dispatchers
