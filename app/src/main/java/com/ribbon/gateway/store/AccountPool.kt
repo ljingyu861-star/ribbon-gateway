@@ -130,6 +130,7 @@ class AccountPool(private val file: File) {
             scheduledSave?.cancel(false)
             scheduledSave = null
         }
+        var revBefore = 0L
         synchronized(saveLock) {
             if (writeBlocked) {
                 isDegraded = true
@@ -137,6 +138,8 @@ class AccountPool(private val file: File) {
                 return
             }
             runCatching {
+                // 记下写盘起点版本；遍历期间若有新修改，结束后补排一次写盘
+                revBefore = revision
                 val arr = JSONArray()
                 accounts.values.forEach { arr.put(it.toJson()) }
                 val text = arr.toString(2)
@@ -151,6 +154,8 @@ class AccountPool(private val file: File) {
                 com.ribbon.gateway.core.RLog.e("Pool", "账号文件保存失败: ${it.message}")
             }
         }
+        // 遍历 accounts 到写完之间落进来的修改不在本次文本里，补排一次延迟写
+        if (revision != revBefore) scheduleSave()
     }
 
     /** 添加或更新账号；compute 与并发 update 形成统一的逐键修改顺序。 */

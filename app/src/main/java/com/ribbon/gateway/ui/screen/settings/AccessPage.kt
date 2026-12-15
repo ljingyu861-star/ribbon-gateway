@@ -111,7 +111,12 @@ internal fun AccessPage(onBack: () -> Unit) {
                     if (on) {
                         dialog = StDialogSpec.confirm(
                             title = "开启无 Key 调用",
-                            message = "开启后任何拿到地址的调用方都能直接使用网关，不再校验 Key。确定开启？",
+                            message = if (allowLan) {
+                                "已开启局域网访问：同网络内的任何设备都能直接调用网关，" +
+                                    "不再校验 Key，用你的账号额度。确定开启？"
+                            } else {
+                                "开启后任何拿到地址的调用方都能直接使用网关，不再校验 Key。确定开启？"
+                            },
                             confirmText = "开启",
                             danger = true,
                         ) {
