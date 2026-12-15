@@ -319,7 +319,8 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         return when {
             httpCode == 402 || biz == 402 -> ErrorKind.Quota
             biz == 200003 -> ErrorKind.AuthInvalid
-            biz == 200108 -> ErrorKind.RateLimited
+            // 200108 与 200103 都是限流；200103 是实测拿到的 limiter_request_error
+            biz == 200108 || biz == 200103 -> ErrorKind.RateLimited
             // 200109 风控封禁（非官方客户端/异常调用），不是普通限流
             biz == 200109 -> ErrorKind.PolicyBlocked
             httpCode == 401 -> ErrorKind.AuthInvalid

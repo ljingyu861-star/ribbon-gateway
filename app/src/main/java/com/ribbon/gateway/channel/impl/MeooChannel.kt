@@ -698,7 +698,8 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             val me = userMe(cookie) ?: return@withContext null
             val uid = strOf(me, "user_id", "userId", "open_id", "openId", "id")
             if (uid.isEmpty()) return@withContext null
-            val nick = strOf(me, "nick_name", "nickName", "nickname", "name", "user_name")
+            // 实测上游返回的是 username；nick_name/nickname 是旧字段名，一并兜底
+            val nick = strOf(me, "username", "nick_name", "nickName", "nickname", "name", "user_name")
                 .ifEmpty { nickname }
                 .ifEmpty { uid }
             Account(
