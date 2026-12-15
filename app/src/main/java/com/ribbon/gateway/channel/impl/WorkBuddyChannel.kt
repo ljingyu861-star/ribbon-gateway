@@ -20,6 +20,7 @@ import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.Http
 import com.ribbon.gateway.net.executeCancellable
+import kotlinx.coroutines.CancellationException
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.Dispatchers
@@ -150,8 +151,9 @@ open class WorkBuddyBase(
     /**
      * 对话请求头。
      *
-     * 官方客户端每个请求都带全套 IDE 标识与三个会话 ID，缺任何一个
-     * 上游按「请求不合法」拒绝。
+     * 实测（逐个去掉验证）：只有 Authorization 是必需的，去掉回 401；
+     * 其余 13 个头（含三个会话 ID 与全套 IDE 标识）去掉都照样 200。
+     * 仍然全带：贴近官方客户端，上游收紧校验时不会突然失效。
      */
     private fun headers(account: Account): Map<String, String> {
         val n = convSeq.incrementAndGet()
@@ -332,7 +334,9 @@ open class WorkBuddyBase(
 
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         val url = "$BASE$EP_REFRESH"
-        // 这套头缺一个就 403
+        // 实测（逐个去掉验证）：只有 X-Refresh-Token 是必需的，去掉回 400
+        // code=10001 refreshToken is empty；其余 8 个头去掉都照样 200。
+        // 仍然全带：贴近官方客户端，且上游收紧校验时不会突然失效。
         val headers = mapOf(
             "Authorization" to "Bearer " + account.accessToken,
             "X-Domain" to DOMAIN,
@@ -371,11 +375,24 @@ open class WorkBuddyBase(
             throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 accessToken")
         }
         val expMs = parseRefreshExpiry(data)
+        val newRefresh = data.optString("refreshToken").ifEmpty { account.refreshToken }
+        // refresh 票到期：响应字段优先，都没有就解 refresh_token 自己的 JWT exp。
+        // 实测 buddy 的 refresh_token 是 JWT（寿命 720h，国际版与 access 同刻到期），
+        // 解得出就用；解不出（非 JWT）退 0，沿用旧值。
+        val rtAbs = data.optLong("refreshExpiresAt", 0L)
+        val rtRel = data.optLong("refreshExpiresIn", 0L)
+        val rtExpMs = when {
+            rtAbs > 1_000_000_000_000L -> rtAbs
+            rtAbs > 0 -> rtAbs * 1000
+            rtRel > 0 -> TimeSource.millis() + rtRel * 1000
+            else -> jwtExpiresAt(newRefresh) ?: 0L
+        }
         account.copy(
             accessToken = newToken,
-            refreshToken = data.optString("refreshToken").ifEmpty { account.refreshToken },
+            refreshToken = newRefresh,
             expiresAtMs = expMs.takeIf { it > 0L }
                 ?: jwtExpiresAt(newToken) ?: account.expiresAtMs,
+            refreshExpiresAtMs = rtExpMs.takeIf { it > 0L } ?: account.refreshExpiresAtMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
         )
@@ -449,6 +466,8 @@ open class WorkBuddyBase(
                         ?.let { o.put("max_output_tokens", it) }
                     if (m.optBoolean("supportsToolCall", false)) o.put("supports_tools", true)
                     if (m.optBoolean("supportsReasoning", false)) o.put("supports_reasoning", true)
+                    // 上游 supportsImages 标图片输入能力；漏了客户端不知道哪些模型能发图
+                    if (m.optBoolean("supportsImages", false)) o.put("supports_images", true)
                     meta.putIfAbsent(id, o)
                 }
             }
@@ -634,16 +653,25 @@ open class WorkBuddyBase(
                 val active = !isExpiredStatus &&
                     !(expiredAt > 0 && TimeSource.millis() >= expiredAt) &&
                     !(deductionEnd > 0 && TimeSource.millis() >= deductionEnd)
-                val remaining = preciseNum(item, "CycleCapacityRemain")
-                sawRemaining = sawRemaining || item.has("CycleCapacityRemain")
-                val amount = preciseNum(item, "CycleCapacitySize")
+                // 周期口径优先，回退总量口径。实测有效包 CycleCapacityRemain=0 而
+                // CapacityRemain=500（周期内已用满但总量未耗），只读 Cycle 会算出 0，
+                // 界面误报「额度用尽」。
+                val cycleRemain = preciseNum(item, "CycleCapacityRemain")
+                val capRemain = preciseNum(item, "CapacityRemain")
+                val remaining = if (cycleRemain > 0) cycleRemain else capRemain
+                sawRemaining = sawRemaining ||
+                    item.has("CycleCapacityRemain") || item.has("CapacityRemain")
+                val cycleSize = preciseNum(item, "CycleCapacitySize")
+                val amount = if (cycleSize > 0) cycleSize else preciseNum(item, "CapacitySize")
                 if (active && remaining > 0) total += remaining
+                val cycleUsed = preciseNum(item, "CycleCapacityUsed")
+                val used = if (cycleUsed > 0) cycleUsed else preciseNum(item, "CapacityUsed")
                 packages.add(
                     CreditPackage(
                         name = name,
                         remaining = remaining,
                         total = amount,
-                        used = preciseNum(item, "CycleCapacityUsed"),
+                        used = used,
                         unit = "积分",
                     )
                 )
@@ -653,6 +681,46 @@ open class WorkBuddyBase(
             else Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages)
         } catch (e: Exception) {
             RLog.e("WorkBuddy", "查询积分失败", e)
+            null
+        }
+    }
+
+    /**
+     * 签到活动状态（只读）。实测响应字段：
+     * active / today_checked_in / streak_days / week_checkin_days / week_progress。
+     */
+    override suspend fun checkinStatus(account: Account):
+        com.ribbon.gateway.store.CheckinStatus? = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url(BASE + EP_CHECKIN_STATUS)
+                .headers(billingHeaders(account).toHeaders())
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            val resp = Http.client.newCall(req).execute()
+            val text = resp.body?.string().orEmpty()
+            val code = resp.code
+            resp.close()
+            if (code !in 200..299) return@withContext null
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
+            if (o.optInt("code", -1) != 0) return@withContext null
+            val d = o.optJSONObject("data") ?: return@withContext null
+            val week = d.optJSONArray("week_progress")
+            val weekDays = if (week == null) -1
+            else (0 until week.length()).count { week.optBoolean(it, false) }
+            com.ribbon.gateway.store.CheckinStatus(
+                active = d.optBoolean("active", false),
+                todayCheckedIn = d.optBoolean("today_checked_in", false),
+                streakDays = d.optInt("streak_days", 0),
+                weekCheckinDays = weekDays,
+                // 上游有活动名就用它（实测 theme_name=「Buddy加油站」），否则回落到通用文案
+                weekProgressTitle = if (week == null) "" else {
+                    d.optString("theme_name").ifEmpty { "本周签到" }
+                },
+                atMs = TimeSource.millis(),
+            )
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            RLog.e("WorkBuddy", "查询签到状态失败", e)
             null
         }
     }
@@ -757,184 +825,6 @@ open class WorkBuddyBase(
         }
     }
 
-    // ── 自动旅行 ──────────────────────────────────────────────────────
-
-    /** 旅行地点。 */
-    data class TravelLocation(
-        val id: Int,
-        val name: String,
-        val hoursMax: Int,
-        val rewardMax: Int = 0,
-    )
-
-    /** 旅行状态。arriveAt / serverNow 单位是秒。 */
-    data class TravelStatus(
-        val state: String,
-        val locationName: String,
-        val arriveAt: Long,
-        val serverNow: Long,
-        val rewardCredit: Int,
-        val letter: String,
-        val dailyLimitReached: Boolean,
-    ) {
-        /** 是否已到达可领取。 */
-        val arrived: Boolean
-            get() = state == "arrived" ||
-                (state == "traveling" && arriveAt > 0L && serverNow >= arriveAt)
-
-        /** 距到达还剩几秒。未出发时为 0。 */
-        val remainingSeconds: Long
-            get() = if (arriveAt <= 0L) 0L else (arriveAt - serverNow).coerceAtLeast(0L)
-    }
-
-    /** 领取结果。 */
-    data class TravelReward(val credit: Int, val letter: String)
-
-    /**
-     * 查询可去的地点。
-     */
-    suspend fun travelLocations(account: Account): List<TravelLocation>? =
-        withContext(Dispatchers.IO) {
-            val root = travelCall(account, "travel/config", "GET", null) ?: return@withContext null
-            val arr = root.optJSONObject("data")?.optJSONArray("locations")
-                ?: return@withContext null
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    add(
-                        TravelLocation(
-                            id = o.optInt("id"),
-                            name = o.optString("name"),
-                            hoursMax = o.optInt("duration_hours_max", 4),
-                            rewardMax = o.optInt("reward_credit_max", 0),
-                        )
-                    )
-                }
-            }
-        }
-
-    /**
-     * 查询旅行状态。
-     */
-    suspend fun travelStatus(account: Account): TravelStatus? = withContext(Dispatchers.IO) {
-        val root = travelCall(account, "travel/status", "GET", null) ?: return@withContext null
-        parseTravel(root)
-    }
-
-    /**
-     * 从响应里解析旅行状态。
-     *
-     * depart 和 status 返回的 data 结构完全一致，共用这一份解析。
-     */
-    private fun parseTravel(root: JSONObject): TravelStatus? {
-        val d = root.optJSONObject("data") ?: return null
-        val state = d.optString("state")
-        if (state.isEmpty()) return null
-        return TravelStatus(
-            state = state,
-            locationName = d.optString("location_name").ifEmpty {
-                d.optJSONObject("location")?.optString("name").orEmpty()
-            },
-            arriveAt = (d.opt("arrive_at") as? Number)?.toLong() ?: 0L,
-            serverNow = (d.opt("server_now") as? Number)?.toLong() ?: 0L,
-            rewardCredit = (d.opt("reward_credit") as? Number)?.toInt() ?: 0,
-            letter = d.optString("letter_text").ifEmpty {
-                d.optJSONObject("letter")?.optString("text").orEmpty()
-            },
-            dailyLimitReached = d.optBoolean("daily_limit_reached", false),
-        )
-    }
-
-    /**
-     * 出发去某地点。
-     *
-     * depart 的响应自带完整状态，不用再查一次。
-     */
-    suspend fun travelDepart(account: Account, locationId: Int): TravelStatus? =
-        withContext(Dispatchers.IO) {
-            val body = JSONObject().put("location_id", locationId)
-            val root = travelCall(account, "travel/depart", "POST", body)
-                ?: return@withContext null
-            val st = parseTravel(root) ?: return@withContext null
-            if (st.state !in setOf("traveling", "arrived")) return@withContext null
-            st
-        }
-
-    /**
-     * 领取旅行奖励。
-     *
-     * 未到达时直接拒绝；领取后回查状态确认变成 idle 或 traveling。
-     */
-    suspend fun travelClaim(account: Account): TravelReward? = withContext(Dispatchers.IO) {
-        val before = travelStatus(account) ?: return@withContext null
-        if (!before.arrived) return@withContext null
-        val root = travelCall(account, "travel/claim", "POST", JSONObject())
-            ?: return@withContext null
-        val d = root.optJSONObject("data") ?: return@withContext null
-        if (!d.has("reward_credit") && !d.has("credit")) return@withContext null
-        val after = travelStatus(account) ?: return@withContext null
-        if (after.state !in setOf("idle", "traveling")) return@withContext null
-        TravelReward(
-            credit = (d.opt("reward_credit") as? Number)?.toInt()
-                ?: (d.opt("credit") as? Number)?.toInt() ?: 0,
-            letter = d.optJSONObject("letter")?.optString("text").orEmpty(),
-        )
-    }
-
-    /**
-     * 旅行接口调用。返回整个响应根对象。
-     */
-    private fun travelCall(
-        account: Account,
-        path: String,
-        method: String,
-        body: JSONObject?,
-    ): JSONObject? {
-        val url = BASE + "/activity/growth/buddy/" + path
-        val builder = Request.Builder()
-            .url(url)
-            .headers(billingHeaders(account).toHeaders())
-        val req = if (method == "POST") {
-            builder.post((body ?: JSONObject()).toString().toRequestBody("application/json".toMediaType()))
-                .build()
-        } else {
-            builder.get().build()
-        }
-        return try {
-            val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
-            val code = resp.code
-            resp.close()
-            val o = runCatching { JSONObject(text) }.getOrNull()
-            if (code !in 200..299) {
-                lastTravelError = o?.optString("msg").orEmpty().ifEmpty { "HTTP " + code }
-                RLog.w("WorkBuddy", "旅行 " + path + " HTTP " + code + " " + lastTravelError)
-                return null
-            }
-            if (o == null) {
-                lastTravelError = "响应不是 JSON"
-                return null
-            }
-            if (o.optInt("code", -1) != 0) {
-                lastTravelError = o.optString("msg").orEmpty().ifEmpty {
-                    "code=" + o.optInt("code")
-                }
-                RLog.w("WorkBuddy", "旅行 " + path + " " + lastTravelError)
-                return null
-            }
-            lastTravelError = ""
-            o
-        } catch (e: Exception) {
-            lastTravelError = e.message.orEmpty()
-            RLog.e("WorkBuddy", "旅行 " + path + " 失败", e)
-            null
-        }
-    }
-
-    /** 最近一次旅行调用的失败原因。成功时为空串。 */
-    @Volatile
-    var lastTravelError: String = ""
-        private set
 }
 
 /** 国内站：copilot.tencent.com，续期寿命 28 天 TOKEN 模式。 */
@@ -952,8 +842,8 @@ object WorkBuddyChannel : WorkBuddyBase(
 /** 国际站：www.workbuddy.ai，无企业模型端点，首条必须 system，续期寿命 365 天 FIXED。 */
 object WorkBuddyIntlChannel : WorkBuddyBase(
     id = "buddy_intl",
-    displayName = "WorkBuddy 国际版",
-    vendor = "Tencent WorkBuddy",
+    displayName = "WorkBuddy",
+    vendor = "腾讯 · 国际",
     base = "https://www.workbuddy.ai",
     modelPaths = listOf("/v3/config"),
     extraModelIds = listOf(

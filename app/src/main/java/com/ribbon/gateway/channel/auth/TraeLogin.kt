@@ -231,8 +231,7 @@ object TraeLogin {
             Http.client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return CachedToken.Fail(
-                        "换取 refreshToken 失败 HTTP ${resp.code}：${text.take(120)}")
+                    return CachedToken.Fail("换取 refreshToken 失败 HTTP ${resp.code}")
                 }
                 val root = JSONObject(text)
                 val r = root.optJSONObject("Result") ?: root.optJSONObject("result")
@@ -382,7 +381,13 @@ object TraeLogin {
         }
         is CachedToken.Ok -> {
             RLog.i("TraeLogin", "TRAE 网页登录态换票成功，refreshToken 长度=${t.refreshToken.length}")
-            exchange(CallbackData(t.refreshToken, "", "", "", ""), machineId, deviceId)
+            exchange(
+                data = CallbackData(t.refreshToken, "", "", "", ""),
+                machineId = machineId,
+                deviceId = deviceId,
+                loginVia = "cookie",
+                refreshExpiresAtMs = t.expireAtMs,
+            )
         }
     }
 
@@ -393,7 +398,13 @@ object TraeLogin {
      * - `POST $OAUTH_HOST/cloudide/api/v3/trae/oauth/ExchangeToken`
      * - `POST $OAUTH_HOST/cloudide/api/v3/trae/GetUserInfo`
      */
-    fun exchange(data: CallbackData, machineId: String, deviceId: String): Account? {
+    fun exchange(
+        data: CallbackData,
+        machineId: String,
+        deviceId: String,
+        loginVia: String = "oauth",
+        refreshExpiresAtMs: Long = 0L,
+    ): Account? {
         val body1 = JSONObject()
             .put("ClientID", CLIENT_ID)
             .put("RefreshToken", data.refreshToken)
@@ -418,7 +429,7 @@ object TraeLogin {
             Http.client.newCall(req1).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    RLog.e("TraeLogin", "换取凭据失败 HTTP ${resp.code}：${text.take(120)}")
+                    RLog.e("TraeLogin", "换取凭据失败 HTTP ${resp.code}")
                     return null
                 }
                 JSONObject(text)
@@ -445,6 +456,8 @@ object TraeLogin {
         var uid = data.userId
         var nick = data.screenName
         var entId = data.tenantId
+        // GetUserInfo 的完整 Result，落 extra 用（头像/地区/注册时间等）
+        var userInfo: JSONObject? = null
         try {
             val body2 = JSONObject()
                 .put("ReqSource", "IDE")
@@ -466,7 +479,11 @@ object TraeLogin {
                     if (r != null) {
                         r.optString("UserID").takeIf { it.isNotEmpty() }?.let { uid = it }
                         r.optString("ScreenName").takeIf { it.isNotEmpty() }?.let { nick = it }
-                        r.optString("EnterpriseID").takeIf { it.isNotEmpty() }?.let { entId = it }
+                        // 实测上游字段是 TenantID；EnterpriseID 不存在，读它恒为空
+                        (r.optString("EnterpriseID").takeIf { it.isNotEmpty() }
+                            ?: r.optString("TenantID").takeIf { it.isNotEmpty() })
+                            ?.let { entId = it }
+                        userInfo = r
                     }
                 }
             }
@@ -488,13 +505,40 @@ object TraeLogin {
             accessToken = accessToken,
             refreshToken = newRefresh,
             expiresAtMs = expMs,
+            refreshExpiresAtMs = refreshExpiresAtMs,
             issuedAtMs = TimeSource.millis(),
             enterpriseId = entId,
             extra = JSONObject()
                 .put("machine_id", machineId)
                 .put("device_id", deviceId)
-                .put("login_via", "oauth"),
+                .put("login_via", loginVia)
+                .apply { putUserInfo(userInfo) },
         )
+    }
+
+    /**
+     * 把 GetUserInfo 的 Result 落进 extra。
+     *
+     * 实测返回 16 个字段：UserID / ScreenName / TenantID / AvatarUrl / Description /
+     * Gender / Region / AIRegion / RegisterTime / LastLoginTime / LastLoginType /
+     * NonPlainTextEmail / NonPlainTextMobile / MigrateToSG / AuditInfo / UtmInfo。
+     * 只留有信息量的；AuditInfo/UtmInfo 是内部审计与投放归因，不存。
+     */
+    private fun JSONObject.putUserInfo(r: JSONObject?) {
+        if (r == null) return
+        r.optString("AvatarUrl").takeIf { it.isNotEmpty() }?.let { put("avatar_url", it) }
+        r.optString("Description").takeIf { it.isNotEmpty() }?.let { put("description", it) }
+        r.optString("Gender").takeIf { it.isNotEmpty() && it != "0" }?.let { put("gender", it) }
+        r.optString("Region").takeIf { it.isNotEmpty() }?.let { put("region", it) }
+        r.optString("AIRegion").takeIf { it.isNotEmpty() }?.let { put("ai_region", it) }
+        // 上游给的是 ISO8601 带时区，原样存，界面自己格式化
+        r.optString("RegisterTime").takeIf { it.isNotEmpty() }?.let { put("register_time", it) }
+        r.optString("LastLoginTime").takeIf { it.isNotEmpty() }?.let { put("last_login_time", it) }
+        r.optString("LastLoginType").takeIf { it.isNotEmpty() }?.let { put("last_login_type", it) }
+        // 上游已脱敏（193******24），可以直接存
+        r.optString("NonPlainTextEmail").takeIf { it.isNotEmpty() }?.let { put("email_masked", it) }
+        r.optString("NonPlainTextMobile").takeIf { it.isNotEmpty() }?.let { put("mobile_masked", it) }
+        r.optString("TenantID").takeIf { it.isNotEmpty() }?.let { put("tenant_id", it) }
     }
 
     /**

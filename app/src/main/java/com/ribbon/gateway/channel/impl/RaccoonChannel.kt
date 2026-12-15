@@ -89,15 +89,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     /** 网页初始化端点：带 available_points 余额与每日积分发放弹窗。 */
     private const val EP_SETTING_INFO = "/api/web/office/v3/setting_info"
 
-    private const val EP_LOGIN_GRANT = "/api/web/desktop/v1/login/points/grant"
-
-    private const val EP_LOGIN_TASKS = "/api/web/points/v1/tasks"
-
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-    private const val MOBILE_UA = "Raccoon/1.0.35 (Android)"
 
     /** 客户端 UA（对话与登录用）。 */
     private const val CLIENT_UA = "Raccoon Work/1.0.35 (Windows)"
@@ -118,15 +112,6 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     override fun setCaptchaParam(param: String) {
         captchaParamValue = param
     }
-
-    /** 各任务的满额积分。上游不返回，用固定默认值。 */
-    private val TASK_POINTS = mapOf(
-        "register_pack" to 3000,
-        "desktop_login" to 3000,
-        "mobile_login" to 3000,
-        "active_7d" to 1000,
-        "first_payment" to 2000,
-    )
 
     /** 对话请求头。 */
     private fun headers(account: Account): Map<String, String> = mapOf(
@@ -151,131 +136,18 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     /**
      * 网页接口请求头。
      *
-     * 任务与领取接口要带 Cookie，refreshToken 字段存的就是整串 cookie。
+     * 网页接口要带 Cookie，refreshToken 字段存的就是整串 cookie。
      */
-    private fun webHeaders(account: Account, platform: String = "desktop"): Map<String, String> {
-        val mobile = platform == "mobile"
-        return buildMap {
-            put("Accept", "application/json")
-            put("Authorization", "Bearer " + account.accessToken)
-            val cookie = account.refreshToken.ifEmpty { account.accessToken }
-            if (cookie.isNotEmpty()) put("Cookie", cookie)
-            put("X-Client-Platform", if (mobile) "mobile-android" else "pc-web")
-            put("User-Agent", if (mobile) MOBILE_UA else DESKTOP_UA)
-            put("Origin", BASE)
-            put("Referer", BASE + "/")
-        }
+    private fun webHeaders(account: Account): Map<String, String> = buildMap {
+        put("Accept", "application/json")
+        put("Authorization", "Bearer " + account.accessToken)
+        val cookie = account.refreshToken.ifEmpty { account.accessToken }
+        if (cookie.isNotEmpty()) put("Cookie", cookie)
+        put("X-Client-Platform", "pc-web")
+        put("User-Agent", DESKTOP_UA)
+        put("Origin", BASE)
+        put("Referer", BASE + "/")
     }
-
-    /** 新用户任务，领取资格以响应里的 claimable 为准。 */
-    data class LoginTask(
-        val key: String,
-        val status: String,
-        val points: Int,
-        val claimable: Boolean,
-    ) {
-        /** 是否已领取。 */
-        val claimed: Boolean get() = status.equals("completed", ignoreCase = true) ||
-            status.equals("claimed", ignoreCase = true)
-    }
-
-    /**
-     * 查询新用户任务状态。
-     *
-     * 响应：`{data:{new_user_task_states:[{key,status,claimable}],invite:{...}}}`
-     */
-    suspend fun fetchLoginTasks(account: Account): List<LoginTask>? =
-        withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url(BASE + EP_LOGIN_TASKS)
-                .headers(webHeaders(account).toHeaders())
-                .get()
-                .build()
-            try {
-                val resp = Http.client.newCall(req).executeCancellable()
-                val text = resp.readTextCancellable()
-                val code = resp.code
-                if (code !in 200..299) {
-                    lastTaskError = "HTTP " + code
-                    return@withContext null
-                }
-                val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-                if (o.optInt("code", -1) != 0) {
-                    lastTaskError = o.optString("message").ifEmpty { "业务码 " + o.optInt("code") }
-                    return@withContext null
-                }
-                val arr = o.optJSONObject("data")?.optJSONArray("new_user_task_states")
-                    ?: return@withContext null
-                lastTaskError = ""
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val t = arr.optJSONObject(i) ?: continue
-                        val key = t.optString("key")
-                        if (key.isEmpty()) continue
-                        add(LoginTask(
-                            key = key,
-                            status = t.optString("status", "unknown"),
-                            points = TASK_POINTS[key] ?: 0,
-                            claimable = t.optBoolean("claimable", false),
-                        ))
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastTaskError = e.message.orEmpty()
-                RLog.e("Raccoon", "查询登录任务失败", e)
-                null
-            }
-        }
-
-    /** 最近一次任务调用的失败原因。 */
-    @Volatile
-    var lastTaskError: String = ""
-        private set
-
-    /**
-     * 领取指定平台的登录奖励。
-     *
-     * desktop 和 mobile 是两个独立奖励，各能领一次。
-     * `granted:false` 表示本次没有发放，不能作为成功结果。
-     */
-    suspend fun claimLoginReward(account: Account, platform: String): CheckinResult =
-        withContext(Dispatchers.IO) {
-            val mobile = platform == "mobile"
-            val url = BASE + "/api/web/" + platform + "/v1/login/points/grant"
-            val req = Request.Builder()
-                .url(url)
-                .headers(webHeaders(account, platform).toHeaders())
-                .post(ByteArray(0).toRequestBody("application/json".toMediaType()))
-                .build()
-            try {
-                val resp = Http.client.newCall(req).executeCancellable()
-                val text = resp.readTextCancellable()
-                val code = resp.code
-                if (code !in 200..299) {
-                    return@withContext CheckinResult.Failed("领取失败 HTTP " + code)
-                }
-                val o = runCatching { JSONObject(text) }.getOrNull()
-                    ?: return@withContext CheckinResult.Failed("响应非 JSON")
-                if (o.optInt("code", -1) != 0) {
-                    return@withContext CheckinResult.Failed(
-                        o.optString("message").ifEmpty { "业务码 " + o.optInt("code") }
-                    )
-                }
-                val data = o.optJSONObject("data")
-                if (data?.optBoolean("granted", false) != true) {
-                    return@withContext CheckinResult.Failed("上游未发放奖励")
-                }
-                val points = data.optJSONObject("popup")?.optDouble("points", 0.0) ?: 0.0
-                CheckinResult.Claimed(credit = points, unit = "积分")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                RLog.e("Raccoon", "领取登录奖励失败", e)
-                CheckinResult.Failed(e.message ?: "未知错误")
-            }
-        }
 
     /** 手机号 AES-128-CFB 加密，输出 base64(iv + 密文)。 */
     private fun encryptPhone(phone: String): String {
@@ -373,8 +245,11 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val rt = d.optString("refresh_token")
             .ifEmpty { d.optString("refreshToken") }
             .ifEmpty { cookies.joinToString("; ") }
+        // 实测登录响应不带 user_id / user.id，uid 要从 access_token 的 sub 取
+        // （形如 pu-01a13652-…）；读不到才退回手机号哈希。
         val uid = d.optString("user_id")
             .ifEmpty { d.optJSONObject("user")?.optString("id").orEmpty() }
+            .ifEmpty { jwtSub(at) }
             .ifEmpty {
                 "phone-" + java.security.MessageDigest.getInstance("SHA-256")
                     .digest(phone.toByteArray(Charsets.UTF_8))
@@ -447,7 +322,8 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         return when {
             httpCode == 402 || biz == 402 -> ErrorKind.Quota
             biz == 200003 -> ErrorKind.AuthInvalid
-            biz == 200108 -> ErrorKind.RateLimited
+            // 200108 与 200103 都是限流；200103 是实测拿到的 limiter_request_error
+            biz == 200108 || biz == 200103 -> ErrorKind.RateLimited
             // 200109 风控封禁（非官方客户端/异常调用），不是普通限流
             biz == 200109 -> ErrorKind.PolicyBlocked
             httpCode == 401 -> ErrorKind.AuthInvalid
@@ -542,6 +418,16 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                                 ?.let { o.put("max_input_tokens", it) }
                             p.optInt("max_tokens", 0).takeIf { it > 0 }
                                 ?.let { o.put("max_output_tokens", it) }
+                        }
+                        // 上游用 tags 里的 vision 标视觉能力；漏了客户端不知道能发图
+                        val tags = m.optJSONArray("tags")
+                        if (tags != null) {
+                            for (k in 0 until tags.length()) {
+                                if (tags.optString(k).equals("vision", ignoreCase = true)) {
+                                    o.put("supports_images", true)
+                                    break
+                                }
+                            }
                         }
                         meta.add(o)
                     }
@@ -642,6 +528,11 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
             } ?: account.refreshToken,
             expiresAtMs = jwtExp(newAccess).takeIf { it > 0 } ?: account.expiresAtMs,
+            // 实测 access 与 refresh 两个 token 的 exp 相同，续期后一并更新；
+            // 只更新 access 会让 refresh_expires_at 一直是旧值（数据失真，不影响续期判定）。
+            refreshExpiresAtMs = account.refreshToken
+                .let { cookieValue(it, "raccoon_refresh_token").ifEmpty { newAccess } }
+                .let { jwtExp(it) }.takeIf { it > 0 } ?: account.refreshExpiresAtMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
         )
@@ -764,13 +655,6 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         RLog.w("Raccoon", "积分查询失败 $n 次（最近原因：$reason）")
     }
 
-    /**
-     * 桌面端登录奖励（每账号一次）。
-     *
-     * 端点：POST /api/web/desktop/v1/login/points/grant
-     * 响应：`{data:{granted:true, popup:{points:N}}}`
-     * granted != true 表示本次未发放，由调用方刷新任务状态核对。
-     */
     /**
      * 每日积分：GET office/v3/setting_info 触发网页登录初始化并发放，
      * 从 point_grant_popups 取 source=daily 的到账积分。

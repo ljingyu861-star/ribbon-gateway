@@ -2,8 +2,6 @@ package com.ribbon.gateway.ui.screen.logs
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.getValue
@@ -35,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ribbon.gateway.data.DayStats
 import com.ribbon.gateway.ui.core.components.WbCard
+import com.ribbon.gateway.ui.core.wbJellyClickable
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -199,10 +198,7 @@ private fun RangeBar(tokens: LogTokens, range: Int, onRange: (Int) -> Unit) {
                     Modifier
                         .weight(1f)
                         .heightIn(min = pillH)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { onRange(v) },
+                        .wbJellyClickable { onRange(v) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -674,5 +670,5 @@ private fun rangeLabel(range: Int): String = if (range <= 1) "今天" else "近 
 
 private fun channelName(id: String): String {
     if (id == "-" || id.isEmpty()) return "未标注"
-    return com.ribbon.gateway.channel.ChannelRegistry.byId(id)?.displayName ?: id
+    return com.ribbon.gateway.channel.ChannelRegistry.labelOf(id)
 }

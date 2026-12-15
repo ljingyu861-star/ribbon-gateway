@@ -1,8 +1,6 @@
 package com.ribbon.gateway.ui.screen.channels
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +48,7 @@ import com.ribbon.gateway.data.RoutingGroups
 import com.ribbon.gateway.ui.core.WbGlassScrollEffects
 import com.ribbon.gateway.ui.core.WbPage
 import com.ribbon.gateway.ui.core.WbTheme
+import com.ribbon.gateway.ui.core.wbJellyClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -353,12 +352,9 @@ private fun GroupDetailScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            // 热区≥44dp：heightIn 在 clickable 之前。
+                            // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
                             .heightIn(min = WbTheme.dimens.touchMin)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { strategyExpanded = true },
+                            .wbJellyClickable { strategyExpanded = true },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
@@ -537,12 +533,9 @@ private fun GroupDetailScreen(
                         .padding(vertical = WbTheme.dimens.xxs)
                         .clip(RoundedCornerShape(WbTheme.dimens.radiusCard))
                         .background(if (selected) softAccent(0.12f) else Color.Transparent)
-                        // 热区≥44dp：heightIn 在 clickable 之前。
+                        // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
                         .heightIn(min = WbTheme.dimens.touchMin)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
+                        .wbJellyClickable {
                             val target = member
                             // 三条路径要分开，原写法把 onChanged 放在 if 之外，
                             // 导致 target == null（根本没保存）与保存失败都刷 UI：
@@ -647,12 +640,9 @@ private fun StrategyOption(
             .padding(vertical = WbTheme.dimens.xxs)
             .clip(RoundedCornerShape(WbTheme.dimens.radiusCard))
             .background(if (selected) softAccent(0.12f) else Color.Transparent)
-            // 热区≥44dp：heightIn 在 clickable 之前。
+            // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
             .heightIn(min = WbTheme.dimens.touchMin)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onClick() }
+            .wbJellyClickable { onClick() }
             .padding(horizontal = WbTheme.dimens.sm, vertical = WbTheme.dimens.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -704,7 +694,7 @@ private fun MemberCard(
     onPickOutput: () -> Unit,
     onWeightChange: (Int) -> Unit,
 ) {
-    val chName = ChannelRegistry.byId(member.provider)?.displayName ?: member.provider
+    val chName = ChannelRegistry.labelOf(member.provider)
     val entry = ModelCatalog.entryOf(member.provider, member.model)
     val displayName = entry?.name?.takeIf { it.isNotBlank() } ?: member.model
     val modelCtx = entry?.maxInputTokens ?: 0
@@ -724,12 +714,9 @@ private fun MemberCard(
             Column(
                 Modifier
                     .weight(1f)
-                    // 热区≥44dp：heightIn 在 clickable 之前。
+                    // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
                     .heightIn(min = WbTheme.dimens.touchMin)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { onToggleExpand() },
+                    .wbJellyClickable { onToggleExpand() },
             ) {
                 // 模型名允许折行：maxLines=2，窄屏放不下时折行；超长再 Ellipsis
                 ChText(
@@ -1008,25 +995,21 @@ private fun AddMembersDialog(
         WbGlassScrollEffects(scrolling = pickerState.isScrollInProgress) {
         LazyColumn(Modifier.fillMaxWidth().height(360.dp), state = pickerState) {
             channels.forEach { entryOfChannel ->
-                val chName = entryOfChannel.first
+                val provider = entryOfChannel.first
                 val models = entryOfChannel.second
-                val provider = providerOf(chName)
-                val isOpen = expandedChannel == chName
+                val isOpen = expandedChannel == provider
                 item(key = "channel:$provider") {
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .heightIn(min = WbTheme.dimens.touchMin)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { expandedChannel = if (isOpen) null else chName }
+                            .wbJellyClickable { expandedChannel = if (isOpen) null else provider }
                             .padding(vertical = WbTheme.dimens.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         ChChevron(modifier = Modifier.width(WbTheme.dimens.lg), down = isOpen)
                         ChText(
-                            text = chName + " · " + models.size + " 个模型",
+                            text = ChannelRegistry.labelOf(provider) + " · " + models.size + " 个模型",
                             modifier = Modifier.weight(1f),
                             style = WbTheme.type.caption,
                             color = WbTheme.colors.textSecondary,
@@ -1070,7 +1053,9 @@ private fun AddMembersDialog(
                         Spacer(Modifier.height(WbTheme.dimens.md))
                         ChText(
                             text = "以下渠道没读到模型：" +
-                                    failures.joinToString("；") { it.first + " " + it.second } +
+                                    failures.joinToString("；") {
+                                        ChannelRegistry.labelOf(it.first) + " " + it.second
+                                    } +
                                     "\n\n可先在「渠道」页点「刷新」确认账号可用，再回来重试；" +
                                     "凭据失效的号需要重新登录。",
                             style = WbTheme.type.micro,
@@ -1084,9 +1069,6 @@ private fun AddMembersDialog(
         }
     }
 }
-
-private fun providerOf(displayName: String): String =
-    ChannelRegistry.all().firstOrNull { it.displayName == displayName }?.id ?: displayName
 
 @Composable
 private fun ModelPickRow(
@@ -1103,12 +1085,9 @@ private fun ModelPickRow(
             .padding(vertical = WbTheme.dimens.xxs)
             .clip(RoundedCornerShape(WbTheme.dimens.radiusCard))
             .background(if (chosen) softAccent(0.12f) else Color.Transparent)
-            // 热区≥44dp：heightIn 在 clickable 之前。
+            // 热区≥44dp：heightIn 在 wbJellyClickable 之前。
             .heightIn(min = WbTheme.dimens.touchMin)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onClick() }
+            .wbJellyClickable { onClick() }
             .padding(horizontal = WbTheme.dimens.xs, vertical = WbTheme.dimens.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1195,7 +1174,8 @@ private suspend fun loadOneChannel(
     var badName: String? = null
     var badReason: String? = null
     run {
-            val chName = ChannelRegistry.byId(provider)?.displayName ?: provider
+            // key 用渠道 id：displayName 可能同名（同产品多区服），用名字做 key 会撞车
+            val chName = provider
             val ch = ChannelRegistry.byId(provider)
             val models = LinkedHashMap<String, ModelCatalog.Entry>()
             var fail: String? = null

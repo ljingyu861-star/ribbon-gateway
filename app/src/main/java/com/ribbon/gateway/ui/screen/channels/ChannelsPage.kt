@@ -88,7 +88,6 @@ class ChannelsPage(
         var openAccount by remember { mutableStateOf<String?>(null) }
         var openRouting by remember { mutableStateOf(false) }
         var openRenewalLog by remember { mutableStateOf<String?>(null) }
-        var openAutomation by remember { mutableStateOf<String?>(null) }
         val routingPage = remember { RoutingGroupsPage() }
         val rev = revision
 
@@ -104,12 +103,11 @@ class ChannelsPage(
 
         BackHandler(
             enabled = openAccount != null || openChannel != null || openRouting ||
-                openRenewalLog != null || openAutomation != null,
+                openRenewalLog != null,
         ) {
             when {
                 openAccount != null -> openAccount = null
                 openRenewalLog != null -> openRenewalLog = null
-                openAutomation != null -> openAutomation = null
                 openChannel != null -> openChannel = null
                 else -> {
                     openRouting = false
@@ -123,7 +121,6 @@ class ChannelsPage(
         val pageKey = when {
             openAccount != null -> "account:" + openAccount!!
             openRenewalLog != null -> "renewal:" + openRenewalLog
-            openAutomation != null -> "automation:" + openAutomation
             openChannel != null -> "detail:" + openChannel
             openRouting -> "routing"
             else -> "list"
@@ -145,13 +142,6 @@ class ChannelsPage(
                 onBack = { openRenewalLog = null },
             )
 
-            // 活动页从渠道详情打开，必须先于 detail 分支判断，否则永远进不去
-            openAutomation != null -> AutomationPage(
-                channelId = openAutomation!!,
-                accounts = store.byProvider(openAutomation!!),
-                onBack = { openAutomation = null },
-            )
-
             openChannel != null -> ChannelDetailScreen(
                 store = store,
                 channelId = openChannel!!,
@@ -160,11 +150,6 @@ class ChannelsPage(
                 onBack = { openChannel = null },
                 // 详情页所在渠道即 provider，拼成复合键再打开账号
                 onOpenAccount = { uid -> openAccount = openChannel!! + "/" + uid },
-                onOpenAutomation = { openAutomation = it },
-                onOpenLoginTasks = { openAutomation = "raccoon" },
-                onOpenLoomyRedeem = { openAutomation = "loomy" },
-                onOpenXfyunTasks = { openAutomation = "xfyun" },
-                onOpenAutoClawTasks = { openAutomation = "autoclaw-cn" },
             )
 
             openRouting -> routingPage.Content()
@@ -249,7 +234,7 @@ private fun ChannelListScreen(
             r.error
         } else {
             val chText = r.channels.entries.joinToString("\n") { e ->
-                "  " + (ChannelRegistry.byId(e.key)?.displayName ?: e.key) + "：" + e.value + " 个"
+                "  " + ChannelRegistry.labelOf(e.key) + "：" + e.value + " 个"
             }
             "解析 " + r.total + " 个\n新增 " + r.added + " 个" +
                     (if (r.updated > 0) "\n更新凭据 " + r.updated + " 个" else "") +
@@ -510,11 +495,6 @@ private fun ChannelDetailScreen(
     active: Boolean,
     onBack: () -> Unit,
     onOpenAccount: (String) -> Unit,
-    onOpenAutomation: (String) -> Unit,
-    onOpenLoginTasks: () -> Unit = {},
-    onOpenLoomyRedeem: () -> Unit = {},
-    onOpenXfyunTasks: () -> Unit = {},
-    onOpenAutoClawTasks: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val now = rememberNow(active = active)
@@ -791,47 +771,6 @@ private fun ChannelDetailScreen(
                     com.ribbon.gateway.ui.core.components.WbRefreshProgress(
                         done = creditsProgress.first,
                         total = creditsProgress.second,
-                    )
-                }
-            }
-        }
-
-        // 活动任务入口的准入。
-        //
-        // 主路径看能力标记 supportsActivityAutomation；
-        // 以下 id 字面量必须保留，删了它们的入口直接消失：
-        // 这些渠道的 supportsActivityAutomation 为 false，标记指不到它们。
-        // 它们各有专用任务页，下面 when 里也有对应分支把它们导向专用页。
-        if (channelId == "raccoon" || channel?.supportsActivityAutomation == true ||
-            channelId == "autoclaw-cn" || channelId == "loomy" || channelId == "xfyun" ||
-            channelId == "buddy") {
-            item(key = "activity-tasks-entry") {
-                ChCard(onClick = {
-                    when (channelId) {
-                        "raccoon" -> onOpenLoginTasks()
-                        "loomy" -> onOpenLoomyRedeem()
-                        "xfyun" -> onOpenXfyunTasks()
-                        "autoclaw-cn" -> onOpenAutoClawTasks()
-                        else -> onOpenAutomation(channelId)
-                    }
-                }) {
-                    ChRow(
-                        title = when (channelId) {
-                            "raccoon" -> "登录任务"
-                            "loomy" -> "积分与邀请"
-                            "xfyun" -> "一次性奖励"
-                            "autoclaw-cn" -> "一次性任务"
-                            else -> "活动任务"
-                        },
-                        subtitle = when (channelId) {
-                            "raccoon" -> "桌面端、移动端一次性登录奖励"
-                            "loomy" -> "兑换码充值、邀请码绑定与新手任务"
-                            "xfyun" -> "客户端下载奖励，每个号只能领一次"
-                            "autoclaw-cn" -> "下载客户端、新手任务等，每个号只能领一次"
-                            "buddy" -> "伙伴旅行与奖励领取"
-                            else -> "成长计划任务自动完成"
-                        },
-                        trailing = { ChChevron() },
                     )
                 }
             }

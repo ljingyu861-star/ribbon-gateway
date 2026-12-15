@@ -14,8 +14,9 @@ import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
-import com.ribbon.gateway.channel.auth.LoomyLogin
-import com.ribbon.gateway.channel.auth.SmsProtocol
+import com.ribbon.gateway.channel.auth.LoomyDesktopLogin
+import com.ribbon.gateway.channel.auth.OAuthProtocol
+import com.ribbon.gateway.channel.auth.OAuthStart
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.Http
@@ -32,13 +33,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Loomy（科大讯飞星火）：对话走 loomyad.xunfei.cn，账号走 account.xfinfr.com。
  * 业务码 "000000" 为成功；鉴权用 Authorization Bearer + token 双头；模型名带倍率需拆分。
  */
-object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, SmsProtocol {
+object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, OAuthProtocol {
 
     override val capabilities = ChannelCapabilities(
         // 每日额度手动初始化（points/first-login），幂等：已领返回 alreadyProcessed
@@ -58,13 +58,22 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     override val displayName = "Loomy"
     override val vendor = "讯飞 · 免费积分"
     override val brandColor = 0xFF2F6BFF
-    override val loginKind = Channel.LoginKind.SMS
+    override val loginKind = Channel.LoginKind.OAUTH
 
     /** 主域名（含 /api/v1 前缀）。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
 
-    /** 会话校验端点：确认 session 在上游仍然有效。 */
+    /** 会话校验端点：确认 session 在上游仍然有效（客户端 workspace 协议）。 */
     private const val SESSION_CHECK_URL = "https://loomy.xunfei.cn/api/workspace/auth/me"
+
+    /** 客户端身份头与取值：官方桌面端 2.0.2 的标识。 */
+    private const val H_CLIENT = "X-Loomy-Client"
+    private const val CLIENT_MARK = "loomy-desktop/2.0.2"
+    private const val CLIENT_UA = "Loomy/2.0.2 (Macintosh; Intel Mac OS X 10_15_7)"
+
+    /** complete 阶段没拿到回调时的轮询窗口与间隔。 */
+    private const val POLL_WINDOW_MS = 30_000L
+    private const val POLL_INTERVAL_MS = 3_000L
 
     /** 会话校验通过后本地到期时间顺延的时长。 */
     private const val SESSION_EXTEND_MS = 30 * 24 * 3600_000L
@@ -81,23 +90,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     private const val EP_MODELS = "/models"
 
-    /** 新手任务列表路径。 */
-    private const val EP_TASKS = "/onboarding/tasks"
-
     /** 每日额度初始化（签到语义），POST body {}。 */
     private const val EP_FIRST_LOGIN = "/points/first-login"
-
-    /** 新手任务完成上报路径。 */
-    private const val EP_TASK_COMPLETE = "/onboarding/tasks/complete"
-
-    /** 邀请码绑定状态/绑定路径。 */
-    private const val EP_ACTIVATION = "/points/activation"
-
-    /** 积分流水查询（含余额字段）。 */
-    private const val EP_POINTS_RECORDS = "/points/records?pageNo=1&pageSize=1&recordType=all"
-
-    /** 我的邀请码列表路径。 */
-    private const val EP_INVITATION_CODES = "/invitation-codes"
 
     /** 客户端 UA。 */
     private const val UA = "Loomy|Desktop|Electron|macOS"
@@ -377,7 +371,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         }
     }
 
-    // ── 积分与邀请 ────────────────────────────────────────────────────
+    // ── 业务接口请求头 ────────────────────────────────────────────────
 
     /** 业务接口请求头：Accept + token + UA。 */
     private fun bizHeaders(account: Account): Map<String, String> = mapOf(
@@ -390,27 +384,6 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     private fun bizPostHeaders(account: Account): Map<String, String> =
         bizHeaders(account) + mapOf("Content-Type" to "application/json")
 
-    /** GET 业务接口，返回 data 对象；HTTP/业务码失败返回 null。 */
-    private fun bizGet(account: Account, path: String): JSONObject? {
-        return try {
-            val req = Request.Builder()
-                .url(BASE + path)
-                .headers(bizHeaders(account).toHeaders())
-                .get()
-                .build()
-            Http.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
-                    ?: return null
-                if (root.optString("code") != OK_CODE) return null
-                root.optJSONObject("data")
-            }
-        } catch (e: Exception) {
-            RLog.w("Loomy", "业务查询失败 $path: ${e.javaClass.simpleName}")
-            null
-        }
-    }
-
     /** 数字或数字字符串转 Double，非数字返回 null。 */
     private fun numOrNull(v: Any?): Double? = when (v) {
         is Number -> v.toDouble().takeIf { it.isFinite() }
@@ -418,270 +391,76 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         else -> null
     }
 
-    /** 新手任务 key → 中文名。 */
-    private val TASK_DEFS = listOf(
-        "first_message" to "首次对话",
-        "pick_skill" to "选择技能",
-        "generate_ppt" to "生成 PPT",
-        "set_schedule" to "设置日程",
-        "install_skill" to "安装技能",
-        "configure_remote" to "配置远程",
-        "create_soul" to "创建人格",
-        "share_soul" to "分享人格",
-    )
+    // ── 客户端 OAuth 登录（loomy.xunfei.cn /api/auth/desktop）────────────
 
-    /** 新手任务状态：key → (中文名, 是否完成)。 */
-    data class TaskState(
-        val done: LinkedHashMap<String, Pair<String, Boolean>>,
-        val earned: Double,
-        val total: Double,
-    ) {
-        val doneCount: Int get() = done.count { it.value.second }
-        val allDone: Boolean get() = done.isNotEmpty() && done.all { it.value.second }
+    /** 本次登录的 PKCE 上下文；[OAuthProtocol] 整个渠道共用一个实例。 */
+    private var pending: LoomyDesktopLogin.StartResult.Ok? = null
+
+    /**
+     * 打开授权页。
+     *
+     * 上游跳自定义协议 `loomy-desktop://auth/callback`，WebView 拦到后交给
+     * [complete]；用户在授权页关掉时传空串，这里按「等待」处理再轮询几次。
+     */
+    override suspend fun start(): OAuthStart = withContext(Dispatchers.IO) {
+        val r = LoomyDesktopLogin.start()
+        if (r is LoomyDesktopLogin.StartResult.Fail) error(r.message)
+        val ok = r as LoomyDesktopLogin.StartResult.Ok
+        pending = ok
+        OAuthStart(
+            authUrl = ok.authUrl,
+            // 自定义协议回调：WebView 按 scheme 拦，不走本机端口
+            callbackPrefix = "",
+            waitForCallback = true,
+            expectState = ok.state,
+        )
     }
 
-    /** 拉取新手任务列表。 */
-    suspend fun fetchTasks(account: Account): TaskState? = withContext(Dispatchers.IO) {
-        try {
-            val req = Request.Builder()
-                .url(BASE + EP_TASKS)
-                .headers(bizHeaders(account).toHeaders())
-                .get()
-                .build()
-            Http.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    lastTaskError = "任务列表 HTTP ${resp.code}"
-                    return@withContext null
-                }
-                val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
-                if (root == null) {
-                    lastTaskError = "响应不是 JSON"
-                    return@withContext null
-                }
-                if (root.optString("code") != OK_CODE) {
-                    lastTaskError = root.optString("desc").ifEmpty { "code=${root.optString("code")}" }
-                    return@withContext null
-                }
-                val d = root.optJSONObject("data") ?: return@withContext null
-                val bag = d.optJSONObject("tasks") ?: return@withContext null
-                val done = LinkedHashMap<String, Pair<String, Boolean>>()
-                for ((key, label) in TASK_DEFS) {
-                    done[key] = label to bag.optBoolean(key, false)
-                }
-                val keys = bag.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    if (TASK_DEFS.any { it.first == k }) continue
-                    done[k] = k to bag.optBoolean(k, false)
-                }
-                lastTaskError = ""
-                TaskState(
-                    done = done,
-                    earned = numOrNull(d.opt("earned")) ?: 0.0,
-                    total = numOrNull(d.opt("total")) ?: 0.0,
-                )
+    /** 用回调 URL 换账号；没回调时轮询 token 端点等用户完成授权。 */
+    override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
+        val p = pending ?: return@withContext null
+        val url = payload.orEmpty()
+        val code = LoomyDesktopLogin.codeOf(url)
+        // 回调里的 state 对不上就丢弃，防止串号
+        val state = LoomyDesktopLogin.stateOf(url)
+        if (code.isNotEmpty() && state.isNotEmpty() && state != p.state) {
+            RLog.w("Loomy", "回调 state 不匹配，忽略本次授权")
+            return@withContext null
+        }
+        var result = LoomyDesktopLogin.exchange(p.requestId, code, p.codeVerifier)
+        // 没拿到 code（用户关掉授权页）时轮询几次：上游可能已完成授权
+        if (result is LoomyDesktopLogin.ExchangeResult.Pending) {
+            val deadline = TimeSource.millis() + POLL_WINDOW_MS
+            while (result is LoomyDesktopLogin.ExchangeResult.Pending &&
+                TimeSource.millis() < deadline
+            ) {
+                kotlinx.coroutines.delay(POLL_INTERVAL_MS)
+                result = LoomyDesktopLogin.exchange(p.requestId, "", p.codeVerifier)
             }
-        } catch (e: Exception) {
-            lastTaskError = "${e.javaClass.simpleName}: ${e.message.orEmpty()}"
-            null
+        }
+        pending = null
+        when (result) {
+            is LoomyDesktopLogin.ExchangeResult.Ok -> {
+                LoomyDesktopLogin.confirmInstalled(
+                    p.requestId, p.codeVerifier, result.completionToken)
+                val info = LoomyDesktopLogin.userInfo(result.session)
+                LoomyDesktopLogin.build(result.session, info)
+            }
+            is LoomyDesktopLogin.ExchangeResult.Pending -> null
+            is LoomyDesktopLogin.ExchangeResult.Fail -> error(result.message)
         }
     }
 
-    /** 最近一次任务调用的失败原因。成功时为空串。 */
-    @Volatile
-    var lastTaskError: String = ""
-        private set
-
-    /** 完成单个新手任务。 */
-    suspend fun completeTask(account: Account, key: String): CheckinResult? =
-        withContext(Dispatchers.IO) {
-            try {
-                val body = JSONObject().put("key", key).toString()
-                val req = Request.Builder()
-                    .url(BASE + EP_TASK_COMPLETE)
-                    .headers(bizPostHeaders(account).toHeaders())
-                    .post(body.toRequestBody("application/json".toMediaType()))
-                    .build()
-                Http.client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        return@withContext CheckinResult.Failed("HTTP ${resp.code}")
-                    }
-                    val root = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
-                        ?: return@withContext CheckinResult.Failed("响应不是 JSON")
-                    if (root.optString("code") != OK_CODE) {
-                        return@withContext CheckinResult.Failed(
-                            root.optString("desc").ifEmpty { "code=${root.optString("code")}" })
-                    }
-                    val d = root.optJSONObject("data") ?: return@withContext null
-                    if (d.optBoolean("alreadyCompleted", false)) {
-                        return@withContext CheckinResult.AlreadyClaimed
-                    }
-                    val points = numOrNull(d.opt("points")) ?: numOrNull(d.opt("reward")) ?: 0.0
-                    CheckinResult.Claimed(points, "积分")
-                }
-            } catch (e: Exception) {
-                CheckinResult.Failed("${e.javaClass.simpleName}: ${e.message.orEmpty()}")
-            }
-        }
-
-    /** 一键补齐未完成的新手任务，返回结果摘要。 */
-    suspend fun completeAllTasks(account: Account): String {
-        val st = fetchTasks(account) ?: return "读不到任务列表：" + lastTaskError
-        if (st.allDone) {
-            return "新手任务已全部完成（${st.earned.toInt()}/${st.total.toInt()}）"
-        }
-        var claimed = 0
-        var failed = 0
-        for (key in TASK_DEFS.map { it.first }) {
-            if (st.done[key]?.second == true) continue
-            when (completeTask(account, key)) {
-                is CheckinResult.Claimed -> claimed++
-                is CheckinResult.AlreadyClaimed -> { }
-                else -> failed++
-            }
-        }
-        val after = fetchTasks(account)
-        val doneCount = after?.doneCount ?: st.doneCount
-        val totalCount = (after?.done ?: st.done).size.coerceAtLeast(TASK_DEFS.size)
-        return "任务完成 $doneCount/$totalCount，本轮领取 $claimed，失败 $failed"
-    }
-
-    /** 每账号邀请码绑定互斥锁：同号并发不重复绑定。 */
-    private val inviteLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
-
-    /** 邀请码绑定状态（activated / appliedInvitationCode）。 */
-    suspend fun activationStatus(account: Account): JSONObject? = withContext(Dispatchers.IO) {
-        bizGet(account, EP_ACTIVATION)
-    }
-
-    /** 绑定结果。 */
-    data class ActivationOutcome(
-        val ok: Boolean,
-        val alreadyActivated: Boolean,
-        val balance: Int,
-        val appliedCode: String,
-        val message: String,
-    )
-
-    /** 绑定邀请码。每账号只能绑一个；已激活时不再 POST。 */
-    suspend fun activateWithCode(account: Account, code: String): ActivationOutcome =
-        withContext(Dispatchers.IO) {
-            val clean = code.trim().uppercase()
-            if (clean.isEmpty()) return@withContext ActivationOutcome(false, false, 0, "", "邀请码为空")
-            val lock = inviteLocks.computeIfAbsent(account.uid) { kotlinx.coroutines.sync.Mutex() }
-            lock.lock()
-            try {
-                val latest = com.ribbon.gateway.ui.adapter.UiBridge.pool.get(id, account.uid) ?: account
-                // 锁内先查激活状态：已绑定则直接返回，不重复 POST
-                activationStatus(latest)?.let { st ->
-                    val d = st.optJSONObject("data") ?: st
-                    val already = d.optBoolean("alreadyActivated", false)
-                    val applied = d.optString("appliedInvitationCode")
-                    if (already || applied.isNotEmpty()) {
-                        return@withContext ActivationOutcome(
-                            ok = true,
-                            alreadyActivated = true,
-                            balance = numOrNull(d.opt("currentBalance"))?.toInt() ?: 0,
-                            appliedCode = applied,
-                            message = "该账号已绑定过邀请码",
-                        )
-                    }
-                }
-                val body = JSONObject().put("inviteCode", clean).toString()
-                val req = Request.Builder()
-                    .url(BASE + EP_ACTIVATION)
-                    .headers(bizPostHeaders(latest).toHeaders())
-                    .post(body.toRequestBody("application/json".toMediaType()))
-                    .build()
-                Http.client.newCall(req).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return@withContext ActivationOutcome(false, false, 0, "", "HTTP ${resp.code}")
-                    }
-                    val root = runCatching { JSONObject(text) }.getOrNull()
-                        ?: return@withContext ActivationOutcome(false, false, 0, "", "响应不是 JSON")
-                    if (root.optString("code") != OK_CODE) {
-                        return@withContext ActivationOutcome(false, false, 0, "",
-                            root.optString("desc").ifEmpty { "code=${root.optString("code")}" })
-                    }
-                    val d = root.optJSONObject("data")
-                        ?: return@withContext ActivationOutcome(false, false, 0, "", "响应缺少 data 字段")
-                    val hasRequiredFields =
-                        d.has("alreadyActivated") || d.has("appliedInvitationCode")
-                    if (!hasRequiredFields) {
-                        return@withContext ActivationOutcome(false, false, 0, "", "响应 data 缺少必要字段")
-                    }
-                    val already = d.optBoolean("alreadyActivated", false)
-                    ActivationOutcome(
-                        ok = true,
-                        alreadyActivated = already,
-                        balance = numOrNull(d.opt("currentBalance"))?.toInt() ?: 0,
-                        appliedCode = d.optString("appliedInvitationCode").orEmpty(),
-                        message = if (already) "该账号已绑定过邀请码" else "邀请码已绑定",
-                    )
-                }
-            } catch (e: Exception) {
-                ActivationOutcome(false, false, 0, "", "${e.javaClass.simpleName}: ${e.message.orEmpty()}")
-            } finally {
-                lock.unlock()
-            }
-        }
-
-    /** 积分余额：可用 / 永久 / 今日，缺失为 -1。 */
-    suspend fun pointsBalance(account: Account): Triple<Int, Int, Int>? =
-        withContext(Dispatchers.IO) {
-            val d = bizGet(account, EP_POINTS_RECORDS) ?: return@withContext null
-            Triple(
-                d.optInt("availableBalance", -1),
-                d.optInt("balance", -1),
-                d.optInt("dailyBalance", -1),
-            )
-        }
-
-    /** 我的邀请码：code / 已用次数 / 上限。 */
-    suspend fun invitationCodes(account: Account): List<Triple<String, Int, Int>> =
-        withContext(Dispatchers.IO) {
-            val d = bizGet(account, EP_INVITATION_CODES) ?: return@withContext emptyList()
-            val arr = d.optJSONArray("list") ?: return@withContext emptyList()
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val code = o.optString("inviteCode")
-                if (code.isEmpty()) return@mapNotNull null
-                Triple(code, o.optInt("usedCount", 0), o.optInt("maxUses", 0))
-            }
-        }
-
-    // ── 短信登录（account.xfinfr.com）──────────────────────────────────
-
-    /** 发码返回的 msgid，按手机号暂存，提交时回传。 */
-    private val pendingMsgIds = ConcurrentHashMap<String, String>()
-
-    /** POST /login/phone/sendMsgCode，param = {ccode:"86", phone, expire:300}。 */
-    override suspend fun sendCode(phone: String): Unit = withContext(Dispatchers.IO) {
-        when (val r = LoomyLogin.sendCode(phone)) {
-            is LoomyLogin.SendResult.Ok -> {
-                pendingMsgIds[phone] = r.msgId
-                Unit
-            }
-            is LoomyLogin.SendResult.Fail -> error(r.message)
-        }
-    }
-
-    /** POST /login/phone/checkCode，param = {ccode:"86", phone, mcode, msgid, expire:1209600}。 */
-    override suspend fun submit(phone: String, code: String): Account = withContext(Dispatchers.IO) {
-        val msgId = pendingMsgIds.remove(phone) ?: error("请先获取短信验证码")
-        when (val r = LoomyLogin.loginByCode(phone, code, msgId)) {
-            is LoomyLogin.LoginResult.Ok -> r.account
-            is LoomyLogin.LoginResult.Fail -> error(r.message)
-        }
-    }
-    /** 续期：上游没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
+    /** 续期：客户端没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         if (account.accessToken.isEmpty()) return@withContext null
+        // 走客户端身份：与官方桌面端一致，带 X-Loomy-Client
         val req = Request.Builder()
             .url(SESSION_CHECK_URL)
             .header("token", account.accessToken)
             .header("Accept", "application/json")
+            .header("User-Agent", CLIENT_UA)
+            .header(H_CLIENT, CLIENT_MARK)
             .get().build()
         val resp = try {
             Http.client.newCall(req).execute()
@@ -694,7 +473,11 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             }
             if (!it.isSuccessful) throw RefreshFailure.Other("会话校验 HTTP " + it.code)
             val now = TimeSource.millis()
-            account.copy(expiresAtMs = now + SESSION_EXTEND_MS, issuedAtMs = now)
+            account.copy(
+                expiresAtMs = now + SESSION_EXTEND_MS,
+                issuedAtMs = now,
+                authInvalid = false,
+            )
         }
     }
 }

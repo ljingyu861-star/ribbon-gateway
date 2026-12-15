@@ -33,10 +33,9 @@ private fun hostOf(url: String): String = runCatching {
  * 而且格式各渠道不同，界面上做一堆粘贴框比直接登录更乱。
  */
 
-/** 弹窗标题：产品名 + 厂商/区服，同产品两区服靠它区分。 */
+/** 弹窗标题：产品名 + 区服，同产品两区服靠它区分。 */
 private fun loginTitleOf(channel: Channel): String =
-    if (channel.vendor.isBlank()) channel.displayName
-    else channel.displayName + " · " + channel.vendor
+    com.ribbon.gateway.channel.ChannelRegistry.labelOf(channel.id)
 
 /**
  * 浏览器登录面板。
@@ -106,7 +105,7 @@ fun BrowserLoginPanel(
                     WebLoginActivity.start(
                         host = activity,
                         url = url,
-                        title = channel.displayName,
+                        title = com.ribbon.gateway.channel.ChannelRegistry.labelOf(channel.id),
                         callbackPrefix = callbackPrefix,
                         expectState = expectState,
                         onResult = { result ->
@@ -134,7 +133,7 @@ fun BrowserLoginPanel(
                     WebLoginActivity.startCookieLogin(
                         host = activity,
                         url = url,
-                        title = channel.displayName,
+                        title = com.ribbon.gateway.channel.ChannelRegistry.labelOf(channel.id),
                         cookieDomain = com.ribbon.gateway.channel.auth.CookieCredential
                             .cookieDomainOf(channel.id).ifEmpty { hostOf(url) },
                         validator = cookieValidator,
@@ -448,7 +447,7 @@ fun DeviceCodeLoginPanel(
                         WebLoginActivity.start(
                             host = activity,
                             url = s.verifyUrl,
-                            title = channel.displayName,
+                            title = com.ribbon.gateway.channel.ChannelRegistry.labelOf(channel.id),
                             callbackPrefix = "",
                             pollOnly = true,
                             onResult = { },

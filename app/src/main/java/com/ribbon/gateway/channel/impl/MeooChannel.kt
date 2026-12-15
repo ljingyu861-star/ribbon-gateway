@@ -56,7 +56,7 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     override val id = "meoo"
     override val displayName = "Meoo 秒悟"
-    override val vendor = "Meoo · 秒悟"
+    override val vendor = "秒悟"
     override val brandColor = 0xFF6366F1
     override val loginKind = Channel.LoginKind.COOKIE
     override val defaultModel = "qwen3.8-flash"
@@ -474,10 +474,10 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .put("meoo_personal_ak", personalAk)
             .put("meoo_project_id", urlId)
             .put("meoo_project_ak", projectAk)
-        val updated = account.copy(extra = extra)
+        val updated = account.copy(extra = extra, authInvalid = false)
         com.ribbon.gateway.ui.adapter.UiBridge.pool.update(
             updated.provider, updated.uid
-        ) { cur -> cur.copy(extra = updated.extra) }
+        ) { cur -> cur.copy(extra = updated.extra, authInvalid = false) }
         return updated
     }
 
@@ -698,7 +698,8 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             val me = userMe(cookie) ?: return@withContext null
             val uid = strOf(me, "user_id", "userId", "open_id", "openId", "id")
             if (uid.isEmpty()) return@withContext null
-            val nick = strOf(me, "nick_name", "nickName", "nickname", "name", "user_name")
+            // 实测上游返回的是 username；nick_name/nickname 是旧字段名，一并兜底
+            val nick = strOf(me, "username", "nick_name", "nickName", "nickname", "name", "user_name")
                 .ifEmpty { nickname }
                 .ifEmpty { uid }
             Account(
@@ -708,9 +709,39 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 // 本项目 isUsable 以 accessToken 非空为准，cookie 同时存两份
                 accessToken = cookie,
                 refreshToken = cookie,
-                extra = JSONObject().put("login_via", "cookie"),
+                extra = JSONObject()
+                    .put("login_via", "cookie")
+                    .put("user_id", strOf(me, "user_id", "userId"))
+                    .put("open_id", strOf(me, "open_id", "openId"))
+                    .apply { putUserProfile(me) },
             )
         }
+
+    /**
+     * 把 userMe 的账号画像落进 extra。
+     *
+     * 实测返回 21 个字段，这里留有信息量的。
+     * 手机号上游给的是明文，只存脱敏形式。
+     */
+    private fun JSONObject.putUserProfile(me: JSONObject) {
+        strOf(me, "auth_provider").takeIf { it.isNotEmpty() }?.let { put("auth_provider", it) }
+        strOf(me, "edition").takeIf { it.isNotEmpty() }?.let { put("edition", it) }
+        strOf(me, "uk").takeIf { it.isNotEmpty() }?.let { put("uk", it) }
+        // status=1 且 restriction_mask=0 表示账号正常；非此组合要能看出来
+        me.opt("status")?.let { put("status", it) }
+        me.opt("restriction_mask")?.let { put("restriction_mask", it) }
+        // 语义未确认：实测 10/12 个号是 frozen，但 status=1 / mask=0 都正常，
+        // 不当作风控依据，只落盘供排查。
+        strOf(me, "freeze_status").takeIf { it.isNotEmpty() }?.let { put("freeze_status", it) }
+        strOf(me, "phone").takeIf { it.length >= 11 }
+            ?.let { put("phone_masked", it.take(3) + "****" + it.takeLast(4)) }
+        strOf(me, "email").takeIf { it.isNotEmpty() }?.let { put("email", it) }
+        // entitlementInit 里有套餐信息
+        me.optJSONObject("entitlementInit")?.let { e ->
+            strOf(e, "currentPlanCode").takeIf { it.isNotEmpty() }?.let { put("plan_code", it) }
+            strOf(e, "loginType").takeIf { it.isNotEmpty() }?.let { put("entitlement_login_type", it) }
+        }
+    }
 
     /** 用 cookie 取用户信息。 */
     private fun userMe(cookie: String): JSONObject? {

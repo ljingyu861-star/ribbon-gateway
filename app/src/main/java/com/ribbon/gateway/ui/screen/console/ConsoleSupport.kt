@@ -34,6 +34,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -402,7 +406,7 @@ internal fun CcMissingAccountsDialog(
             ),
         ) {
             items(accounts, key = { it.provider + "/" + it.uid }) { acc ->
-                val channelName = ChannelRegistry.of(acc)?.displayName ?: acc.provider
+                val channelName = ChannelRegistry.labelOf(acc.provider)
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -411,6 +415,12 @@ internal fun CcMissingAccountsDialog(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) { onOpenAccount(acc.provider + "/" + acc.uid) }
+                        // 整行可点但读屏只能读到文字，行为语义挂在这行上；
+                        // 箭头图标标 null，否则会「渠道：昵称」+「查看账号详情」读两遍。
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            contentDescription = "查看账号详情：" + channelName + "：" + acc.nickname
+                        }
                         .padding(vertical = tokens.gapSm),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -424,7 +434,7 @@ internal fun CcMissingAccountsDialog(
                     )
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = "查看账号详情",
+                        contentDescription = null,
                         tint = tokens.textTertiary,
                         modifier = Modifier.size(WbTheme.dimens.iconList),
                     )

@@ -62,9 +62,6 @@ data class ChannelCapabilities(
     /** 积分是否由服务端自动发放（不需要手动签到）。 */
     val autoDailyGrant: Boolean get() = checkin?.autoDailyGrant == true
 
-    /** 是否支持活动自动化（任务中心、报名等）。 */
-    val supportsActivityAutomation: Boolean get() = checkin?.claimableTasks == true
-
     /** 是否支持续期。 */
     val supportsRefresh: Boolean get() = refresh?.supported == true
 }
@@ -76,14 +73,12 @@ data class ChannelCapabilities(
  * @param repeatable 一天内是否可多次签到（多数渠道一天一次）。
  * @param activityScoped 活动是否按账号灰度下发（查不到活动≠不支持签到）。
  * @param autoDailyGrant 积分是否由服务端自动发放（不需要手动签到）。
- * @param claimableTasks 是否有任务中心（报名任务、领取奖励）。
  */
 data class CheckinCapability(
     val daily: Boolean = false,
     val repeatable: Boolean = false,
     val activityScoped: Boolean = false,
     val autoDailyGrant: Boolean = false,
-    val claimableTasks: Boolean = false,
 )
 
 /**

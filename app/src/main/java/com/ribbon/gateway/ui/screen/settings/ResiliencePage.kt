@@ -274,8 +274,7 @@ internal fun ResiliencePage(onBack: () -> Unit) {
                     // key = provider/uid：渠道名 + 账号短标识
                     val provider = key.substringBefore('/')
                     val uid = key.substringAfter('/', "")
-                    val chName = com.ribbon.gateway.channel.ChannelRegistry.byId(provider)
-                        ?.displayName ?: provider
+                    val chName = com.ribbon.gateway.channel.ChannelRegistry.labelOf(provider)
                     val label = if (uid.isEmpty()) chName
                     else chName + " / " + if (uid.length <= 10) uid else "…" + uid.takeLast(8)
                     StRow(

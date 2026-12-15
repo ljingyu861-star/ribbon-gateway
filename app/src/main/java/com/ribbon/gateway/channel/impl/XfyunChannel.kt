@@ -58,7 +58,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     override val id = "xfyun"
     override val displayName = "讯飞星辰"
-    override val vendor = "讯飞 · 星辰"
+    override val vendor = "讯飞"
     override val brandColor = 0xFF1E6FFF
 
     /** cookie 登录：网页登录后用 cookie 换 api_key。 */
@@ -75,8 +75,6 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     private const val EP_CREDITS = "/points/balance"
 
-    private const val EP_MEMBERSHIP = "/membership/me"
-
     private const val EP_CHAT = "/v1/chat/completions"
 
     private const val EP_CONFIGS = "/bot/models/configs"
@@ -86,12 +84,6 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     private const val EP_POPUPS = "/client-popups/pending"
 
     private const val EP_POPUP_COMPLETE = "/client-popups/complete"
-
-    private const val EP_PLAN_CONFIG = "/membership/plan-config"
-
-    private const val EP_POINTS_DETAILS = "/points/details"
-
-    private const val EP_DOWNLOAD_CLAIM = "/client-download-reward/claim"
 
     private const val STUDIO_VERSION = "3.4.4"
 
@@ -414,11 +406,13 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             val info = runCatching {
                 wsGet(cookie, EP_USER_INFO).optJSONObject("data")?.optJSONObject("userInfo")
             }.getOrNull()
+            // 实测 nickname/nickName 恒为 null，兜底落到 mobile —— 那是明文手机号，
+            // 直接当昵称会把完整号码显示在界面上，这里脱敏。
             val nick = nickname.ifEmpty {
                 info?.optString("nickname").orEmpty()
                     .ifEmpty { info?.optString("nickName").orEmpty() }
-                    .ifEmpty { info?.optString("mobile").orEmpty() }
-                    .ifEmpty { info?.optString("telephone").orEmpty() }
+                    .ifEmpty { maskPhone(info?.optString("mobile").orEmpty()) }
+                    .ifEmpty { maskPhone(info?.optString("telephone").orEmpty()) }
             }.ifEmpty { "星辰 " + seed.takeLast(6) }
             Account(
                 uid = uidOf(seed),
@@ -428,8 +422,40 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 refreshToken = cookie,
                 expiresAtMs = TimeSource.millis() + COOKIE_TTL_MS,
                 issuedAtMs = TimeSource.millis(),
+                extra = JSONObject()
+                    .put("login_via", "cookie")
+                    .apply { putUserInfo(info) },
             )
         }
+
+    /** 手机号脱敏：130****0083。非 11 位原样返回。 */
+    private fun maskPhone(p: String): String =
+        if (p.length == 11) p.take(3) + "****" + p.takeLast(4) else p
+
+    /**
+     * 把 userInfo 的非空字段落进 extra。
+     *
+     * 实测返回 28 个字段，但绝大多数是 null（nickname/email/realName/company…）。
+     * 只落有值的；uid 上游给了真实值，记下来供排查（账号 uid 仍用 cookie 派生，
+     * 改成上游 uid 会让已有账号的 uid 变化、账号池出现重复号）。
+     */
+    private fun JSONObject.putUserInfo(info: JSONObject?) {
+        if (info == null) return
+        info.optString("uid").takeIf { it.isNotEmpty() }?.let { put("upstream_uid", it) }
+        info.optString("nickname").takeIf { it.isNotEmpty() }?.let { put("nickname", it) }
+        info.optString("email").takeIf { it.isNotEmpty() }?.let { put("email", it) }
+        info.optString("realName").takeIf { it.isNotEmpty() }?.let { put("real_name", it) }
+        info.optString("userType").takeIf { it.isNotEmpty() }?.let { put("user_type", it) }
+        info.optString("company").takeIf { it.isNotEmpty() }?.let { put("company", it) }
+        info.optString("registrationTime").takeIf { it.isNotEmpty() }
+            ?.let { put("registration_time", it) }
+        info.optString("registerFrom").takeIf { it.isNotEmpty() }?.let { put("register_from", it) }
+        info.optString("country").takeIf { it.isNotEmpty() }?.let { put("country", it) }
+        info.optString("province").takeIf { it.isNotEmpty() }?.let { put("province", it) }
+        info.optString("city").takeIf { it.isNotEmpty() }?.let { put("city", it) }
+        // mobile / login 是明文手机号，只存脱敏形式
+        info.optString("mobile").takeIf { it.isNotEmpty() }?.let { put("mobile_masked", maskPhone(it)) }
+    }
 
     // ── 对话 ──────────────────────────────────────────────────────────
 
@@ -700,7 +726,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         else total.coerceAtLeast(0.0) + spark.coerceAtLeast(0.0)
     }.getOrDefault(-1.0)
 
-    // ── 签到与一次性奖励 ──────────────────────────────────────────────
+    // ── 签到 ──────────────────────────────────────────────────────────
 
     /** 待领弹窗里的每日登录奖励。 */
     private fun dailyReward(pending: JSONObject): JSONObject? {
@@ -754,106 +780,6 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             delta == 0.0 -> CheckinResult.AlreadyClaimed
             else -> CheckinResult.Failed("余额异常下降，请到积分页核对")
         }
-    }
-
-    /** 一次性任务。claimed=null 表示查不到状态。 */
-    data class RewardTask(
-        val key: String,
-        val title: String,
-        val points: Int,
-        val claimed: Boolean?,
-    )
-
-    /** 一次性任务列表：客户端下载奖励。 */
-    suspend fun rewardTasks(account: Account): List<RewardTask>? = withContext(Dispatchers.IO) {
-        val cookie = cookieOf(account)
-        if (cookie.isEmpty()) {
-            report(account.uid, ChannelErrors.CHECKIN, "账号没有 Cookie，请重新登录")
-            return@withContext null
-        }
-        try {
-            popupGet(cookie, EP_POPUPS)
-        } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
-            return@withContext null
-        }
-        // 积分明细里出现过「下载奖励」即已领过；明细取不到时状态未知。
-        val reasons = runCatching {
-            val d = popupGet(cookie, EP_POINTS_DETAILS).optJSONObject("data")
-            val items = d?.optJSONArray("items") ?: JSONArray()
-            (0 until items.length()).mapNotNull { i ->
-                items.optJSONObject(i)?.optString("reason")?.takeIf { it.isNotEmpty() }
-            }
-        }.getOrNull()
-        listOf(
-            RewardTask(
-                key = "download_reward",
-                title = "客户端下载奖励",
-                points = 1000,
-                claimed = reasons?.any { it.contains("下载奖励") },
-            )
-        )
-    }
-
-    /** 领一次性任务，按领取前后余额差判定结果。 */
-    suspend fun claimReward(account: Account, key: String): CheckinResult =
-        withContext(Dispatchers.IO) {
-            if (key != "download_reward") {
-                return@withContext CheckinResult.Failed("未知任务：$key")
-            }
-            val cookie = cookieOf(account)
-            if (cookie.isEmpty()) {
-                return@withContext CheckinResult.Failed("账号没有 Cookie，请重新登录")
-            }
-            val before = totalOf(cookie)
-            try {
-                popupPost(cookie, EP_DOWNLOAD_CLAIM, JSONObject())
-            } catch (e: WsError) {
-                if (e.bizCode == CODE_POPUP_GONE) return@withContext CheckinResult.AlreadyClaimed
-                report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
-                return@withContext CheckinResult.Failed(msgOf(e))
-            } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                report(account.uid, ChannelErrors.CHECKIN, msgOf(e))
-                return@withContext CheckinResult.Failed(msgOf(e))
-            }
-            val after = totalOf(cookie)
-            ChannelErrors.clearFor(id, account.uid, ChannelErrors.CHECKIN)
-            if (before < 0 || after < 0) {
-                return@withContext CheckinResult.Failed(
-                    "已提交领取，但余额读取失败，无法确认是否到账，请稍后到积分页核对"
-                )
-            }
-            val delta = after - before
-            when {
-                delta > 0 -> CheckinResult.Claimed(delta, "积分")
-                delta == 0.0 -> CheckinResult.AlreadyClaimed
-                else -> CheckinResult.Failed("余额异常下降，请到积分页核对")
-            }
-        }
-
-    /** 每日可领积分，按当前套餐取。 */
-    suspend fun dailyPoints(account: Account): Int = withContext(Dispatchers.IO) {
-        val cookie = cookieOf(account)
-        if (cookie.isEmpty()) return@withContext 0
-        val planCode = runCatching {
-            wsGet(cookie, EP_MEMBERSHIP).optJSONObject("data")?.optString("planCode").orEmpty()
-        }.getOrDefault("")
-        runCatching {
-            val plans = popupGet(cookie, EP_PLAN_CONFIG).optJSONObject("data")
-                ?.optJSONArray("plans") ?: return@runCatching 0
-            var fallback = 0
-            for (i in 0 until plans.length()) {
-                val o = plans.optJSONObject(i) ?: continue
-                val pts = o.optInt("dailyLoginPoints", 0)
-                if (pts <= 0) continue
-                val code = o.optString("planCode")
-                if (planCode.isNotEmpty() && code.equals(planCode, ignoreCase = true)) {
-                    return@runCatching pts
-                }
-                if (fallback == 0) fallback = pts
-            }
-            fallback
-        }.getOrDefault(0)
     }
 
     // ── 续期 ──────────────────────────────────────────────────────────

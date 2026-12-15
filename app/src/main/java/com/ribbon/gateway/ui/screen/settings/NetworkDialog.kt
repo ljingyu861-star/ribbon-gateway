@@ -64,7 +64,15 @@ internal fun StNetworkDialog(
             onCheckedChange = { lan = it },
         )
         if (lan) {
-            StNote("同一 WiFi 下的其他设备将能访问网关，仍需 API Key", StTone.WARN)
+            val noKey = remember(context) { com.ribbon.gateway.data.ApiKeyStore.isNoKey(context) }
+            StNote(
+                if (noKey) {
+                    "已关闭 Key 校验：同一 WiFi 下的任何设备都能直接调用网关，用你的账号额度"
+                } else {
+                    "同一 WiFi 下的其他设备将能访问网关，仍需 API Key"
+                },
+                StTone.WARN,
+            )
         }
 
         Spacer(Modifier.height(StSpace.md))

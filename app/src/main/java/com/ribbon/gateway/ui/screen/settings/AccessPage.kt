@@ -3,8 +3,6 @@ package com.ribbon.gateway.ui.screen.settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +29,7 @@ import com.ribbon.gateway.data.ApiKeyStore
 import com.ribbon.gateway.data.LanAddress
 import com.ribbon.gateway.data.NetworkPrefs
 import com.ribbon.gateway.ui.core.WbTheme
+import com.ribbon.gateway.ui.core.wbJellyClickable
 
 @Composable
 internal fun AccessPage(onBack: () -> Unit) {
@@ -111,7 +110,12 @@ internal fun AccessPage(onBack: () -> Unit) {
                     if (on) {
                         dialog = StDialogSpec.confirm(
                             title = "开启无 Key 调用",
-                            message = "开启后任何拿到地址的调用方都能直接使用网关，不再校验 Key。确定开启？",
+                            message = if (allowLan) {
+                                "已开启局域网访问：同网络内的任何设备都能直接调用网关，" +
+                                    "不再校验 Key，用你的账号额度。确定开启？"
+                            } else {
+                                "开启后任何拿到地址的调用方都能直接使用网关，不再校验 Key。确定开启？"
+                            },
                             confirmText = "开启",
                             danger = true,
                         ) {
@@ -169,10 +173,7 @@ internal fun StEndpointRow(
         Modifier
             .fillMaxWidth()
             .clip(shape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { onCopy(url) }
+            .wbJellyClickable { onCopy(url) }
             .padding(horizontal = StSpace.lg, vertical = StSpace.md),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

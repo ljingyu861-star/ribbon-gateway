@@ -57,4 +57,22 @@ object ChannelRegistry {
     /** 列出所有已注册渠道。 */
     fun all(): List<Channel> = map.values.sortedBy { it.id }
 
+    /**
+     * 渠道的界面显示名。找不到渠道时返回 id 本身。
+     *
+     * 同名渠道（同产品多区服，如国内版与国际版）补 vendor 的区服段，
+     * 否则两者在界面上无法区分。区服段取 `vendor` 里 `· ` 之后的部分。
+     */
+    fun labelOf(id: String): String {
+        val ch = byId(id) ?: return id
+        if (map.values.count { it.displayName == ch.displayName } <= 1) return ch.displayName
+        if (ch.vendor.isBlank()) return ch.displayName
+        val region = ch.vendor.substringAfter("· ").trim()
+        return if (region.isEmpty() || region == ch.vendor) {
+            ch.displayName
+        } else {
+            ch.displayName + " · " + region
+        }
+    }
+
 }

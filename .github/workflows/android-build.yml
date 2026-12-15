@@ -111,6 +111,17 @@ jobs:
             exit 1
           }
 
+      - name: Unit Tests
+        run: |
+          ./gradlew testDebugUnitTest --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" > test.log 2>&1 || true
+          grep -q 'BUILD SUCCESSFUL' test.log || {
+            echo "=== 测试失败 ==="
+            grep -B2 -A8 -E 'FAILED|tests completed|error:|^e:|What went wrong' test.log | tail -80
+            exit 1
+          }
+          grep -E 'tests completed|BUILD SUCCESSFUL' test.log | tail -3
+
       - name: Upload Build Log
         if: always()
         uses: actions/upload-artifact@v4

@@ -424,7 +424,9 @@ internal fun infoLineOf(acc: Account, now: Long): String {
         if (streak.isNotEmpty()) {
             parts.add(
                 if (ci?.hasWeekProgress == true) {
-                    streak + " · " + ci.weekProgressTitle + " " + ci.weekCheckinDays + "/7"
+                    // 渠道没给活动名时用通用文案，否则会拼出「·  3/7」这样的空档
+                    val title = ci.weekProgressTitle.ifEmpty { "本周签到" }
+                    streak + " · " + title + " " + ci.weekCheckinDays + "/7"
                 } else {
                     streak
                 }

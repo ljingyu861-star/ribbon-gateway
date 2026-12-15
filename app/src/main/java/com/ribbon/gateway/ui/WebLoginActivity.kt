@@ -20,7 +20,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
 import androidx.core.net.toUri
-import com.ribbon.gateway.R
+import com.ribbon.app.R
 import com.ribbon.gateway.channel.auth.CookieCredential
 
 class WebLoginActivity : android.app.Activity() {
@@ -176,6 +176,9 @@ class WebLoginActivity : android.app.Activity() {
 
         private const val EXTRA_URL_CRED_KEYS = "dsh.url_cred_keys"
         private const val EXTRA_CAPTURE_COOKIE_DOMAIN = "dsh.capture_cookie_domain"
+
+        /** 桌面端自定义协议回调前缀；带 code= 时拦下当回调交付。 */
+        private const val CUSTOM_SCHEME_PREFIX = "loomy-desktop://"
 
         private fun deliverCaptured(body: String?) {
             val cb = pendingCaptured
@@ -2279,6 +2282,19 @@ class WebLoginActivity : android.app.Activity() {
 
     private fun intercept(url: String): Boolean {
         if (url.isEmpty()) return false
+
+        // 自定义协议回调（如 Loomy 的 loomy-desktop://auth/callback?code=…）：
+        // 桌面端协议在本机没有注册者，交给系统只会失败，直接拦下当回调交付。
+        if (url.startsWith(CUSTOM_SCHEME_PREFIX) && url.contains("code=") && !delivered) {
+            appendDiag("自定义协议回调拦下：${url.take(120)}")
+            delivered = true
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_CALLBACK_URL, url))
+            deliver(url)
+            statusView.visibility = View.VISIBLE
+            statusView.text = "已拿到登录凭据，正在完成登录…"
+            statusView.setTextColor(getColor(R.color.text_secondary))
+            return true
+        }
 
         if (urlCredKeys.isNotEmpty()) {
             val hit = urlCredKeys.any { url.contains("$it=") }

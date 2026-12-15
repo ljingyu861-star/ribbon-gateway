@@ -100,18 +100,24 @@ object ModelPrefs {
 
     // ---- 深度校验结果：0 未校验 / 1 可用 / 2 不可用 ----
     private const val K_PROBE = "probe_state"
+    private const val K_PROBE_NOTE = "probe_note"
 
     fun probeState(ctx: Context, modelKey: String): Int =
         sp(ctx).getInt("$K_PROBE/$modelKey", 0)
+
+    /** 深度校验给出的判定原因，界面按模型展示。 */
+    fun probeNote(ctx: Context, modelKey: String): String =
+        sp(ctx).getString("$K_PROBE_NOTE/$modelKey", "") ?: ""
 
     fun setProbeState(ctx: Context, modelKey: String, state: Int) {
         sp(ctx).edit().putInt("$K_PROBE/$modelKey", state).apply()
     }
 
-    /** 一次校验写入结果；不可用时同时关闭该模型开关。 */
-    fun applyProbeResult(ctx: Context, modelKey: String, ok: Boolean) {
+    /** 一次校验写入结果与原因；不可用时同时关闭该模型开关。 */
+    fun applyProbeResult(ctx: Context, modelKey: String, ok: Boolean, note: String = "") {
         sp(ctx).edit()
             .putInt("$K_PROBE/$modelKey", if (ok) 1 else 2)
+            .putString("$K_PROBE_NOTE/$modelKey", note)
             .apply {
                 if (!ok) putBoolean("$K_VISIBLE/$modelKey", false)
             }

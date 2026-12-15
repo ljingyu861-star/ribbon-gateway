@@ -595,7 +595,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         var clientId = flow.clientId
         var triedFallback = false
         while (TimeSource.millis() < deadline) {
-            when (val r = pollOnce(flow.nonce, flow.verifier, clientId)) {
+            when (val r = pollOnce(flow.nonce, flow.verifier, clientId, flow.machineId)) {
                 is Poll.Ok -> { pendingFlow = null; return@withContext r.account }
                 is Poll.Pending -> Unit
                 is Poll.Fail -> {
@@ -616,7 +616,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         data class Fail(val message: String) : Poll()
     }
 
-    private fun pollOnce(nonce: String, verifier: String, clientId: String): Poll {
+    private fun pollOnce(nonce: String, verifier: String, clientId: String, machineId: String): Poll {
         val url = "$OPENAPI$EP_DEVICE_POLL?nonce=${enc(nonce)}&verifier=${enc(verifier)}" +
             "&challenge_method=$CHALLENGE_METHOD"
         val req = Request.Builder().url(url)
@@ -632,17 +632,23 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 if (token.isEmpty()) return Poll.Pending
                 val refresh = root.optString("refresh_token").ifEmpty { root.optString("refreshToken") }
                 val expiresAtMs = expiryMsOf(root.opt("expires_at") ?: root.opt("expiresAt"))
-                val provisionalUid = root.optString("user_id").ifEmpty { root.optString("userId") }
-                    .ifEmpty { token.take(16) }
+                val pollUserId = root.optString("user_id").ifEmpty { root.optString("userId") }
+                val provisionalUid = pollUserId.ifEmpty { token.take(16) }
                 val provisional = Account(
                     uid = provisionalUid, provider = id,
                     nickname = root.optString("user_name").ifEmpty { root.optString("userName") }.ifEmpty { "Qoder" },
                     accessToken = token, refreshToken = refresh, expiresAtMs = expiresAtMs,
                 )
                 val info = fetchUserinfo(provisional)
-                val uid = info?.optString("user_id")?.ifEmpty { info?.optString("userId") }.orEmpty()
-                    .ifEmpty { provisional.uid }.ifEmpty { token.take(16) }
-                val nick = info?.optString("user_name")?.ifEmpty { info?.optString("userName") }.orEmpty()
+                // 实测 userinfo 返回 id / name / username；user_id / user_name 不存在，
+                // 读旧字段名会恒空，uid 只能退到 token 前 16 位（不是稳定标识）。
+                val infoUserId = (info?.optString("id")?.takeIf { it.isNotEmpty() }
+                    ?: info?.optString("user_id")?.takeIf { it.isNotEmpty() }
+                    ?: info?.optString("userId")?.takeIf { it.isNotEmpty() }).orEmpty()
+                val uid = infoUserId.ifEmpty { provisional.uid }.ifEmpty { token.take(16) }
+                val nick = (info?.optString("name")?.takeIf { it.isNotEmpty() }
+                    ?: info?.optString("user_name")?.takeIf { it.isNotEmpty() }
+                    ?: info?.optString("userName")?.takeIf { it.isNotEmpty() }).orEmpty()
                     .ifEmpty { provisional.nickname }
                 val orgId = info?.optString("organization_id").orEmpty()
                 val orgName = info?.optString("organization_name").orEmpty()
@@ -651,6 +657,13 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     accessToken = token, refreshToken = refresh, expiresAtMs = expiresAtMs,
                     issuedAtMs = TimeSource.millis(),
                     enterpriseId = if (orgId.isNotEmpty() || orgName.isNotEmpty()) "$orgId|$orgName" else "",
+                    extra = JSONObject()
+                        .put("login_via", "device_code")
+                        .put("machine_id", machineId)
+                        .put("user_id", infoUserId.ifEmpty { pollUserId })
+                        .put("organization_id", orgId)
+                        .put("organization_name", orgName)
+                        .apply { putQoderUserInfo(info) },
                 ))
             }
         } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
@@ -669,6 +682,42 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             JSONObject(resp.body?.string().orEmpty())
         }
     }.getOrNull()
+
+    /**
+     * 把 userinfo 的补充字段落进 extra。
+     *
+     * 实测返回 16 个字段：id / name / username / avatar / source / current_sign_in_at /
+     * created_at / register_ip / organization_id / organization_name /
+     * is_privacy_policy_modifiable / is_highest_tier / third_party_identities / security_mobile。
+     * security_mobile 是明文手机号，只存脱敏形式。
+     */
+    private fun JSONObject.putQoderUserInfo(info: JSONObject?) {
+        if (info == null) return
+        info.optString("username").takeIf { it.isNotEmpty() }?.let { put("username", it) }
+        info.optString("avatar").takeIf { it.isNotEmpty() }?.let { put("avatar_url", it) }
+        info.optString("source").takeIf { it.isNotEmpty() }?.let { put("login_source", it) }
+        info.optString("created_at").takeIf { it.isNotEmpty() }?.let { put("created_at", it) }
+        info.optString("register_ip").takeIf { it.isNotEmpty() }?.let { put("register_ip", it) }
+        if (info.optBoolean("is_highest_tier", false)) put("is_highest_tier", true)
+        // current_sign_in_at 是 {seconds, nanos} 结构，取秒
+        info.optJSONObject("current_sign_in_at")?.optLong("seconds", 0L)
+            ?.takeIf { it > 0 }?.let { put("last_sign_in_ms", it * 1000L) }
+        // 第三方身份：只留 provider 与 open_id 的后 4 位，避免存完整标识
+        info.optJSONArray("third_party_identities")?.let { arr ->
+            val out = JSONArray()
+            for (i in 0 until arr.length()) {
+                val it = arr.optJSONObject(i) ?: continue
+                val provider = it.optString("provider")
+                if (provider.isEmpty()) continue
+                out.put(JSONObject().put("provider", provider)
+                    .put("open_id_tail", it.optString("open_id").takeLast(4)))
+            }
+            if (out.length() > 0) put("third_party_identities", out)
+        }
+        // 明文手机号脱敏后存：上游给了 18632777163，只留前 3 后 4
+        info.optString("security_mobile").takeIf { it.length >= 11 }
+            ?.let { put("mobile_masked", it.take(3) + "****" + it.takeLast(4)) }
+    }
 
     private fun expiryMsOf(v: Any?): Long {
         when (v) {
@@ -724,6 +773,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 expiresAtMs = if (expMs > 0) expMs else account.expiresAtMs,
                 refreshExpiresAtMs = if (rtExpMs > 0) rtExpMs else account.refreshExpiresAtMs,
                 issuedAtMs = TimeSource.millis(),
+                authInvalid = false,
             )
         }
     }

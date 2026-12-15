@@ -70,7 +70,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     override val id = "minimax"
     override val displayName = "MiniMax Code"
-    override val vendor = "MiniMax · Code"
+    override val vendor = "MiniMax"
     override val brandColor = 0xFFE4007FL
     override val defaultModel = "MiniMax-M3"
 
@@ -925,12 +925,24 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val newAccess = o.optString("access_token")
         if (newAccess.isEmpty()) throw RefreshFailure.Other("响应缺少 access_token")
         val expiresIn = o.optLong("expires_in", 0L)
+        val newRefresh = o.optString("refresh_token").ifEmpty { rt }
+        // refresh_token 到期：绝对时间优先，其次相对秒；上游不给就沿用旧值
+        val now = TimeSource.millis()
+        val rtExpAbs = o.optLong("refresh_token_expires_at", 0L)
+        val rtExpIn = o.optLong("refresh_token_expires_in", 0L)
+        val rtExpMs = when {
+            rtExpAbs > 1_000_000_000_000L -> rtExpAbs
+            rtExpAbs > 0 -> rtExpAbs * 1000
+            rtExpIn > 0 -> now + rtExpIn * 1000
+            else -> 0L
+        }
         account.copy(
             accessToken = newAccess,
-            refreshToken = o.optString("refresh_token").ifEmpty { rt },
-            expiresAtMs = if (expiresIn > 0) TimeSource.millis() + expiresIn * 1000
+            refreshToken = newRefresh,
+            expiresAtMs = if (expiresIn > 0) now + expiresIn * 1000
             else jwtExp(newAccess).takeIf { it > 0L } ?: account.expiresAtMs,
-            issuedAtMs = TimeSource.millis(),
+            refreshExpiresAtMs = rtExpMs.takeIf { it > 0L } ?: account.refreshExpiresAtMs,
+            issuedAtMs = now,
             authInvalid = false,
         )
     }
@@ -1073,10 +1085,19 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 if (at.isEmpty()) return Poll.Fail("响应缺少 access_token")
                 val rt = o.optString("refresh_token")
                 if (rt.isEmpty()) return Poll.Fail("响应缺少 refresh_token")
-                val uid = o.optString("account_id").trim()
+                val upstreamUid = o.optString("account_id").trim()
                     .ifEmpty { o.optString("user_id").trim() }
                     .ifEmpty { o.optString("uid").trim() }
-                    .ifEmpty { jwtUid(at) }
+                val uid = upstreamUid.ifEmpty { jwtUid(at) }
+                val loginNow = TimeSource.millis()
+                val rtExpAbs = o.optLong("refresh_token_expires_at", 0L)
+                val rtExpIn = o.optLong("refresh_token_expires_in", 0L)
+                val rtExpMs = when {
+                    rtExpAbs > 1_000_000_000_000L -> rtExpAbs
+                    rtExpAbs > 0 -> rtExpAbs * 1000
+                    rtExpIn > 0 -> loginNow + rtExpIn * 1000
+                    else -> 0L
+                }
                 Poll.Ok(
                     Account(
                         uid = uid,
@@ -1085,9 +1106,13 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                         accessToken = at,
                         refreshToken = rt,
                         expiresAtMs = o.optLong("expires_in", 0L)
-                            .let { s -> if (s > 0L) TimeSource.millis() + s * 1000 else jwtExp(at) },
-                        issuedAtMs = TimeSource.millis(),
-                        extra = JSONObject().put("login_via", "device_code"),
+                            .let { s -> if (s > 0L) loginNow + s * 1000 else jwtExp(at) },
+                        refreshExpiresAtMs = rtExpMs,
+                        issuedAtMs = loginNow,
+                        extra = JSONObject()
+                            .put("login_via", "device_code")
+                            .put("user_id", upstreamUid)
+                            .put("scope", o.optString("scope")),
                     )
                 )
             }

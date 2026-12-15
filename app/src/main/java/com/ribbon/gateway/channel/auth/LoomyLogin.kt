@@ -101,6 +101,9 @@ object LoomyLogin {
                 refreshToken = "",
                 expiresAtMs = TimeSource.millis() + SESSION_TTL_SECONDS * 1000,
                 issuedAtMs = TimeSource.millis(),
+                extra = JSONObject()
+                    .put("login_via", "sms")
+                    .put("user_id", userId),
             )
         )
     }
@@ -131,7 +134,7 @@ object LoomyLogin {
             Http.client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    Post.Fail("HTTP ${resp.code}${if (text.isNotEmpty()) "：" + text.take(120) else ""}")
+                    Post.Fail("HTTP ${resp.code}")
                 } else {
                     runCatching { JSONObject(text) }.getOrNull()?.let { Post.Ok(it) }
                         ?: Post.Fail("响应不是 JSON")

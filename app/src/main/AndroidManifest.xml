@@ -19,11 +19,9 @@
     <!-- 保活：CPU 唤醒锁与高性能 WiFi 锁 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
 
     <application
-        android:name=".RibbonApp"
+        android:name="com.ribbon.gateway.RibbonApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -33,13 +31,13 @@
         android:usesCleartextTraffic="true">
 
         <activity
-            android:name=".ui.WebLoginActivity"
+            android:name="com.ribbon.gateway.ui.WebLoginActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
             android:windowSoftInputMode="adjustResize" />
 
         <activity
-            android:name=".ui.MainActivity"
+            android:name="com.ribbon.gateway.ui.MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
             android:windowSoftInputMode="adjustResize">
@@ -51,7 +49,7 @@
 
         <!-- 隐形保活前台服务 -->
         <service
-            android:name=".FloatingService"
+            android:name="com.ribbon.gateway.FloatingService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
@@ -61,7 +59,7 @@
 
         <!-- 网关前台服务：运行期间常驻通知，与悬浮保活开关解耦 -->
         <service
-            android:name=".GatewayFgsService"
+            android:name="com.ribbon.gateway.GatewayFgsService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
@@ -71,12 +69,12 @@
 
         <!-- 保活闹钟接收器：定时把网关拉起来 -->
         <receiver
-            android:name=".ReviveReceiver"
+            android:name="com.ribbon.gateway.ReviveReceiver"
             android:exported="false" />
 
         <!-- 开机自启：重启后恢复网关与保活 -->
         <receiver
-            android:name=".BootReceiver"
+            android:name="com.ribbon.gateway.BootReceiver"
             android:exported="true"
             android:directBootAware="false">
             <intent-filter>
