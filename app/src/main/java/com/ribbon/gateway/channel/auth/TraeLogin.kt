@@ -231,8 +231,7 @@ object TraeLogin {
             Http.client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return CachedToken.Fail(
-                        "换取 refreshToken 失败 HTTP ${resp.code}：${text.take(120)}")
+                    return CachedToken.Fail("换取 refreshToken 失败 HTTP ${resp.code}")
                 }
                 val root = JSONObject(text)
                 val r = root.optJSONObject("Result") ?: root.optJSONObject("result")
@@ -430,7 +429,7 @@ object TraeLogin {
             Http.client.newCall(req1).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    RLog.e("TraeLogin", "换取凭据失败 HTTP ${resp.code}：${text.take(120)}")
+                    RLog.e("TraeLogin", "换取凭据失败 HTTP ${resp.code}")
                     return null
                 }
                 JSONObject(text)

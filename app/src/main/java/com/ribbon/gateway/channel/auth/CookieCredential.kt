@@ -152,10 +152,6 @@ object CookieCredential {
         cookieValue(cookie, key).takeIf { it.isNotEmpty() }
     }.orEmpty()
 
-    private val USER_ID_KEYS = listOf(
-        "account_id", "bce-login-accountid", "bce-login-userid", "user_id", "userId", "uid",
-    )
-
     /** 稳定 uid：取身份类 cookie 键，取不到用整串 cookie。 */
     private fun uidOf(channelId: String, cookie: String, token: String): String {
         val identity = IDENTITY_KEYS.firstNotNullOfOrNull { key ->
@@ -171,9 +167,14 @@ object CookieCredential {
         return prefix + "-" + sha256Hex(seed)
     }
 
-    private val IDENTITY_KEYS = listOf(
-        "account_id", "bce-login-accountid", "bce-login-userid", "user_id", "userId",
-        "uid", "BDUSS", "STOKEN", "sso_sessionid", "ssoSessionId", "oneday_sid",
+    /** 账号类 cookie 键：值是上游账号标识本身。 */
+    private val USER_ID_KEYS = listOf(
+        "account_id", "bce-login-accountid", "bce-login-userid", "user_id", "userId", "uid",
+    )
+
+    /** 身份类 cookie 键：账号类加上会话票据，用于派生稳定 uid。 */
+    private val IDENTITY_KEYS = USER_ID_KEYS + listOf(
+        "BDUSS", "STOKEN", "sso_sessionid", "ssoSessionId", "oneday_sid",
         "xhx_token", "raccoon_token",
     )
 

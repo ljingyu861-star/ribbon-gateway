@@ -103,7 +103,8 @@ GitHub magpie 渠道仓库。协议以真源为准但分辨好坏（AGENTS 0.3�
 - **需大修**：GatewayServer（启停/failover/鉴权注入）、AccountPool（原子写）、
   AccountStore（uid 键/写回基底/签到查询分离）、RefreshScheduler（醒来补续）。
 - **重建中**：账号健康状态写回、后台任务执行层、每日统计持久化、策略设置消费。
-- **渠道清理**：国际版渠道及后续指定移除渠道不再注册。
+- **渠道清理**：国际版渠道（`buddy_intl`）仍在册并注册于 `ChannelRegistry`；
+  0→1 审计时记的「不再注册」与代码不符，以代码为准。
 
 修复已全部落地：gateway / channel-p0 / store-keepalive / ui 四路。
 详见 [ISSUES.md](./ISSUES.md)。

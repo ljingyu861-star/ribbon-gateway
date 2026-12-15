@@ -56,7 +56,7 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     override val id = "meoo"
     override val displayName = "Meoo 秒悟"
-    override val vendor = "Meoo · 秒悟"
+    override val vendor = "秒悟"
     override val brandColor = 0xFF6366F1
     override val loginKind = Channel.LoginKind.COOKIE
     override val defaultModel = "qwen3.8-flash"

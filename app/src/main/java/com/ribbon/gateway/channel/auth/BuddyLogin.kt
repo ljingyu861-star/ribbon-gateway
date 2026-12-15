@@ -170,10 +170,10 @@ object BuddyLogin {
                 if (!resp.isSuccessful) {
                     val code = runCatching { JSONObject(text).optInt("code", -1) }.getOrDefault(-1)
                     return if (code == CODE_TOKEN_NOT_READY) TokenResult.Pending
-                    else TokenResult.Fail("HTTP ${resp.code} code=$code：${text.take(100)}")
+                    else TokenResult.Fail("HTTP ${resp.code} code=$code")
                 }
                 val root = runCatching { JSONObject(text) }.getOrElse {
-                    return TokenResult.Fail("响应不是 JSON：${text.take(100)}")
+                    return TokenResult.Fail("响应不是 JSON")
                 }
                 val code = root.optInt("code", 0)
                 if (code == CODE_TOKEN_NOT_READY) return TokenResult.Pending
@@ -224,10 +224,10 @@ object BuddyLogin {
                 if (!resp.isSuccessful) {
                     val code = runCatching { JSONObject(text).optInt("code", -1) }.getOrDefault(-1)
                     return if (code == CODE_ACCOUNT_NOT_READY) AccountResult.Pending
-                    else AccountResult.Fail("HTTP ${resp.code} code=$code：${text.take(100)}")
+                    else AccountResult.Fail("HTTP ${resp.code} code=$code")
                 }
                 val root = runCatching { JSONObject(text) }.getOrElse {
-                    return AccountResult.Fail("响应不是 JSON：${text.take(100)}")
+                    return AccountResult.Fail("响应不是 JSON")
                 }
                 val code = root.optInt("code", 0)
                 if (code == CODE_ACCOUNT_NOT_READY) return AccountResult.Pending

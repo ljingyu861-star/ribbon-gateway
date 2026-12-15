@@ -70,7 +70,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     override val id = "minimax"
     override val displayName = "MiniMax Code"
-    override val vendor = "MiniMax · Code"
+    override val vendor = "MiniMax"
     override val brandColor = 0xFFE4007FL
     override val defaultModel = "MiniMax-M3"
 

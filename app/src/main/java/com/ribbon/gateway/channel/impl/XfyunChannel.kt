@@ -58,7 +58,7 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     override val id = "xfyun"
     override val displayName = "讯飞星辰"
-    override val vendor = "讯飞 · 星辰"
+    override val vendor = "讯飞"
     override val brandColor = 0xFF1E6FFF
 
     /** cookie 登录：网页登录后用 cookie 换 api_key。 */

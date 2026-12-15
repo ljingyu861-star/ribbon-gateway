@@ -25,10 +25,7 @@ import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.async
-import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -50,7 +47,6 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             daily = true,
             repeatable = false,
             activityScoped = false,
-            claimableTasks = true,
         ),
         refresh = RefreshCapability(
             supported = true,
@@ -67,7 +63,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
 
     override val id = "dumate"
     override val displayName = "Dumate 搭子"
-    override val vendor = "百度 · 搭子"
+    override val vendor = "百度"
     override val brandColor = 0xFF2932E1
     override val loginKind = Channel.LoginKind.OAUTH
     override val defaultModel = "deepseek-v41-flash"

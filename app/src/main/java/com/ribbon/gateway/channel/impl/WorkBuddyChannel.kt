@@ -774,8 +774,8 @@ object WorkBuddyChannel : WorkBuddyBase(
 /** 国际站：www.workbuddy.ai，无企业模型端点，首条必须 system，续期寿命 365 天 FIXED。 */
 object WorkBuddyIntlChannel : WorkBuddyBase(
     id = "buddy_intl",
-    displayName = "WorkBuddy 国际版",
-    vendor = "Tencent WorkBuddy",
+    displayName = "WorkBuddy",
+    vendor = "腾讯 · 国际",
     base = "https://www.workbuddy.ai",
     modelPaths = listOf("/v3/config"),
     extraModelIds = listOf(
