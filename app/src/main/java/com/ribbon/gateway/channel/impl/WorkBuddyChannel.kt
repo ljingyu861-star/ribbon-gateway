@@ -462,6 +462,8 @@ open class WorkBuddyBase(
                         ?.let { o.put("max_output_tokens", it) }
                     if (m.optBoolean("supportsToolCall", false)) o.put("supports_tools", true)
                     if (m.optBoolean("supportsReasoning", false)) o.put("supports_reasoning", true)
+                    // 上游 supportsImages 标图片输入能力；漏了客户端不知道哪些模型能发图
+                    if (m.optBoolean("supportsImages", false)) o.put("supports_images", true)
                     meta.putIfAbsent(id, o)
                 }
             }

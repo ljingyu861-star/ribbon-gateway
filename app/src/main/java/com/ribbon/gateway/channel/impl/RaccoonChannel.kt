@@ -416,6 +416,16 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                             p.optInt("max_tokens", 0).takeIf { it > 0 }
                                 ?.let { o.put("max_output_tokens", it) }
                         }
+                        // 上游用 tags 里的 vision 标视觉能力；漏了客户端不知道能发图
+                        val tags = m.optJSONArray("tags")
+                        if (tags != null) {
+                            for (k in 0 until tags.length()) {
+                                if (tags.optString(k).equals("vision", ignoreCase = true)) {
+                                    o.put("supports_images", true)
+                                    break
+                                }
+                            }
+                        }
                         meta.add(o)
                     }
                 }
