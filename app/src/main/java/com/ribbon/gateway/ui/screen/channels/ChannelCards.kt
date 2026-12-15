@@ -96,13 +96,13 @@ internal fun ChannelAvatar(channel: Channel, size: Dp = WbTheme.dimens.iconBox) 
             // 原图铺满圆角容器：不加底色、不内缩
             Image(
                 painter = painterResource(id = resId),
-                contentDescription = channel.displayName,
+                contentDescription = ChannelRegistry.labelOf(channel.id),
                 modifier = Modifier.size(size),
                 contentScale = ContentScale.Fit,
             )
         } else {
             ChText(
-                text = channel.displayName.take(1),
+                text = ChannelRegistry.labelOf(channel.id).take(1),
                 style = WbTheme.type.heading,
                 color = Color.White,
                 weight = FontWeight.Bold,
@@ -126,7 +126,9 @@ internal fun ChannelCard(
             Spacer(Modifier.width(WbTheme.dimens.md))
             Column(Modifier.weight(1f)) {
                 ChText(
-                    text = channel.displayName,
+                    // 用 labelOf 而不是 displayName：同名渠道（同产品多区服）
+                    // 要补区服段，否则国内版与国际版在界面上无法区分。
+                    text = ChannelRegistry.labelOf(channel.id),
                     style = WbTheme.type.body,
                     weight = FontWeight.SemiBold,
                     maxLines = 1,

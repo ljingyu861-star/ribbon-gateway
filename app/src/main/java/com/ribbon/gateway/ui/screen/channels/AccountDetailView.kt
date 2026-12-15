@@ -716,7 +716,7 @@ internal fun identityRows(acc: Account, ch: Channel?): List<Pair<String, String>
     val rows = mutableListOf<Pair<String, String>>()
     if (acc.nickname.isNotEmpty()) rows.add("昵称" to acc.nickname)
     if (acc.uid.isNotEmpty()) rows.add("uid" to acc.uid)
-    if (ch != null) rows.add("渠道" to ch.displayName)
+    if (ch != null) rows.add("渠道" to ChannelRegistry.labelOf(ch.id))
     if (acc.enterpriseId.isNotEmpty()) rows.add("企业/组织" to acc.enterpriseId)
     if (acc.expiresAtMs > 0) rows.add("有效期" to chDate(acc.expiresAtMs))
     if (acc.refreshExpiresAtMs > 0) rows.add("refresh 有效期" to chDate(acc.refreshExpiresAtMs))
