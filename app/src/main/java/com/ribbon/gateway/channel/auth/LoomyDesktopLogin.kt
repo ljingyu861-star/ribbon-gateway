@@ -44,6 +44,10 @@ object LoomyDesktopLogin {
     /** 授权有效期由上游给，实测 600 秒；本地留 5 秒余量。 */
     private const val EXPIRY_MARGIN_MS = 5_000L
 
+    /** 网关 5xx / 网络异常的重试次数与退避基数（毫秒）。 */
+    private const val POST_ATTEMPTS = 3
+    private const val RETRY_DELAY_MS = 800L
+
     private val JSON = "application/json".toMediaType()
     private val random = SecureRandom()
 
@@ -174,7 +178,7 @@ object LoomyDesktopLogin {
                 .build())
             .get().build()
         return runCatching {
-            Http.client.newCall(req).execute().use { resp ->
+            http1Client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) return null
                 val root = JSONObject(text)
@@ -250,30 +254,46 @@ object LoomyDesktopLogin {
                 .build())
             .post(body.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON))
             .build()
-        return try {
-            Http.client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                val root = runCatching { JSONObject(text) }.getOrNull()
-                if (root == null) {
-                    // 网关故障（5xx）时上游回 HTML 错误页，不是业务错误：
-                    // 说清是上游临时问题、可以重试，别让用户以为账号有问题。
-                    Post.Fail(
-                        if (resp.code in 500..599) {
-                            "上游服务暂时不可用（HTTP ${resp.code}），请稍后重试"
-                        } else {
-                            "HTTP ${resp.code} 响应不是 JSON"
-                        }
-                    )
-                } else if (!resp.isSuccessful && !root.has("success")) {
-                    Post.Fail("HTTP ${resp.code}")
-                } else {
-                    Post.Ok(root)
+        // 上游 nginx 在 HTTP/2 下回 502 的概率明显更高（实测 H2 失败 6/12，H1.1 只有 2/12），
+        // 登录请求量小、不吃 H2 的多路复用，固定走 HTTP/1.1 更稳。
+        // 5xx 是 nginx 自己的网关错误，与请求内容无关，原样重试即可。
+        var last: Post = Post.Fail("未发起请求")
+        repeat(POST_ATTEMPTS) { attempt ->
+            val r = runCatching {
+                http1Client.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    val root = runCatching { JSONObject(text) }.getOrNull()
+                    when {
+                        root != null && (resp.isSuccessful || root.has("success")) ->
+                            Post.Ok(root)
+                        // 网关故障（5xx）时上游回 HTML 错误页，不是业务错误：可重试
+                        resp.code in 500..599 ->
+                            Post.Fail("上游服务暂时不可用（HTTP ${resp.code}），请稍后重试")
+                        root == null ->
+                            Post.Fail("HTTP ${resp.code} 响应不是 JSON")
+                        else -> Post.Fail("HTTP ${resp.code}")
+                    }
                 }
+            }.getOrElse { e ->
+                RLog.e("LoomyDesktop", "请求失败 $path", e)
+                Post.Fail("${e.javaClass.simpleName}: ${e.message ?: "请求异常"}")
             }
-        } catch (e: Exception) {
-            RLog.e("LoomyDesktop", "请求失败 $path", e)
-            Post.Fail("${e.javaClass.simpleName}: ${e.message ?: "请求异常"}")
+            last = r
+            // 业务层失败不重试（重试结果一样），只重试网关 5xx 与网络异常
+            val retryable = r is Post.Fail && r.message.let {
+                it.contains("上游服务暂时不可用") || it.contains("Exception") || it.contains("Error")
+            }
+            if (!retryable || attempt == POST_ATTEMPTS - 1) return r
+            Thread.sleep(RETRY_DELAY_MS * (attempt + 1))
         }
+        return last
+    }
+
+    /** 登录请求专用：只走 HTTP/1.1，避免上游 nginx 在 H2 下回 502。 */
+    private val http1Client: okhttp3.OkHttpClient by lazy {
+        Http.client.newBuilder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .build()
     }
 
     /** 上游错误码 → 可读文案。 */
