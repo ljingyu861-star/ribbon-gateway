@@ -712,9 +712,36 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 extra = JSONObject()
                     .put("login_via", "cookie")
                     .put("user_id", strOf(me, "user_id", "userId"))
-                    .put("open_id", strOf(me, "open_id", "openId")),
+                    .put("open_id", strOf(me, "open_id", "openId"))
+                    .apply { putUserProfile(me) },
             )
         }
+
+    /**
+     * 把 userMe 的账号画像落进 extra。
+     *
+     * 实测返回 21 个字段，这里留有信息量的。
+     * 手机号上游给的是明文，只存脱敏形式。
+     */
+    private fun JSONObject.putUserProfile(me: JSONObject) {
+        strOf(me, "auth_provider").takeIf { it.isNotEmpty() }?.let { put("auth_provider", it) }
+        strOf(me, "edition").takeIf { it.isNotEmpty() }?.let { put("edition", it) }
+        strOf(me, "uk").takeIf { it.isNotEmpty() }?.let { put("uk", it) }
+        // status=1 且 restriction_mask=0 表示账号正常；非此组合要能看出来
+        me.opt("status")?.let { put("status", it) }
+        me.opt("restriction_mask")?.let { put("restriction_mask", it) }
+        // 语义未确认：实测 10/12 个号是 frozen，但 status=1 / mask=0 都正常，
+        // 不当作风控依据，只落盘供排查。
+        strOf(me, "freeze_status").takeIf { it.isNotEmpty() }?.let { put("freeze_status", it) }
+        strOf(me, "phone").takeIf { it.length >= 11 }
+            ?.let { put("phone_masked", it.take(3) + "****" + it.takeLast(4)) }
+        strOf(me, "email").takeIf { it.isNotEmpty() }?.let { put("email", it) }
+        // entitlementInit 里有套餐信息
+        me.optJSONObject("entitlementInit")?.let { e ->
+            strOf(e, "currentPlanCode").takeIf { it.isNotEmpty() }?.let { put("plan_code", it) }
+            strOf(e, "loginType").takeIf { it.isNotEmpty() }?.let { put("entitlement_login_type", it) }
+        }
+    }
 
     /** 用 cookie 取用户信息。 */
     private fun userMe(cookie: String): JSONObject? {
