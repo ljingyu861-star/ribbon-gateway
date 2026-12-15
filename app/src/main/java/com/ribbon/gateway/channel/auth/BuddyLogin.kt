@@ -357,7 +357,7 @@ object BuddyLogin {
     }
 
     /** 绝对到期时间：绝对秒/毫秒 → 相对秒 → JWT exp，取第一个有效的。 */
-    private fun absExpiry(o: JSONObject, absKey: String, relKey: String, token: String): Long {
+    internal fun absExpiry(o: JSONObject, absKey: String, relKey: String, token: String): Long {
         val abs = o.optLong(absKey, 0L)
         if (abs > 0) return if (abs > 1_000_000_000_000L) abs else abs * 1000
         val rel = o.optLong(relKey, 0L)

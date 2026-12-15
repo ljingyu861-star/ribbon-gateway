@@ -474,10 +474,10 @@ object MeooChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .put("meoo_personal_ak", personalAk)
             .put("meoo_project_id", urlId)
             .put("meoo_project_ak", projectAk)
-        val updated = account.copy(extra = extra)
+        val updated = account.copy(extra = extra, authInvalid = false)
         com.ribbon.gateway.ui.adapter.UiBridge.pool.update(
             updated.provider, updated.uid
-        ) { cur -> cur.copy(extra = updated.extra) }
+        ) { cur -> cur.copy(extra = updated.extra, authInvalid = false) }
         return updated
     }
 

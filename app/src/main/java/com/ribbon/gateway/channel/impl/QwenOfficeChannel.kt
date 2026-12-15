@@ -745,6 +745,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     .ifEmpty { account.refreshToken },
                 expiresAtMs = if (expiresIn > 0) TimeSource.millis() + expiresIn * 1000L else account.expiresAtMs,
                 issuedAtMs = TimeSource.millis(),
+                authInvalid = false,
             )
         }
     }

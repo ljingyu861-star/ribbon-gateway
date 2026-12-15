@@ -730,6 +730,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 expiresAtMs = if (expMs > 0) expMs else account.expiresAtMs,
                 refreshExpiresAtMs = if (rtExpMs > 0) rtExpMs else account.refreshExpiresAtMs,
                 issuedAtMs = TimeSource.millis(),
+                authInvalid = false,
             )
         }
     }

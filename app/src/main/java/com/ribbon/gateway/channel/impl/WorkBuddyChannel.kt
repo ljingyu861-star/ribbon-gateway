@@ -371,11 +371,16 @@ open class WorkBuddyBase(
             throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 accessToken")
         }
         val expMs = parseRefreshExpiry(data)
+        val newRefresh = data.optString("refreshToken").ifEmpty { account.refreshToken }
+        val rtExpMs = com.ribbon.gateway.channel.auth.BuddyLogin.absExpiry(
+            data, "refreshExpiresAt", "refreshExpiresIn", newRefresh,
+        )
         account.copy(
             accessToken = newToken,
-            refreshToken = data.optString("refreshToken").ifEmpty { account.refreshToken },
+            refreshToken = newRefresh,
             expiresAtMs = expMs.takeIf { it > 0L }
                 ?: jwtExpiresAt(newToken) ?: account.expiresAtMs,
+            refreshExpiresAtMs = rtExpMs.takeIf { it > 0L } ?: account.refreshExpiresAtMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
         )

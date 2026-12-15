@@ -425,7 +425,11 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             }
             if (!it.isSuccessful) throw RefreshFailure.Other("会话校验 HTTP " + it.code)
             val now = TimeSource.millis()
-            account.copy(expiresAtMs = now + SESSION_EXTEND_MS, issuedAtMs = now)
+            account.copy(
+                expiresAtMs = now + SESSION_EXTEND_MS,
+                issuedAtMs = now,
+                authInvalid = false,
+            )
         }
     }
 }

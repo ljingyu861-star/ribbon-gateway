@@ -694,10 +694,21 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             expireDur > 0 -> now + expireDur * 1000
             else -> account.expiresAtMs
         }
+        val newRefresh = r.optString("RefreshToken").ifEmpty { rt }
+        // RefreshExpireAt 与登录端点同名；秒与毫秒两种形态都认
+        val rtExpireAt = r.optLong("RefreshExpireAt", 0L)
+        val rtExpireDur = r.optLong("RefreshExpireDuration", 0L)
+        val rtExpMs = when {
+            rtExpireAt > 1_000_000_000_000L -> rtExpireAt
+            rtExpireAt > 0 -> rtExpireAt * 1000
+            rtExpireDur > 0 -> now + rtExpireDur * 1000
+            else -> 0L
+        }
         account.copy(
             accessToken = newToken,
-            refreshToken = r.optString("RefreshToken").ifEmpty { rt },
+            refreshToken = newRefresh,
             expiresAtMs = expMs,
+            refreshExpiresAtMs = rtExpMs.takeIf { it > 0L } ?: account.refreshExpiresAtMs,
             issuedAtMs = now,
             authInvalid = false,
         )
