@@ -406,11 +406,13 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             val info = runCatching {
                 wsGet(cookie, EP_USER_INFO).optJSONObject("data")?.optJSONObject("userInfo")
             }.getOrNull()
+            // 实测 nickname/nickName 恒为 null，兜底落到 mobile —— 那是明文手机号，
+            // 直接当昵称会把完整号码显示在界面上，这里脱敏。
             val nick = nickname.ifEmpty {
                 info?.optString("nickname").orEmpty()
                     .ifEmpty { info?.optString("nickName").orEmpty() }
-                    .ifEmpty { info?.optString("mobile").orEmpty() }
-                    .ifEmpty { info?.optString("telephone").orEmpty() }
+                    .ifEmpty { maskPhone(info?.optString("mobile").orEmpty()) }
+                    .ifEmpty { maskPhone(info?.optString("telephone").orEmpty()) }
             }.ifEmpty { "星辰 " + seed.takeLast(6) }
             Account(
                 uid = uidOf(seed),
@@ -420,8 +422,40 @@ object XfyunChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 refreshToken = cookie,
                 expiresAtMs = TimeSource.millis() + COOKIE_TTL_MS,
                 issuedAtMs = TimeSource.millis(),
+                extra = JSONObject()
+                    .put("login_via", "cookie")
+                    .apply { putUserInfo(info) },
             )
         }
+
+    /** 手机号脱敏：130****0083。非 11 位原样返回。 */
+    private fun maskPhone(p: String): String =
+        if (p.length == 11) p.take(3) + "****" + p.takeLast(4) else p
+
+    /**
+     * 把 userInfo 的非空字段落进 extra。
+     *
+     * 实测返回 28 个字段，但绝大多数是 null（nickname/email/realName/company…）。
+     * 只落有值的；uid 上游给了真实值，记下来供排查（账号 uid 仍用 cookie 派生，
+     * 改成上游 uid 会让已有账号的 uid 变化、账号池出现重复号）。
+     */
+    private fun JSONObject.putUserInfo(info: JSONObject?) {
+        if (info == null) return
+        info.optString("uid").takeIf { it.isNotEmpty() }?.let { put("upstream_uid", it) }
+        info.optString("nickname").takeIf { it.isNotEmpty() }?.let { put("nickname", it) }
+        info.optString("email").takeIf { it.isNotEmpty() }?.let { put("email", it) }
+        info.optString("realName").takeIf { it.isNotEmpty() }?.let { put("real_name", it) }
+        info.optString("userType").takeIf { it.isNotEmpty() }?.let { put("user_type", it) }
+        info.optString("company").takeIf { it.isNotEmpty() }?.let { put("company", it) }
+        info.optString("registrationTime").takeIf { it.isNotEmpty() }
+            ?.let { put("registration_time", it) }
+        info.optString("registerFrom").takeIf { it.isNotEmpty() }?.let { put("register_from", it) }
+        info.optString("country").takeIf { it.isNotEmpty() }?.let { put("country", it) }
+        info.optString("province").takeIf { it.isNotEmpty() }?.let { put("province", it) }
+        info.optString("city").takeIf { it.isNotEmpty() }?.let { put("city", it) }
+        // mobile / login 是明文手机号，只存脱敏形式
+        info.optString("mobile").takeIf { it.isNotEmpty() }?.let { put("mobile_masked", maskPhone(it)) }
+    }
 
     // ── 对话 ──────────────────────────────────────────────────────────
 
