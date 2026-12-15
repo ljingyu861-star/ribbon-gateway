@@ -649,16 +649,25 @@ open class WorkBuddyBase(
                 val active = !isExpiredStatus &&
                     !(expiredAt > 0 && TimeSource.millis() >= expiredAt) &&
                     !(deductionEnd > 0 && TimeSource.millis() >= deductionEnd)
-                val remaining = preciseNum(item, "CycleCapacityRemain")
-                sawRemaining = sawRemaining || item.has("CycleCapacityRemain")
-                val amount = preciseNum(item, "CycleCapacitySize")
+                // 周期口径优先，回退总量口径。实测有效包 CycleCapacityRemain=0 而
+                // CapacityRemain=500（周期内已用满但总量未耗），只读 Cycle 会算出 0，
+                // 界面误报「额度用尽」。
+                val cycleRemain = preciseNum(item, "CycleCapacityRemain")
+                val capRemain = preciseNum(item, "CapacityRemain")
+                val remaining = if (cycleRemain > 0) cycleRemain else capRemain
+                sawRemaining = sawRemaining ||
+                    item.has("CycleCapacityRemain") || item.has("CapacityRemain")
+                val cycleSize = preciseNum(item, "CycleCapacitySize")
+                val amount = if (cycleSize > 0) cycleSize else preciseNum(item, "CapacitySize")
                 if (active && remaining > 0) total += remaining
+                val cycleUsed = preciseNum(item, "CycleCapacityUsed")
+                val used = if (cycleUsed > 0) cycleUsed else preciseNum(item, "CapacityUsed")
                 packages.add(
                     CreditPackage(
                         name = name,
                         remaining = remaining,
                         total = amount,
-                        used = preciseNum(item, "CycleCapacityUsed"),
+                        used = used,
                         unit = "积分",
                     )
                 )
