@@ -234,9 +234,11 @@ class ModelsPage : WbPage {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CcText(
-                        text = "校验中 " + probeDone + "/" + probeTotal,
+                        text = "校验中 " + probeDone + "/" + probeTotal + "，原因显示在模型下方",
                         style = tokens.label,
                         color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -484,6 +486,7 @@ private fun ModelCard(
     }
     // 校验结果随 probeVersion 重新读取（在校验完成后刷新徽章与开关）。
     val probe = remember(modelKey, probeVersion) { ModelPrefs.probeState(context, modelKey) }
+    val probeNote = remember(modelKey, probeVersion) { ModelPrefs.probeNote(context, modelKey) }
     LaunchedEffect(modelKey, probeVersion) { checked = ModelPrefs.isVisible(context, modelKey) }
 
     WbCard() {
@@ -514,6 +517,17 @@ private fun ModelCard(
                             modifier = Modifier.padding(top = tokens.gapXs),
                         )
                     }
+                }
+                // 不可用时展示判定原因
+                if (probe == 2 && probeNote.isNotEmpty()) {
+                    CcText(
+                        text = probeNote,
+                        style = tokens.label,
+                        color = tokens.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = tokens.gapXs),
+                    )
                 }
             }
             com.ribbon.gateway.ui.screen.channels.ChSwitch(
@@ -547,6 +561,9 @@ private fun CenterHint(tokens: ConsoleTokens, text: String) {
     }
 }
 
+/** 一次探测的结论：可用与否，以及不可用时的原因。 */
+private data class ProbeOutcome(val ok: Boolean, val note: String)
+
 /**
  * 深度校验：对每个模型用真实 chat 请求验证可用性。
  * 只把「上游真的返回了数据」判为可用；模型级错误（不存在/无权限）判为不可用，
@@ -575,8 +592,8 @@ private suspend fun probeModels(
         models.map { item ->
             async(Dispatchers.IO) {
                 sem.withPermit {
-                    val ok = probeOne(ch, accounts, item.id)
-                    ModelPrefs.applyProbeResult(ctx, "$pid/${item.id}", ok)
+                    val outcome = probeOne(ch, accounts, item.id)
+                    ModelPrefs.applyProbeResult(ctx, "$pid/${item.id}", outcome.ok, outcome.note)
                     onProgress(counter.incrementAndGet(), item.id)
                 }
             }
@@ -584,12 +601,13 @@ private suspend fun probeModels(
     }
 }
 
-/** 单模型探测：返回 true 表示上游确实能返回内容。 */
+/** 单模型探测：上游确实能返回内容才算可用，否则给出原因。 */
 private suspend fun probeOne(
     ch: ChatChannel,
     accounts: List<com.ribbon.gateway.store.Account>,
     modelId: String,
-): Boolean {
+): ProbeOutcome {
+    var lastNote = ""
     for (acc in accounts.take(3)) {
         val body = org.json.JSONObject()
             .put("model", modelId)
@@ -606,6 +624,7 @@ private suspend fun probeOne(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            lastNote = "请求异常：" + (e.message ?: e.javaClass.simpleName)
             continue
         }
         when (result) {
@@ -624,7 +643,8 @@ private suspend fun probeOne(
                     read > 0
                 }.getOrDefault(false)
                 runCatching { stream.close() }
-                if (ok) return true
+                if (ok) return ProbeOutcome(true, "")
+                lastNote = "上游连上了但 30 秒内没有返回任何内容"
             }
             is com.ribbon.gateway.channel.ChatResult.Failed -> {
                 when (result.kind) {
@@ -632,12 +652,31 @@ private suspend fun probeOne(
                     com.ribbon.gateway.channel.ErrorKind.ModelGone,
                     com.ribbon.gateway.channel.ErrorKind.PolicyBlocked,
                     com.ribbon.gateway.channel.ErrorKind.ParamError,
-                    -> return false
+                    -> return ProbeOutcome(false, probeNoteOf(result))
                     // 账号级问题：换下一个账号再判断
-                    else -> Unit
+                    else -> lastNote = probeNoteOf(result)
                 }
             }
         }
     }
-    return false
+    return ProbeOutcome(false, lastNote.ifEmpty { "所有账号都没有返回内容" })
+}
+
+/** 把上游失败归一成一句原因。 */
+private fun probeNoteOf(result: com.ribbon.gateway.channel.ChatResult.Failed): String {
+    val base = when (result.kind) {
+        com.ribbon.gateway.channel.ErrorKind.ModelGone -> "上游没有这个模型"
+        com.ribbon.gateway.channel.ErrorKind.PolicyBlocked -> "当前账号没有该模型权限"
+        com.ribbon.gateway.channel.ErrorKind.ParamError -> "上游拒绝了这次请求的参数"
+        com.ribbon.gateway.channel.ErrorKind.Quota -> "账号额度已用尽"
+        com.ribbon.gateway.channel.ErrorKind.AuthInvalid -> "账号登录已过期"
+        com.ribbon.gateway.channel.ErrorKind.RateLimited,
+        com.ribbon.gateway.channel.ErrorKind.ModelRateLimited,
+        -> "被上游限流，稍后重试"
+        com.ribbon.gateway.channel.ErrorKind.ClientFingerprint -> "客户端指纹被上游拒绝"
+        com.ribbon.gateway.channel.ErrorKind.Queued -> "上游排队中，没有轮到"
+        com.ribbon.gateway.channel.ErrorKind.Unknown -> "上游返回了无法识别的错误"
+    }
+    // 附状态码，不带原始响应体
+    return if (result.code > 0) "$base（HTTP ${result.code}）" else base
 }
