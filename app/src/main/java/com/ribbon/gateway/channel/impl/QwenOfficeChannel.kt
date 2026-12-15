@@ -323,10 +323,8 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 if (calls.length() > 0) {
                     val turn = JSONObject().put("role", "assistant").put("tool_calls", calls)
                     val said = contentText(m.opt("content"))
-                    if (said.isNotEmpty()) {
-                        turn.put("content", JSONArray().put(JSONObject()
-                            .put("type", "text").put("text", said)))
-                    }
+                    val blocks = buildContentBlocks(m.opt("content"), said)
+                    if (blocks.length() > 0) turn.put("content", blocks)
                     out.put(turn)
                     continue
                 }
@@ -334,11 +332,26 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
             val text = contentText(m.opt("content"))
             if (text.isEmpty() && role != "user") continue
-            out.put(JSONObject()
-                .put("role", role)
-                .put("content", JSONArray().put(JSONObject()
-                    .put("type", "text")
-                    .put("text", text))))
+            val blocks = buildContentBlocks(m.opt("content"), text)
+            out.put(JSONObject().put("role", role).put("content", blocks))
+        }
+        return out
+    }
+
+    /**
+     * content 块数组。纯文本请求与原来一样只发一个 text 块；有图片块时一并带上，
+     * 否则客户端按「支持图片」发了图，这里却静默丢掉。
+     */
+    private fun buildContentBlocks(raw: Any?, text: String): JSONArray {
+        val out = JSONArray()
+        if (text.isNotEmpty()) {
+            out.put(JSONObject().put("type", "text").put("text", text))
+        }
+        if (raw is JSONArray) {
+            for (i in 0 until raw.length()) {
+                val b = raw.optJSONObject(i) ?: continue
+                if (b.optString("type") == "image_url") out.put(b)
+            }
         }
         return out
     }
