@@ -372,15 +372,16 @@ open class WorkBuddyBase(
         }
         val expMs = parseRefreshExpiry(data)
         val newRefresh = data.optString("refreshToken").ifEmpty { account.refreshToken }
-        // refresh 票到期：上游不给就沿用旧值。不用 absExpiry——它的 JWT 兜底是给
-        // accessToken 设计的，refresh_token 不是 JWT，解不出 exp 会退化成 0。
+        // refresh 票到期：响应字段优先，都没有就解 refresh_token 自己的 JWT exp。
+        // 实测 buddy 的 refresh_token 是 JWT（寿命 720h，国际版与 access 同刻到期），
+        // 解得出就用；解不出（非 JWT）退 0，沿用旧值。
         val rtAbs = data.optLong("refreshExpiresAt", 0L)
         val rtRel = data.optLong("refreshExpiresIn", 0L)
         val rtExpMs = when {
             rtAbs > 1_000_000_000_000L -> rtAbs
             rtAbs > 0 -> rtAbs * 1000
             rtRel > 0 -> TimeSource.millis() + rtRel * 1000
-            else -> 0L
+            else -> jwtExpiresAt(newRefresh) ?: 0L
         }
         account.copy(
             accessToken = newToken,
