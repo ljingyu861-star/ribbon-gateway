@@ -192,6 +192,18 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                         val rate = data?.optDouble("rate", Double.NaN) ?: Double.NaN
                         if (!rate.isNaN() && rate >= 0) o.put("credits", "x$rate")
                     }
+                    // 上下文窗口按环境分组，取 dev
+                    c.optJSONObject("context_window_tokens")?.optInt("dev", 0)
+                        ?.takeIf { it > 0 }?.let { o.put("max_input_tokens", it) }
+                    // 图片输入：display_config.multimodal 或费率配置里的 multimodal.enable
+                    if (disp?.optBoolean("multimodal", false) == true ||
+                        rateCfg?.optJSONObject("multimodal")?.optBoolean("enable", false) == true
+                    ) {
+                        o.put("supports_images", true)
+                    }
+                    if (rateCfg?.optJSONObject("reasoning")?.optBoolean("enable", false) == true) {
+                        o.put("supports_reasoning", true)
+                    }
                     meta.add(o)
                 }
             }
