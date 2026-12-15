@@ -288,11 +288,16 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
         // refresh 响应通常不带 expires_at，用新票 JWT 的 exp 定到期
         val expiresMs = expiresMsOf(data.opt("expires_at")).takeIf { it > 0L }
             ?: jwtExpMs(newToken).takeIf { it > 0L } ?: account.expiresAtMs
+        val newRefresh = data.optString("refresh_token")
+            .takeIf { it.isNotEmpty() && it != "null" } ?: account.refreshToken
+        // refresh_token 自身是 JWT（寿命 720h），解 exp 定它的到期；解不出沿用旧值。
+        // 不更新会让导入进来的脏值一直留着，调度器会误判 refresh 票已过期。
+        val rtExpMs = jwtExpMs(newRefresh).takeIf { it > 0L } ?: account.refreshExpiresAtMs
         account.copy(
             accessToken = newToken,
-            refreshToken = data.optString("refresh_token")
-                .takeIf { it.isNotEmpty() && it != "null" } ?: account.refreshToken,
+            refreshToken = newRefresh,
             expiresAtMs = expiresMs,
+            refreshExpiresAtMs = rtExpMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
         )
