@@ -33,7 +33,7 @@ fun StLoginDialog(
                 LaunchedEffect(Unit) {
                     android.widget.Toast.makeText(
                         context,
-                        channel.displayName + " 还没有配置网页登录地址",
+                        ChannelRegistry.labelOf(channel.id) + " 还没有配置网页登录地址",
                         android.widget.Toast.LENGTH_LONG,
                     ).show()
                     onDismiss()
@@ -53,7 +53,7 @@ fun StLoginDialog(
                             } else {
                                 android.widget.Toast.makeText(
                                     context,
-                                    channel.displayName + " 登录失败：网页登录态换不到凭据，请确认已登录后重试",
+                                    ChannelRegistry.labelOf(channel.id) + " 登录失败：网页登录态换不到凭据，请确认已登录后重试",
                                     android.widget.Toast.LENGTH_LONG,
                                 ).show()
                             }
@@ -93,7 +93,7 @@ fun StLoginDialog(
                     runCatching {
                         val proto = channel as? com.ribbon.gateway.channel.auth.DeviceCodeProtocol
                             ?: (channel as? com.ribbon.gateway.channel.impl.MiniMaxChannel)?.deviceLogin
-                            ?: error("${channel.displayName} 暂不支持设备码登录")
+                            ?: error("${ChannelRegistry.labelOf(channel.id)} 暂不支持设备码登录")
                         proto.start()
                     }
                 },
@@ -119,7 +119,7 @@ fun StLoginDialog(
                 LaunchedEffect(Unit) {
                     android.widget.Toast.makeText(
                         context,
-                        channel.displayName + " 还没有配置网页登录地址",
+                        ChannelRegistry.labelOf(channel.id) + " 还没有配置网页登录地址",
                         android.widget.Toast.LENGTH_LONG,
                     ).show()
                     onDismiss()
@@ -139,7 +139,7 @@ fun StLoginDialog(
                             } else {
                                 android.widget.Toast.makeText(
                                     context,
-                                    channel.displayName + " 登录失败：网页登录态换不到凭据，请确认已登录后重试",
+                                    ChannelRegistry.labelOf(channel.id) + " 登录失败：网页登录态换不到凭据，请确认已登录后重试",
                                     android.widget.Toast.LENGTH_LONG,
                                 ).show()
                             }
@@ -193,7 +193,7 @@ fun StLoginDialog(
 
             LaunchedEffect(channel.id) {
                 if (proto == null) {
-                    startError = channel.displayName + " 未实现授权登录协议"
+                    startError = ChannelRegistry.labelOf(channel.id) + " 未实现授权登录协议"
                     return@LaunchedEffect
                 }
                 // start 可能发网络（BuddyLogin.fetchState 是阻塞调用），切 IO 防主线程网络异常
@@ -216,7 +216,7 @@ fun StLoginDialog(
                     LaunchedEffect(startError) {
                         android.widget.Toast.makeText(
                             context,
-                            channel.displayName + " 登录失败：" + startError,
+                            ChannelRegistry.labelOf(channel.id) + " 登录失败：" + startError,
                             android.widget.Toast.LENGTH_LONG,
                         ).show()
                         onDismiss()
@@ -370,7 +370,7 @@ private fun smsProtocolOf(channel: Channel): com.ribbon.gateway.channel.auth.Sms
  */
 private suspend fun sendSmsCode(channel: Channel, phone: String) {
     val proto = smsProtocolOf(channel)
-        ?: error("${channel.displayName} 暂不支持短信登录，请改用浏览器登录")
+        ?: error("${ChannelRegistry.labelOf(channel.id)} 暂不支持短信登录，请改用浏览器登录")
     proto.sendCode(phone)
 }
 
@@ -381,7 +381,7 @@ private suspend fun submitSmsLogin(
     code: String,
 ): com.ribbon.gateway.store.Account {
     val proto = smsProtocolOf(channel)
-        ?: error("${channel.displayName} 暂不支持短信登录")
+        ?: error("${ChannelRegistry.labelOf(channel.id)} 暂不支持短信登录")
     return proto.submit(phone, code)
 }
 

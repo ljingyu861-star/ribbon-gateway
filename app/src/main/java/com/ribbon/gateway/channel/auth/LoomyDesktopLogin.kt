@@ -255,7 +255,15 @@ object LoomyDesktopLogin {
                 val text = resp.body?.string().orEmpty()
                 val root = runCatching { JSONObject(text) }.getOrNull()
                 if (root == null) {
-                    Post.Fail("HTTP ${resp.code} 响应不是 JSON")
+                    // 网关故障（5xx）时上游回 HTML 错误页，不是业务错误：
+                    // 说清是上游临时问题、可以重试，别让用户以为账号有问题。
+                    Post.Fail(
+                        if (resp.code in 500..599) {
+                            "上游服务暂时不可用（HTTP ${resp.code}），请稍后重试"
+                        } else {
+                            "HTTP ${resp.code} 响应不是 JSON"
+                        }
+                    )
                 } else if (!resp.isSuccessful && !root.has("success")) {
                     Post.Fail("HTTP ${resp.code}")
                 } else {

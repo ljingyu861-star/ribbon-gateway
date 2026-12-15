@@ -597,7 +597,7 @@ private fun ChannelDetailScreen(
         item(key = "header") {
             Spacer(Modifier.height(ChSpace.topInset))
             DetailHeader(
-                title = channel?.displayName ?: channelId,
+                title = channel?.let { ChannelRegistry.labelOf(it.id) } ?: channelId,
                 subtitle = (channel?.vendor ?: "") + " · " + mine.size + " 个账号",
                 onBack = onBack,
                 onImport = {
