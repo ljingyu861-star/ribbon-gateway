@@ -245,8 +245,11 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val rt = d.optString("refresh_token")
             .ifEmpty { d.optString("refreshToken") }
             .ifEmpty { cookies.joinToString("; ") }
+        // 实测登录响应不带 user_id / user.id，uid 要从 access_token 的 sub 取
+        // （形如 pu-01a13652-…）；读不到才退回手机号哈希。
         val uid = d.optString("user_id")
             .ifEmpty { d.optJSONObject("user")?.optString("id").orEmpty() }
+            .ifEmpty { jwtSub(at) }
             .ifEmpty {
                 "phone-" + java.security.MessageDigest.getInstance("SHA-256")
                     .digest(phone.toByteArray(Charsets.UTF_8))
@@ -525,6 +528,11 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
             } ?: account.refreshToken,
             expiresAtMs = jwtExp(newAccess).takeIf { it > 0 } ?: account.expiresAtMs,
+            // 实测 access 与 refresh 两个 token 的 exp 相同，续期后一并更新；
+            // 只更新 access 会让 refresh_expires_at 一直是旧值（数据失真，不影响续期判定）。
+            refreshExpiresAtMs = account.refreshToken
+                .let { cookieValue(it, "raccoon_refresh_token").ifEmpty { newAccess } }
+                .let { jwtExp(it) }.takeIf { it > 0 } ?: account.refreshExpiresAtMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
         )
