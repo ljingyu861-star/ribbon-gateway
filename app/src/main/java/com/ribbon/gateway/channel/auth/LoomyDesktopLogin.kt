@@ -162,7 +162,6 @@ object LoomyDesktopLogin {
         // completionToken 只是一次性的「确认安装」凭证，43 字符，不是 session——
         // 拿它当 token 头会让 userInfo 和业务端点都认不出凭据。
         val cookie = root.setCookies.joinToString("; ") { it.substringBefore(";") }
-        // 业务端点（loomyad）要的是裸 token 值，不是整串 Cookie：优先取会话 Cookie 的值
         val fromCookie = cookie.split(";")
             .map { it.trim() }
             .firstOrNull { it.startsWith("$SESSION_COOKIE=") }
@@ -173,7 +172,14 @@ object LoomyDesktopLogin {
             data.optString("session").ifEmpty { data.optString("token") }
         }
         if (session.isEmpty()) {
-            return ExchangeResult.Fail("响应里没有登录凭据（既无会话 Cookie 也无 session 字段）")
+            // 把看到的线索说出来，别再让人猜：Cookie 键名与响应体字段名都列上
+            val cookieKeys = cookie.split(";").map { it.trim().substringBefore("=") }
+                .filter { it.isNotEmpty() }
+            val dataKeys = data.keys().asSequence().toList()
+            return ExchangeResult.Fail(
+                "响应里没有登录凭据" +
+                    "（Cookie 键=$cookieKeys，data 字段=$dataKeys）"
+            )
         }
         return ExchangeResult.Ok(session, completionToken, cookie)
     }

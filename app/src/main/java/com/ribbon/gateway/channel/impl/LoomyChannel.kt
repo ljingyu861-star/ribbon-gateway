@@ -63,8 +63,11 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     /** 主域名（含 /api/v1 前缀）。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
 
+    /** workspace 域：会话校验、积分概览等都在这里，凭据是 token 头（客户端 workspace 协议）。 */
+    private const val WORKSPACE_BASE = "https://loomy.xunfei.cn"
+
     /** 会话校验端点：确认 session 在上游仍然有效（客户端 workspace 协议）。 */
-    private const val SESSION_CHECK_URL = "https://loomy.xunfei.cn/api/workspace/auth/me"
+    private const val SESSION_CHECK_URL = "$WORKSPACE_BASE/api/workspace/auth/me"
 
     /** 客户端身份头与取值：官方桌面端 2.0.2 的标识。 */
     private const val H_CLIENT = "X-Loomy-Client"
@@ -86,7 +89,13 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     private const val EP_CHAT = "/chat/completions"
 
-    private const val EP_BALANCE = "/points/balance"
+    /**
+     * 积分概览。走 workspace 域（官方客户端 PointsClient 继承 WorkspaceClient），
+     * 不是 loomyad 的 `/points/balance` —— 后者是旧短信登录时代的端点，字段结构已变。
+     *
+     * 实测响应：`{success, data:{permanent, daily, dailyCheckIn:{status,amount,businessDate,resetsAt}}}`。
+     */
+    private const val EP_POINTS_SUMMARY = "/api/workspace/auth/points-summary"
 
     private const val EP_MODELS = "/models"
 
@@ -200,16 +209,26 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     }
 
     /**
-     * 额度查询：GET /points/balance。业务码是字符串 "000000"。
-     * balance = 永久积分，dailyBalance = 每日积分（隔天重置），
-     * availableBalance = 可用总额（balance + dailyBalance）。
+     * 额度查询：`GET /api/workspace/auth/points-summary`（官方客户端 PointsClient 的端点）。
+     *
+     * 实测响应结构：
+     * ```
+     * {"success":true,"data":{
+     *   "permanent":5000, "daily":0,
+     *   "dailyCheckIn":{"status":"available","amount":5000,
+     *                   "businessDate":"2026-12-16","resetsAt":"2026-12-16T16:00:00.000Z"}}}
+     * ```
+     * 注意不是 loomyad 的 `balance`/`dailyBalance`/`availableBalance` —— 那套字段名已废弃。
      */
     override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
-        val url = BASE + EP_BALANCE
+        if (account.accessToken.isEmpty()) return@withContext null
         try {
             val req = Request.Builder()
-                .url(url)
-                .headers(headers(account).toHeaders())
+                .url(WORKSPACE_BASE + EP_POINTS_SUMMARY)
+                .header("token", account.accessToken)
+                .header("Accept", "application/json")
+                .header("User-Agent", CLIENT_UA)
+                .header(H_CLIENT, CLIENT_MARK)
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
@@ -219,19 +238,16 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             if (code !in 200..299) return@withContext null
 
             val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-            // 业务码是字符串 "000000"，不是数字
-            if (o.optString("code") != OK_CODE) return@withContext null
+            if (!o.optBoolean("success", false)) return@withContext null
             val data = o.optJSONObject("data") ?: return@withContext null
 
-            // 三个余额字段全缺判失败，不落 0（0 的语义是已用光）
-            if (!data.has("balance") && !data.has("dailyBalance") &&
-                !data.has("availableBalance")
-            ) {
+            // 余额字段全缺判失败，不落 0（0 的语义是已用光）
+            if (!data.has("permanent") && !data.has("daily")) {
                 return@withContext null
             }
-            val permanent = data.optDouble("balance", 0.0)
-            val daily = data.optDouble("dailyBalance", 0.0)
-            val available = data.optDouble("availableBalance", permanent + daily)
+            val permanent = data.optDouble("permanent", 0.0)
+            val daily = data.optDouble("daily", 0.0)
+            val available = permanent + daily
 
             Credits(
                 total = available,
@@ -455,6 +471,15 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 LoomyDesktopLogin.confirmInstalled(
                     p.requestId, p.codeVerifier, result.completionToken)
                 val info = LoomyDesktopLogin.userInfo(result.session, result.cookie)
+                // 凭据没验通就别存半坏的账号：昵称会退化成 session 派生值、积分查不到，
+                // 用户看到的是「登录成功」但什么都用不了。宁可在这里报错，把线索说清。
+                if (info == null) {
+                    error(
+                        "换到了凭据但上游不认（长度 ${result.session.length}，" +
+                            "有 Cookie=${result.cookie.isNotEmpty()}）。" +
+                            "请把这个提示发出来，便于核对凭据字段"
+                    )
+                }
                 LoomyDesktopLogin.build(result.session, info, cookie = result.cookie)
             }
             is LoomyDesktopLogin.ExchangeResult.Pending ->
