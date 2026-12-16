@@ -236,6 +236,8 @@ fun StLoginDialog(
                     useOAuthCallback = s.waitForCallback ||
                         com.ribbon.gateway.channel.auth.CookieLoginChannel.of(channel) == null,
                     callbackPrefix = s.callbackPrefix,
+                    // 自定义协议回调（Loomy）：必须内置 WebView，否则系统浏览器打不开该协议
+                    customSchemeCallback = s.customSchemeCallback,
                     // cookie 捕获先经渠道真实换票校验，访客态不交付
                     cookieValidator = oauthCookieValidator(channel),
                     busy = busy,

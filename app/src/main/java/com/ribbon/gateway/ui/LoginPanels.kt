@@ -62,15 +62,28 @@ fun BrowserLoginPanel(
     expectState: String = "",
     /** true = poll 型：只开网页，禁止 hook/自动点击/头捕获，关页由渠道自己轮询换票。 */
     pollOnly: Boolean = false,
+    /**
+     * true = 上游回跳自定义协议（如 `loomy-desktop://`），本机无注册者。
+     *
+     * 这类渠道必须用内置 WebView（能拦下跳转），系统浏览器只会跳失败。
+     * 同时给一个粘贴框兜底：上游在跳转失败时会退化成「复制登录凭证」，用户
+     * 可以把剪贴板里的完整回调地址贴进来，不至于卡死。
+     */
+    customSchemeCallback: Boolean = false,
 ) {
     var status by remember {
         mutableStateOf(
-            if (pollOnly) "点「打开浏览器」，在系统浏览器里登录并授权，再回来点「完成登录」"
-            else "正在打开内置浏览器"
+            when {
+                customSchemeCallback -> "点「打开浏览器」完成登录；若网页提示「请在客户端粘贴」，把复制的内容贴到下方"
+                pollOnly -> "点「打开浏览器」，在系统浏览器里登录并授权，再回来点「完成登录」"
+                else -> "正在打开内置浏览器"
+            }
         )
     }
     // 清登录态会清空内置浏览器所有站点的 Cookie，第一次点只提示，第二次才执行
     var clearArmed by remember { mutableStateOf(false) }
+    // 粘贴兜底：上游跳转失败时退化成「复制登录凭证」，用户贴进来
+    var pasted by remember { mutableStateOf("") }
     val context = LocalContext.current
 
     com.ribbon.gateway.ui.core.components.WbDialog(
@@ -101,7 +114,7 @@ fun BrowserLoginPanel(
                     return@WbButton
                 }
                 status = "正在跳转"
-                if (useOAuthCallback && callbackPrefix.isNotEmpty()) {
+                if (useOAuthCallback && (callbackPrefix.isNotEmpty() || customSchemeCallback)) {
                     WebLoginActivity.start(
                         host = activity,
                         url = url,
@@ -149,6 +162,28 @@ fun BrowserLoginPanel(
                 }
             },
         )
+        if (customSchemeCallback) {
+            // 上游跳转失败时退化成「复制登录凭证」，给个粘贴框兜底。
+            // 粘贴内容是完整回调地址（含 code/state/request_id），由渠道侧校验归属。
+            com.ribbon.gateway.ui.screen.settings.StTextField(
+                value = pasted,
+                onValueChange = { pasted = it },
+                hint = "粘贴登录凭证（loomy-desktop://…）",
+                singleLine = false,
+            )
+            ChTextButton(
+                text = "用粘贴的凭证登录",
+                onClick = {
+                    val raw = pasted.trim()
+                    if (raw.isEmpty()) {
+                        status = "请先粘贴网页上复制的登录凭证"
+                        return@ChTextButton
+                    }
+                    status = "正在完成登录"
+                    onResult(raw)
+                },
+            )
+        }
         if (!pollOnly) {
             ChTextButton(
                 text = if (clearArmed) "确认清除登录态" else "清除登录态",
