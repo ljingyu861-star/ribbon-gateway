@@ -454,8 +454,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             is LoomyDesktopLogin.ExchangeResult.Ok -> {
                 LoomyDesktopLogin.confirmInstalled(
                     p.requestId, p.codeVerifier, result.completionToken)
-                val info = LoomyDesktopLogin.userInfo(result.session)
-                LoomyDesktopLogin.build(result.session, info)
+                val info = LoomyDesktopLogin.userInfo(result.session, result.cookie)
+                LoomyDesktopLogin.build(result.session, info, cookie = result.cookie)
             }
             is LoomyDesktopLogin.ExchangeResult.Pending ->
                 if (raw.isEmpty()) null else error("登录凭证无效或已过期，请重新登录")
@@ -466,10 +466,13 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     /** 续期：客户端没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         if (account.accessToken.isEmpty()) return@withContext null
-        // 走客户端身份：与官方桌面端一致，带 X-Loomy-Client
+        // 走客户端身份：与官方桌面端一致，带 X-Loomy-Client。
+        // workspace 端点用 credentials:"include"，有会话 Cookie 就带上，两种凭据都认。
+        val cookie = account.refreshToken.takeIf { it.contains("=") }.orEmpty()
         val req = Request.Builder()
             .url(SESSION_CHECK_URL)
             .header("token", account.accessToken)
+            .apply { if (cookie.isNotEmpty()) header("Cookie", cookie) }
             .header("Accept", "application/json")
             .header("User-Agent", CLIENT_UA)
             .header(H_CLIENT, CLIENT_MARK)

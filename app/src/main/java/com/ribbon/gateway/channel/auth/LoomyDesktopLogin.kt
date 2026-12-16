@@ -66,11 +66,22 @@ object LoomyDesktopLogin {
 
     /** 换票结果。 */
     sealed class ExchangeResult {
-        /** [session] 就是后续请求要带的 token。 */
-        data class Ok(val session: String, val completionToken: String) : ExchangeResult()
+        /**
+         * [session] 是后续请求要带的 token 值（Cookie `loomy_web_session` 的值，
+         * 或响应体里的 session/token 字段）。
+         * [cookie] 是完整 Cookie 串，workspace 端点要它。
+         */
+        data class Ok(
+            val session: String,
+            val completionToken: String,
+            val cookie: String = "",
+        ) : ExchangeResult()
         data class Pending(val message: String) : ExchangeResult()
         data class Fail(val message: String) : ExchangeResult()
     }
+
+    /** 会话 Cookie 名：官方客户端清理登录态时只认这个键。 */
+    private const val SESSION_COOKIE = "loomy_web_session"
 
     /** 第一步：发起授权。 */
     fun start(deviceId: String = ""): StartResult {
@@ -133,25 +144,38 @@ object LoomyDesktopLogin {
                 if (code.isEmpty()) return ExchangeResult.Pending(r.message)
                 return ExchangeResult.Fail(r.message)
             }
-            is Post.Ok -> r.json
+            is Post.Ok -> r
         }
-        if (!root.optBoolean("success", false)) {
-            val code2 = root.optString("code")
-            val text = errorTextOf(root)
+        if (!root.json.optBoolean("success", false)) {
+            val code2 = root.json.optString("code")
+            val text = errorTextOf(root.json)
             return if (code.isEmpty() || code2 == "INVALID_REQUEST") {
                 ExchangeResult.Pending(text)
             } else {
                 ExchangeResult.Fail(text)
             }
         }
-        val data = root.optJSONObject("data") ?: return ExchangeResult.Fail("响应缺少 data")
+        val data = root.json.optJSONObject("data")
+            ?: return ExchangeResult.Fail("响应缺少 data")
         val completionToken = data.optString("completionToken")
-        // session 与 completionToken 同源：上游换出的凭据就是后续 token 头的值
-        val session = data.optString("session")
-            .ifEmpty { data.optString("token") }
-            .ifEmpty { completionToken }
-        if (session.isEmpty()) return ExchangeResult.Fail("响应缺少 session")
-        return ExchangeResult.Ok(session, completionToken)
+        // session 在 Set-Cookie 里（官方客户端 post 用 credentials:"include"）。
+        // completionToken 只是一次性的「确认安装」凭证，43 字符，不是 session——
+        // 拿它当 token 头会让 userInfo 和业务端点都认不出凭据。
+        val cookie = root.setCookies.joinToString("; ") { it.substringBefore(";") }
+        // 业务端点（loomyad）要的是裸 token 值，不是整串 Cookie：优先取会话 Cookie 的值
+        val fromCookie = cookie.split(";")
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("$SESSION_COOKIE=") }
+            ?.substringAfter("=")
+            .orEmpty()
+        val session = fromCookie.ifEmpty {
+            // 上游没下发会话 Cookie 时退回响应体字段，不再误用 completionToken
+            data.optString("session").ifEmpty { data.optString("token") }
+        }
+        if (session.isEmpty()) {
+            return ExchangeResult.Fail("响应里没有登录凭据（既无会话 Cookie 也无 session 字段）")
+        }
+        return ExchangeResult.Ok(session, completionToken, cookie)
     }
 
     /** 第三步（可选）：确认安装。失败不影响登录结果。 */
@@ -165,17 +189,27 @@ object LoomyDesktopLogin {
         }.onFailure { RLog.w("LoomyDesktop", "确认安装失败（不影响登录）: ${it.message}") }
     }
 
-    /** 拉用户信息：`GET /api/workspace/auth/me`，带 token 头。 */
-    fun userInfo(session: String): JSONObject? {
-        if (session.isEmpty()) return null
+    /**
+     * 拉用户信息：`GET /api/workspace/auth/me`。
+     *
+     * [token] 是裸 session 值，[cookie] 是完整 Cookie 串（workspace 端点用
+     * credentials:"include"，要的是 Cookie）。两个都带上，上游哪种都认。
+     */
+    fun userInfo(token: String, cookie: String = ""): JSONObject? {
+        if (token.isEmpty() && cookie.isEmpty()) return null
+        val h = Headers.Builder()
+            .add("Accept", "application/json")
+            .add("User-Agent", UA)
+            .add(H_CLIENT, "$CLIENT_ID/$CLIENT_VERSION")
+        if (token.isNotEmpty()) h.add("token", token)
+        if (cookie.isNotEmpty()) {
+            h.add("Cookie", cookie)
+        } else if (token.isNotEmpty()) {
+            h.add("Cookie", "$SESSION_COOKIE=$token")
+        }
         val req = Request.Builder()
             .url("$BASE/api/workspace/auth/me")
-            .headers(Headers.Builder()
-                .add("token", session)
-                .add("Accept", "application/json")
-                .add("User-Agent", UA)
-                .add(H_CLIENT, "$CLIENT_ID/$CLIENT_VERSION")
-                .build())
+            .headers(h.build())
             .get().build()
         return runCatching {
             http1Client.newCall(req).execute().use { resp ->
@@ -188,8 +222,19 @@ object LoomyDesktopLogin {
         }.getOrNull()
     }
 
-    /** 折成账号。uid 取上游 userId，昵称用脱敏手机号。 */
-    fun build(session: String, info: JSONObject?, deviceId: String = ""): Account? {
+    /**
+     * 折成账号。uid 取上游 userId，昵称用脱敏手机号。
+     *
+     * [cookie] 存进 refreshToken 槽：上游没有换票接口，续期靠校验 session 是否仍有效。
+     * 空着会让 401 后的 `renewAfterAuthInvalid` 直接 return false（它先判 refreshToken
+     * 是否为空），账号被吊销后无法自动恢复。
+     */
+    fun build(
+        session: String,
+        info: JSONObject?,
+        deviceId: String = "",
+        cookie: String = "",
+    ): Account? {
         if (session.isEmpty()) return null
         val userId = info?.optString("userId").orEmpty()
         val uid = userId.ifEmpty { "loomy-" + session.take(12) }
@@ -201,7 +246,8 @@ object LoomyDesktopLogin {
             provider = "loomy",
             nickname = nick,
             accessToken = session,
-            refreshToken = "",
+            // 续期靠校验 session 有效性，槽里得有个非空值才不会被判定「无法续期」
+            refreshToken = cookie.ifEmpty { session },
             expiresAtMs = TimeSource.millis() + LoomyLogin.SESSION_TTL_SECONDS * 1000,
             issuedAtMs = TimeSource.millis(),
             extra = JSONObject()
@@ -210,6 +256,7 @@ object LoomyDesktopLogin {
                 .put("client_version", CLIENT_VERSION)
                 .apply {
                     if (deviceId.isNotEmpty()) put("device_id", deviceId)
+                    if (cookie.isNotEmpty()) put("session_cookie", cookie)
                     info?.optString("loggedInAt")?.takeIf { it.isNotEmpty() }
                         ?.let { put("logged_in_at", it) }
                 },
@@ -239,7 +286,7 @@ object LoomyDesktopLogin {
     // ── 请求层 ────────────────────────────────────────────────────────
 
     private sealed class Post {
-        data class Ok(val json: JSONObject) : Post()
+        data class Ok(val json: JSONObject, val setCookies: List<String> = emptyList()) : Post()
         data class Fail(val message: String) : Post()
     }
 
@@ -263,9 +310,12 @@ object LoomyDesktopLogin {
                 http1Client.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     val root = runCatching { JSONObject(text) }.getOrNull()
+                    // 官方客户端 post 用 credentials:"include"：session 走 Cookie 下发，
+                    // 响应体里只有一次性 completionToken。换票时必须把 Set-Cookie 收下来。
+                    val setCookies = resp.headers.values("Set-Cookie")
                     when {
                         root != null && (resp.isSuccessful || root.has("success")) ->
-                            Post.Ok(root)
+                            Post.Ok(root, setCookies)
                         // 网关故障（5xx）时上游回 HTML 错误页，不是业务错误：可重试
                         resp.code in 500..599 ->
                             Post.Fail("上游服务暂时不可用（HTTP ${resp.code}），请稍后重试")
