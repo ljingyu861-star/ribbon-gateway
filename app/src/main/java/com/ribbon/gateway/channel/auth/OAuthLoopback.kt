@@ -132,6 +132,15 @@ data class OAuthStart(
 
     /** 授权 URL 里带的 state，WebView 用它做回调归属校验。空串不校验。 */
     val expectState: String = "",
+
+    /**
+     * 上游回调走**自定义协议**（如 `loomy-desktop://`），本机没有注册者。
+     *
+     * 这种渠道必须用内置 WebView：WebView 能在跳转发生前把 URL 拦下交给
+     * [OAuthProtocol.complete]，交给系统浏览器只会跳转失败。面板据此把
+     * 「打开浏览器」指向内置 WebView 而不是系统浏览器。
+     */
+    val customSchemeCallback: Boolean = false,
 )
 
 /**

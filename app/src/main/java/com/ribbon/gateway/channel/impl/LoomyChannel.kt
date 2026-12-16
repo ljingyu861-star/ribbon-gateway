@@ -413,10 +413,19 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             callbackPrefix = "",
             waitForCallback = true,
             expectState = ok.state,
+            // 必须走内置 WebView：系统浏览器打不开 loomy-desktop://，只会跳失败
+            customSchemeCallback = true,
         )
     }
 
-    /** 用回调 URL 换账号；没回调时轮询 token 端点等用户完成授权。 */
+    /**
+     * 用回调 URL 换账号。
+     *
+     * [payload] 三种形态：
+     * - 内置 WebView 拦下的完整回调地址（`loomy-desktop://auth/callback?code=…`）；
+     * - 用户从网页「复制登录凭证」后粘贴的同一格式地址；
+     * - null/空串 —— 用户关掉授权页，轮询 token 端点等上游完成授权。
+     */
     override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
         val p = pending ?: return@withContext null
         val url = payload.orEmpty()
@@ -427,9 +436,11 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             RLog.w("Loomy", "回调 state 不匹配，忽略本次授权")
             return@withContext null
         }
-        var result = LoomyDesktopLogin.exchange(p.requestId, code, p.codeVerifier)
+        // 粘贴的内容不是回调地址（上游只给了一个码）时，按 code 直接换票
+        val raw = if (code.isEmpty()) url.trim() else code
+        var result = LoomyDesktopLogin.exchange(p.requestId, raw, p.codeVerifier)
         // 没拿到 code（用户关掉授权页）时轮询几次：上游可能已完成授权
-        if (result is LoomyDesktopLogin.ExchangeResult.Pending) {
+        if (result is LoomyDesktopLogin.ExchangeResult.Pending && raw.isEmpty()) {
             val deadline = TimeSource.millis() + POLL_WINDOW_MS
             while (result is LoomyDesktopLogin.ExchangeResult.Pending &&
                 TimeSource.millis() < deadline
@@ -446,7 +457,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 val info = LoomyDesktopLogin.userInfo(result.session)
                 LoomyDesktopLogin.build(result.session, info)
             }
-            is LoomyDesktopLogin.ExchangeResult.Pending -> null
+            is LoomyDesktopLogin.ExchangeResult.Pending ->
+                if (raw.isEmpty()) null else error("登录凭证无效或已过期，请重新登录")
             is LoomyDesktopLogin.ExchangeResult.Fail -> error(result.message)
         }
     }
