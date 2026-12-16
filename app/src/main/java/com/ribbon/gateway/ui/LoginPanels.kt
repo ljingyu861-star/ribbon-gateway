@@ -121,6 +121,7 @@ fun BrowserLoginPanel(
                         title = com.ribbon.gateway.channel.ChannelRegistry.labelOf(channel.id),
                         callbackPrefix = callbackPrefix,
                         expectState = expectState,
+                        customScheme = customSchemeCallback,
                         onResult = { result ->
                             if (result != null) {
                                 status = "正在完成登录"
