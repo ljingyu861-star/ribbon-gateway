@@ -67,14 +67,15 @@ object LoomyDesktopLogin {
     /** 换票结果。 */
     sealed class ExchangeResult {
         /**
-         * [session] 是后续请求要带的 token 值（Cookie `loomy_web_session` 的值，
-         * 或响应体里的 session/token 字段）。
-         * [cookie] 是完整 Cookie 串，workspace 端点要它。
+         * [session] 是通过了 `auth/me` 校验的凭据值，后续请求带它。
+         * [cookie] 是完整 Cookie 串，workspace 端点可能要它。
+         * [source] 记录它来自响应体的哪个字段（如 `data.session` / `cookie.loomy_web_session`）。
          */
         data class Ok(
             val session: String,
             val completionToken: String,
             val cookie: String = "",
+            val source: String = "",
         ) : ExchangeResult()
         data class Pending(val message: String) : ExchangeResult()
         data class Fail(val message: String) : ExchangeResult()
@@ -158,30 +159,35 @@ object LoomyDesktopLogin {
         val data = root.json.optJSONObject("data")
             ?: return ExchangeResult.Fail("响应缺少 data")
         val completionToken = data.optString("completionToken")
-        // session 在 Set-Cookie 里（官方客户端 post 用 credentials:"include"）。
-        // completionToken 只是一次性的「确认安装」凭证，43 字符，不是 session——
-        // 拿它当 token 头会让 userInfo 和业务端点都认不出凭据。
         val cookie = root.setCookies.joinToString("; ") { it.substringBefore(";") }
-        val fromCookie = cookie.split(";")
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("$SESSION_COOKIE=") }
-            ?.substringAfter("=")
-            .orEmpty()
-        val session = fromCookie.ifEmpty {
-            // 上游没下发会话 Cookie 时退回响应体字段，不再误用 completionToken
-            data.optString("session").ifEmpty { data.optString("token") }
+
+        // 候选凭据：响应体里所有字符串值 + 所有 Cookie 的值。
+        // 哪个是 session 不预设，逐个拿 auth/me 验，能通的才用。
+        val candidates = LinkedHashMap<String, String>()
+        data.keys().asSequence().forEach { k ->
+            val v = data.optString(k)
+            if (v.isNotEmpty() && v.length <= 512) candidates["data.$k"] = v
         }
-        if (session.isEmpty()) {
-            // 把看到的线索说出来，别再让人猜：Cookie 键名与响应体字段名都列上
-            val cookieKeys = cookie.split(";").map { it.trim().substringBefore("=") }
-                .filter { it.isNotEmpty() }
+        cookie.split(";").map { it.trim() }.forEach { kv ->
+            val eq = kv.indexOf('=')
+            if (eq > 0) {
+                val name = kv.substring(0, eq).trim()
+                val value = kv.substring(eq + 1).trim()
+                if (value.isNotEmpty() && value.length <= 512) candidates["cookie.$name"] = value
+            }
+        }
+        if (candidates.isEmpty()) {
             val dataKeys = data.keys().asSequence().toList()
             return ExchangeResult.Fail(
-                "响应里没有登录凭据" +
-                    "（Cookie 键=$cookieKeys，data 字段=$dataKeys）"
+                "响应里没有可用凭据（data 字段=$dataKeys，Set-Cookie 数=${root.setCookies.size}）"
             )
         }
-        return ExchangeResult.Ok(session, completionToken, cookie)
+        val hit = probeSession(candidates.toList())
+            ?: return ExchangeResult.Fail(
+                "换到了凭据但上游都不认。试过 ${candidates.size} 个：" +
+                    candidates.entries.joinToString("，") { "${it.key}(长度${it.value.length})" }
+            )
+        return ExchangeResult.Ok(hit.second, completionToken, cookie, hit.first)
     }
 
     /** 第三步（可选）：确认安装。失败不影响登录结果。 */
@@ -193,6 +199,26 @@ object LoomyDesktopLogin {
                 .put("codeVerifier", codeVerifier)
                 .put("completionToken", completionToken))
         }.onFailure { RLog.w("LoomyDesktop", "确认安装失败（不影响登录）: ${it.message}") }
+    }
+
+    /**
+     * 逐个试候选凭据，返回第一个能通过 `auth/me` 的形态。
+     *
+     * 换票响应里到底哪个值是 session，上游没文档、官方客户端走的是 Electron 的
+     * Cookie 罐（credentials:"include"），拿不到字面量。**靠猜已经错了四次**
+     * （43 字符 completionToken、52 字符的某个值都试过，旧 session 是 32 字符）。
+     * 这里把响应里所有看着像凭据的值都列出来逐个验，能通就用，不再预设形态。
+     */
+    private fun probeSession(candidates: List<Pair<String, String>>): Pair<String, String>? {
+        for ((label, value) in candidates) {
+            if (value.isEmpty() || value.length > 512) continue
+            val info = userInfo(value, "")
+            if (info != null) {
+                RLog.i("LoomyDesktop", "凭据验通：来源=$label 长度=${value.length}")
+                return label to value
+            }
+        }
+        return null
     }
 
     /**

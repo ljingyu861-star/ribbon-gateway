@@ -470,16 +470,14 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             is LoomyDesktopLogin.ExchangeResult.Ok -> {
                 LoomyDesktopLogin.confirmInstalled(
                     p.requestId, p.codeVerifier, result.completionToken)
+                // exchange 里已经用 auth/me 验过凭据（逐个试候选直到通过），
+                // 这里的 info 只是为了拿 userId 与昵称，不该再判空——
+                // 换票成功却拿不到用户信息，说明上游状态变了，报出来。
                 val info = LoomyDesktopLogin.userInfo(result.session, result.cookie)
-                // 凭据没验通就别存半坏的账号：昵称会退化成 session 派生值、积分查不到，
-                // 用户看到的是「登录成功」但什么都用不了。宁可在这里报错，把线索说清。
-                if (info == null) {
-                    error(
-                        "换到了凭据但上游不认（长度 ${result.session.length}，" +
-                            "有 Cookie=${result.cookie.isNotEmpty()}）。" +
-                            "请把这个提示发出来，便于核对凭据字段"
+                    ?: error(
+                        "凭据刚才验通了，现在又取不到用户信息（来源 ${result.source}）。" +
+                            "可能是上游会话被顶掉，请重试登录"
                     )
-                }
                 LoomyDesktopLogin.build(result.session, info, cookie = result.cookie)
             }
             is LoomyDesktopLogin.ExchangeResult.Pending ->
