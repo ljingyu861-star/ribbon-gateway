@@ -67,15 +67,23 @@ object LoomyDesktopLogin {
     /** 换票结果。 */
     sealed class ExchangeResult {
         /**
-         * [session] 是通过了 `auth/me` 校验的凭据值，后续请求带它。
+         * [session] 是后续请求要带的 token 值。
          * [cookie] 是完整 Cookie 串，workspace 端点可能要它。
-         * [source] 记录它来自响应体的哪个字段（如 `data.session` / `cookie.loomy_web_session`）。
+         * [source] 记录来源（`model-session` / `data.session` / `cookie.xxx` 等）。
          */
         data class Ok(
             val session: String,
             val completionToken: String,
             val cookie: String = "",
             val source: String = "",
+        ) : ExchangeResult()
+        /**
+         * 换票成功但 session 还没取到 —— 要先 `confirmInstalled` 再调
+         * `model-session`（客户端的顺序）。渠道层补一次 [sessionAfterConfirm]。
+         */
+        data class NeedConfirm(
+            val completionToken: String,
+            val cookie: String,
         ) : ExchangeResult()
         data class Pending(val message: String) : ExchangeResult()
         data class Fail(val message: String) : ExchangeResult()
@@ -161,13 +169,27 @@ object LoomyDesktopLogin {
         val completionToken = data.optString("completionToken")
         val cookie = root.setCookies.joinToString("; ") { it.substringBefore(";") }
 
-        // 候选凭据：整棵响应 JSON 里的所有字符串叶节点 + 所有 Cookie 的值。
-        // 哪个是 session 不预设，逐个拿 auth/me 验，能通的才用。
+        // session 不在换票响应里。官方客户端换票后要再调一次
+        // `POST /api/workspace/auth/model-session` 才取到，那个响应里的 `session`
+        // 才是后续 token 头的值。
         //
-        // 两点不能省：
-        // - 不设长度上限。桌面端 OAuth 换出的 session 实测 524 字符，
-        //   之前随手加的 512 上限正好把它过滤掉了，于是「试过的都认不出」。
-        // - 递归扫嵌套。真凭据不一定在 data 顶层，也可能包在子对象里。
+        // 前四次都在换票响应里找凭据，方向就是错的 —— 截图里那 6 个候选
+        // （含 524 字符的 cookie.loomy_web_session）全都不是 session。
+        //
+        // 客户端的顺序是 token → confirmInstalled → 之后才取 session，
+        // 而 confirmInstalled 在渠道层调。这里两种顺序都试：先直接取，
+        // 取不到就等渠道层确认安装后再取一次（见 LoomyChannel.complete）。
+        val modelSession = fetchModelSession(cookie)
+        if (modelSession != null) {
+            val session = modelSession.optString("session")
+            if (session.isNotEmpty()) {
+                RLog.i("LoomyDesktop", "model-session 取到 session，长度=${session.length}")
+                return ExchangeResult.Ok(session, completionToken, cookie, "model-session")
+            }
+        }
+
+        // 兜底：上游若改了形态，仍把响应里所有字符串都拿 auth/me 试一遍。
+        // 之前靠这条路走通了换票，这次它只该是兜底，不是主路径。
         val candidates = LinkedHashMap<String, String>()
         collectStrings(root.json, "root", candidates)
         cookie.split(";").map { it.trim() }.forEach { kv ->
@@ -181,15 +203,72 @@ object LoomyDesktopLogin {
         if (candidates.isEmpty()) {
             val dataKeys = data.keys().asSequence().toList()
             return ExchangeResult.Fail(
-                "响应里没有可用凭据（data 字段=$dataKeys，Set-Cookie 数=${root.setCookies.size}）"
+                "换票成功但 model-session 没返回 session，" +
+                    "响应里也没有可用凭据（data 字段=$dataKeys，Set-Cookie 数=${root.setCookies.size}）"
             )
         }
         val hit = probeSession(candidates.toList())
-            ?: return ExchangeResult.Fail(
-                "换到了凭据但上游都不认。试过 ${candidates.size} 个：" +
-                    candidates.entries.joinToString("，") { "${it.key}(长度${it.value.length})" }
-            )
-        return ExchangeResult.Ok(hit.second, completionToken, cookie, hit.first)
+        if (hit != null) return ExchangeResult.Ok(hit.second, completionToken, cookie, hit.first)
+
+        // 都不通就交回渠道层：先 confirmInstalled 再补取一次 model-session。
+        // 这才是官方客户端的真实顺序，不该在这里直接判死。
+        if (cookie.isNotEmpty()) {
+            RLog.i("LoomyDesktop", "model-session 暂未取到 session，转由确认安装后补取")
+            return ExchangeResult.NeedConfirm(completionToken, cookie)
+        }
+        return ExchangeResult.Fail(
+            "换票成功，但 model-session 取不到 session，响应里的 ${candidates.size} 个值也都不认：" +
+                candidates.entries.joinToString("，") { "${it.key}(长度${it.value.length})" }
+        )
+    }
+
+    /**
+     * 换票成功后补取 session：先 confirmInstalled 再调 model-session。
+     *
+     * 官方客户端的顺序是 `post("token")` → `confirmInstalled` → 之后才
+     * `Ne.request("model-session")`。[exchange] 里先取的那一次是抢在
+     * confirmInstalled 之前，取不到时由渠道层在确认安装后调这个补一次。
+     */
+    fun sessionAfterConfirm(cookie: String): String? {
+        if (cookie.isEmpty()) return null
+        val data = fetchModelSession(cookie) ?: return null
+        return data.optString("session").takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * 取真正的 session：`POST /api/workspace/auth/model-session`。
+     *
+     * 官方客户端换票成功后调这个端点（`Ne.request("model-session", {})`），
+     * 请求带换票收下的 Cookie（workspace 端点走 `credentials:"include"`），
+     * 响应的 `session` 字段才是后续 `token` 头的值。
+     *
+     * 实测：端点存在（无凭据回 `401 UNAUTHENTICATED`）；旧短信登录的 session
+     * 拿不到它，只有桌面 OAuth 换出的 Cookie 才行。
+     */
+    private fun fetchModelSession(cookie: String): JSONObject? {
+        if (cookie.isEmpty()) return null
+        val req = Request.Builder()
+            .url("$BASE/api/workspace/auth/model-session")
+            .headers(Headers.Builder()
+                .add("Accept", "application/json")
+                .add("Content-Type", "application/json")
+                .add("User-Agent", UA)
+                .add(H_CLIENT, "$CLIENT_ID/$CLIENT_VERSION")
+                .add("Cookie", cookie)
+                .build())
+            .post("{}".toByteArray(Charsets.UTF_8).toRequestBody(JSON))
+            .build()
+        return runCatching {
+            http1Client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+                if (!root.optBoolean("success", false)) {
+                    RLog.w("LoomyDesktop", "model-session 被拒：${root.optString("code")} ${root.optString("error")}")
+                    return null
+                }
+                root.optJSONObject("data")
+            }
+        }.getOrNull()
     }
 
     /**
