@@ -60,19 +60,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     override val brandColor = 0xFF2F6BFF
     override val loginKind = Channel.LoginKind.OAUTH
 
-    /** 主域名（含 /api/v1 前缀）。 */
+    /** 主域名（含 /api/v1 前缀）。业务端点实测 8~10 次全部 200，稳定。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
-
-    /** workspace 域：会话校验、积分概览等都在这里，凭据是 token 头（客户端 workspace 协议）。 */
-    private const val WORKSPACE_BASE = "https://loomy.xunfei.cn"
-
-    /** 会话校验端点：确认 session 在上游仍然有效（客户端 workspace 协议）。 */
-    private const val SESSION_CHECK_URL = "$WORKSPACE_BASE/api/workspace/auth/me"
-
-    /** 客户端身份头与取值：官方桌面端 2.0.2 的标识。 */
-    private const val H_CLIENT = "X-Loomy-Client"
-    private const val CLIENT_MARK = "loomy-desktop/2.0.2"
-    private const val CLIENT_UA = "Loomy/2.0.2 (Macintosh; Intel Mac OS X 10_15_7)"
 
     /** complete 阶段没拿到回调时的轮询窗口与间隔。 */
     private const val POLL_WINDOW_MS = 30_000L
@@ -90,12 +79,15 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     private const val EP_CHAT = "/chat/completions"
 
     /**
-     * 积分概览。走 workspace 域（官方客户端 PointsClient 继承 WorkspaceClient），
-     * 不是 loomyad 的 `/points/balance` —— 后者是旧短信登录时代的端点，字段结构已变。
+     * 积分余额。走**业务域** loomyad，不是 workspace 域。
      *
-     * 实测响应：`{success, data:{permanent, daily, dailyCheckIn:{status,amount,businessDate,resetsAt}}}`。
+     * 选择依据是实测稳定性（各 8~10 次）：
+     * - workspace 域 `auth/points-summary` / `auth/me`：**全部 502**
+     * - 业务域 `points/balance` / `models` / `chat/completions`：**全部 200**
+     *
+     * 实测响应：`{code:"000000", desc, trace_id, data:{balance, dailyBalance, availableBalance}}`。
      */
-    private const val EP_POINTS_SUMMARY = "/api/workspace/auth/points-summary"
+    private const val EP_BALANCE = "/points/balance"
 
     private const val EP_MODELS = "/models"
 
@@ -209,26 +201,26 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     }
 
     /**
-     * 额度查询：`GET /api/workspace/auth/points-summary`（官方客户端 PointsClient 的端点）。
+     * 额度查询：`GET /points/balance`（业务域 loomyad）。
      *
-     * 实测响应结构：
+     * **端点选择依据是实测稳定性，不是「官方客户端用哪个」**：
+     * workspace 域（loomy.xunfei.cn）实测 `points-summary` / `auth/me` 各 10 次全部 502，
+     * 业务域（loomyad.xunfei.cn）`points/balance` / `models` / `chat/completions` 各 8~10 次
+     * 全部 200。上游 workspace 域当前处于故障状态，用它等于必然失败。
+     *
+     * 业务域实测响应结构：
      * ```
-     * {"success":true,"data":{
-     *   "permanent":5000, "daily":0,
-     *   "dailyCheckIn":{"status":"available","amount":5000,
-     *                   "businessDate":"2026-12-16","resetsAt":"2026-12-16T16:00:00.000Z"}}}
+     * {"code":"000000","desc":"","trace_id":"...","data":{
+     *   "balance":4910, "dailyBalance":5000, "availableBalance":9910}}
      * ```
-     * 注意不是 loomyad 的 `balance`/`dailyBalance`/`availableBalance` —— 那套字段名已废弃。
+     * 注意业务码是**字符串** `"000000"`，不是数字。
      */
     override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
         if (account.accessToken.isEmpty()) return@withContext null
         try {
             val req = Request.Builder()
-                .url(WORKSPACE_BASE + EP_POINTS_SUMMARY)
-                .header("token", account.accessToken)
-                .header("Accept", "application/json")
-                .header("User-Agent", CLIENT_UA)
-                .header(H_CLIENT, CLIENT_MARK)
+                .url(BASE + EP_BALANCE)
+                .headers(bizGetHeaders(account).toHeaders())
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
@@ -238,16 +230,19 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             if (code !in 200..299) return@withContext null
 
             val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-            if (!o.optBoolean("success", false)) return@withContext null
+            // 业务码是字符串 "000000"，不是数字
+            if (o.optString("code") != OK_CODE) return@withContext null
             val data = o.optJSONObject("data") ?: return@withContext null
 
-            // 余额字段全缺判失败，不落 0（0 的语义是已用光）
-            if (!data.has("permanent") && !data.has("daily")) {
+            // 三个余额字段全缺判失败，不落 0（0 的语义是已用光）
+            if (!data.has("balance") && !data.has("dailyBalance") &&
+                !data.has("availableBalance")
+            ) {
                 return@withContext null
             }
-            val permanent = data.optDouble("permanent", 0.0)
-            val daily = data.optDouble("daily", 0.0)
-            val available = permanent + daily
+            val permanent = data.optDouble("balance", 0.0)
+            val daily = data.optDouble("dailyBalance", 0.0)
+            val available = data.optDouble("availableBalance", permanent + daily)
 
             Credits(
                 total = available,
@@ -396,6 +391,9 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         "User-Agent" to UA,
     )
 
+    /** 业务接口读请求头。 */
+    private fun bizGetHeaders(account: Account): Map<String, String> = bizHeaders(account)
+
     /** 业务接口写请求头：多一个 Content-Type。 */
     private fun bizPostHeaders(account: Account): Map<String, String> =
         bizHeaders(account) + mapOf("Content-Type" to "application/json")
@@ -510,16 +508,12 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     /** 续期：客户端没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         if (account.accessToken.isEmpty()) return@withContext null
-        // 走客户端身份：与官方桌面端一致，带 X-Loomy-Client。
-        // workspace 端点用 credentials:"include"，有会话 Cookie 就带上，两种凭据都认。
-        val cookie = account.refreshToken.takeIf { it.contains("=") }.orEmpty()
+        // 用业务域的积分端点探活，不用 workspace 域的 auth/me：
+        // 后者实测 10/10 全是 502，拿它续期等于每次都失败。
+        // 业务域的 points/balance 实测 8/8 稳定 200，且 401/100002 能区分凭据失效。
         val req = Request.Builder()
-            .url(SESSION_CHECK_URL)
-            .header("token", account.accessToken)
-            .apply { if (cookie.isNotEmpty()) header("Cookie", cookie) }
-            .header("Accept", "application/json")
-            .header("User-Agent", CLIENT_UA)
-            .header(H_CLIENT, CLIENT_MARK)
+            .url(BASE + EP_BALANCE)
+            .headers(bizGetHeaders(account).toHeaders())
             .get().build()
         val resp = try {
             Http.client.newCall(req).execute()
@@ -531,6 +525,12 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 throw RefreshFailure.TokenExpired("登录已失效，请重新登录")
             }
             if (!it.isSuccessful) throw RefreshFailure.Other("会话校验 HTTP " + it.code)
+            // 业务域 HTTP 仍是 200 时凭据失效，用业务码判
+            val text = runCatching { it.body?.string().orEmpty() }.getOrDefault("")
+            val root = runCatching { JSONObject(text) }.getOrNull()
+            if (root != null && root.optString("code") == CODE_AUTH_FAIL) {
+                throw RefreshFailure.TokenExpired("登录已失效，请重新登录")
+            }
             val now = TimeSource.millis()
             account.copy(
                 expiresAtMs = now + SESSION_EXTEND_MS,
