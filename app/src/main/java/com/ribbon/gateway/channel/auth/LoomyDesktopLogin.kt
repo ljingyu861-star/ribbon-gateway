@@ -161,19 +161,21 @@ object LoomyDesktopLogin {
         val completionToken = data.optString("completionToken")
         val cookie = root.setCookies.joinToString("; ") { it.substringBefore(";") }
 
-        // 候选凭据：响应体里所有字符串值 + 所有 Cookie 的值。
+        // 候选凭据：整棵响应 JSON 里的所有字符串叶节点 + 所有 Cookie 的值。
         // 哪个是 session 不预设，逐个拿 auth/me 验，能通的才用。
+        //
+        // 两点不能省：
+        // - 不设长度上限。桌面端 OAuth 换出的 session 实测 524 字符，
+        //   之前随手加的 512 上限正好把它过滤掉了，于是「试过的都认不出」。
+        // - 递归扫嵌套。真凭据不一定在 data 顶层，也可能包在子对象里。
         val candidates = LinkedHashMap<String, String>()
-        data.keys().asSequence().forEach { k ->
-            val v = data.optString(k)
-            if (v.isNotEmpty() && v.length <= 512) candidates["data.$k"] = v
-        }
+        collectStrings(root.json, "root", candidates)
         cookie.split(";").map { it.trim() }.forEach { kv ->
             val eq = kv.indexOf('=')
             if (eq > 0) {
                 val name = kv.substring(0, eq).trim()
                 val value = kv.substring(eq + 1).trim()
-                if (value.isNotEmpty() && value.length <= 512) candidates["cookie.$name"] = value
+                if (value.isNotEmpty()) candidates["cookie.$name"] = value
             }
         }
         if (candidates.isEmpty()) {
@@ -188,6 +190,21 @@ object LoomyDesktopLogin {
                     candidates.entries.joinToString("，") { "${it.key}(长度${it.value.length})" }
             )
         return ExchangeResult.Ok(hit.second, completionToken, cookie, hit.first)
+    }
+
+    /**
+     * 把 JSON 树里所有字符串叶节点收进 [out]，键名带路径便于定位来源。
+     *
+     * 只收字符串：凭据一定是字符串，数字/布尔值不可能是 session，验了也是白验。
+     */
+    private fun collectStrings(node: JSONObject, prefix: String, out: MutableMap<String, String>) {
+        node.keys().asSequence().forEach { k ->
+            when (val v = node.opt(k)) {
+                is String -> if (v.isNotEmpty()) out["$prefix.$k"] = v
+                is JSONObject -> collectStrings(v, "$prefix.$k", out)
+                else -> Unit
+            }
+        }
     }
 
     /** 第三步（可选）：确认安装。失败不影响登录结果。 */
@@ -205,13 +222,14 @@ object LoomyDesktopLogin {
      * 逐个试候选凭据，返回第一个能通过 `auth/me` 的形态。
      *
      * 换票响应里到底哪个值是 session，上游没文档、官方客户端走的是 Electron 的
-     * Cookie 罐（credentials:"include"），拿不到字面量。**靠猜已经错了四次**
-     * （43 字符 completionToken、52 字符的某个值都试过，旧 session 是 32 字符）。
-     * 这里把响应里所有看着像凭据的值都列出来逐个验，能通就用，不再预设形态。
+     * Cookie 罐（credentials:"include"），拿不到字面量。**靠猜已经错了五次**
+     * （43 字符 completionToken、52 字符的某个值都试过；旧短信 session 是 32 字符，
+     * 桌面端 OAuth 的真 session 实测 524 字符）。这里把响应里所有看着像凭据的
+     * 值都列出来逐个验，能通就用，不预设形态、也不设长度上限。
      */
     private fun probeSession(candidates: List<Pair<String, String>>): Pair<String, String>? {
         for ((label, value) in candidates) {
-            if (value.isEmpty() || value.length > 512) continue
+            if (value.isEmpty()) continue
             val info = userInfo(value, "")
             if (info != null) {
                 RLog.i("LoomyDesktop", "凭据验通：来源=$label 长度=${value.length}")
