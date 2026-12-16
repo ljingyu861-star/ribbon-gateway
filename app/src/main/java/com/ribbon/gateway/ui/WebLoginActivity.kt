@@ -2290,9 +2290,12 @@ class WebLoginActivity : android.app.Activity() {
             delivered = true
             setResult(RESULT_OK, Intent().putExtra(EXTRA_CALLBACK_URL, url))
             deliver(url)
+            // 必须收页：换票在后台跑，结果显示在授权面板里。留着这一页会盖住
+            // 面板，用户只看到「正在完成登录」却不知道成没成。
             statusView.visibility = View.VISIBLE
             statusView.text = "已拿到登录凭据，正在完成登录…"
             statusView.setTextColor(getColor(R.color.text_secondary))
+            finish()
             return true
         }
 
