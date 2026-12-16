@@ -67,19 +67,38 @@ object LoomyDesktopLogin {
     /** 换票结果。 */
     sealed class ExchangeResult {
         /**
-         * [session] 是通过了 `auth/me` 校验的凭据值，后续请求带它。
+         * [session] 是后续请求要带的 token 值。
          * [cookie] 是完整 Cookie 串，workspace 端点可能要它。
-         * [source] 记录它来自响应体的哪个字段（如 `data.session` / `cookie.loomy_web_session`）。
+         * [source] 记录来源（`model-session` / `data.session` / `cookie.xxx` 等）。
+         * [expiresAtMs] 是上游给的 session 到期时间（`model-session` 的 `expiresAt`），
+         * 0 表示上游没给，调用方回退到本地推算。
          */
         data class Ok(
             val session: String,
             val completionToken: String,
             val cookie: String = "",
             val source: String = "",
+            val expiresAtMs: Long = 0L,
+        ) : ExchangeResult()
+        /**
+         * 换票成功但 session 还没取到 —— 要先 `confirmInstalled` 再调
+         * `model-session`（客户端的顺序）。渠道层补一次 [sessionAfterConfirm]。
+         */
+        data class NeedConfirm(
+            val completionToken: String,
+            val cookie: String,
         ) : ExchangeResult()
         data class Pending(val message: String) : ExchangeResult()
         data class Fail(val message: String) : ExchangeResult()
     }
+
+    /** `model-session` 的响应：上游给 session 的同时给到期时间与模型服务地址。 */
+    data class ModelSession(
+        val session: String,
+        val userId: String,
+        val baseUrl: String,
+        val expiresAtMs: Long,
+    )
 
     /** 会话 Cookie 名：官方客户端清理登录态时只认这个键。 */
     private const val SESSION_COOKIE = "loomy_web_session"
@@ -161,13 +180,30 @@ object LoomyDesktopLogin {
         val completionToken = data.optString("completionToken")
         val cookie = root.setCookies.joinToString("; ") { it.substringBefore(";") }
 
-        // 候选凭据：整棵响应 JSON 里的所有字符串叶节点 + 所有 Cookie 的值。
-        // 哪个是 session 不预设，逐个拿 auth/me 验，能通的才用。
+        // session 不在换票响应里。官方客户端换票后要再调一次
+        // `POST /api/workspace/auth/model-session` 才取到，那个响应里的 `session`
+        // 才是后续 token 头的值。
         //
-        // 两点不能省：
-        // - 不设长度上限。桌面端 OAuth 换出的 session 实测 524 字符，
-        //   之前随手加的 512 上限正好把它过滤掉了，于是「试过的都认不出」。
-        // - 递归扫嵌套。真凭据不一定在 data 顶层，也可能包在子对象里。
+        // 前四次都在换票响应里找凭据，方向就是错的 —— 截图里那 6 个候选
+        // （含 524 字符的 cookie.loomy_web_session）全都不是 session。
+        //
+        // 客户端的顺序是 token → confirmInstalled → 之后才取 session，
+        // 而 confirmInstalled 在渠道层调。这里两种顺序都试：先直接取，
+        // 取不到就等渠道层确认安装后再取一次（见 LoomyChannel.complete）。
+        val ms = fetchModelSession(cookie)
+        if (ms != null) {
+            RLog.i("LoomyDesktop", "model-session 取到 session，长度=${ms.session.length}")
+            return ExchangeResult.Ok(
+                session = ms.session,
+                completionToken = completionToken,
+                cookie = cookie,
+                source = "model-session",
+                expiresAtMs = ms.expiresAtMs,
+            )
+        }
+
+        // 兜底：上游若改了形态，仍把响应里所有字符串都拿 auth/me 试一遍。
+        // 之前靠这条路走通了换票，这次它只该是兜底，不是主路径。
         val candidates = LinkedHashMap<String, String>()
         collectStrings(root.json, "root", candidates)
         cookie.split(";").map { it.trim() }.forEach { kv ->
@@ -181,15 +217,96 @@ object LoomyDesktopLogin {
         if (candidates.isEmpty()) {
             val dataKeys = data.keys().asSequence().toList()
             return ExchangeResult.Fail(
-                "响应里没有可用凭据（data 字段=$dataKeys，Set-Cookie 数=${root.setCookies.size}）"
+                "换票成功但 model-session 没返回 session，" +
+                    "响应里也没有可用凭据（data 字段=$dataKeys，Set-Cookie 数=${root.setCookies.size}）"
             )
         }
         val hit = probeSession(candidates.toList())
-            ?: return ExchangeResult.Fail(
-                "换到了凭据但上游都不认。试过 ${candidates.size} 个：" +
-                    candidates.entries.joinToString("，") { "${it.key}(长度${it.value.length})" }
-            )
-        return ExchangeResult.Ok(hit.second, completionToken, cookie, hit.first)
+        if (hit != null) return ExchangeResult.Ok(hit.second, completionToken, cookie, hit.first)
+
+        // 都不通就交回渠道层：先 confirmInstalled 再补取一次 model-session。
+        // 这才是官方客户端的真实顺序，不该在这里直接判死。
+        if (cookie.isNotEmpty()) {
+            RLog.i("LoomyDesktop", "model-session 暂未取到 session，转由确认安装后补取")
+            return ExchangeResult.NeedConfirm(completionToken, cookie)
+        }
+        return ExchangeResult.Fail(
+            "换票成功，但 model-session 取不到 session，响应里的 ${candidates.size} 个值也都不认：" +
+                candidates.entries.joinToString("，") { "${it.key}(长度${it.value.length})" }
+        )
+    }
+
+    /**
+     * 换票成功后补取 session：先 confirmInstalled 再调 model-session。
+     *
+     * 官方客户端的顺序是 `post("token")` → `confirmInstalled` → 之后才
+     * `Ne.request("model-session")`。[exchange] 里先取的那一次是抢在
+     * confirmInstalled 之前，取不到时由渠道层在确认安装后调这个补一次。
+     */
+    fun sessionAfterConfirm(cookie: String): ModelSession? {
+        if (cookie.isEmpty()) return null
+        return fetchModelSession(cookie)
+    }
+
+    /**
+     * 取真正的 session：`POST /api/workspace/auth/model-session`。
+     *
+     * 官方客户端换票成功后调这个端点（`Ne.request("model-session", {})`），
+     * 请求带换票收下的 Cookie（workspace 端点走 `credentials:"include"`）。
+     *
+     * 响应按客户端的 `kn()` 校验逻辑解析 —— `session` 之外还有 `baseUrl` 与
+     * `expiresAt`，后者才是 session 的真实到期时间（原先用本地推算值，会失真）：
+     *
+     * ```js
+     * kn = (A, M) => {
+     *   if (A?.userId !== M || typeof A.session != "string" || !A.session
+     *       || A.session.length > 16384) throw new Error("官方模型登录凭据无效");
+     *   ...
+     *   return { userId: M, session: A.session, baseUrl, expiresAt: A.expiresAt };
+     * }
+     * ```
+     *
+     * 实测：端点存在（无凭据回 `401 UNAUTHENTICATED`）；旧短信登录的 session
+     * 拿不到它，只有桌面 OAuth 换出的 Cookie 才行。
+     */
+    private fun fetchModelSession(cookie: String): ModelSession? {
+        if (cookie.isEmpty()) return null
+        val req = Request.Builder()
+            .url("$BASE/api/workspace/auth/model-session")
+            .headers(Headers.Builder()
+                .add("Accept", "application/json")
+                .add("Content-Type", "application/json")
+                .add("User-Agent", UA)
+                .add(H_CLIENT, "$CLIENT_ID/$CLIENT_VERSION")
+                .add("Cookie", cookie)
+                .build())
+            .post("{}".toByteArray(Charsets.UTF_8).toRequestBody(JSON))
+            .build()
+        return runCatching {
+            http1Client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+                if (!root.optBoolean("success", false)) {
+                    RLog.w("LoomyDesktop", "model-session 被拒：${root.optString("code")} ${root.optString("error")}")
+                    return null
+                }
+                val d = root.optJSONObject("data") ?: return null
+                val session = d.optString("session")
+                // 与客户端一致：session 必须是非空字符串且不超长
+                if (session.isEmpty() || session.length > 16384) {
+                    RLog.w("LoomyDesktop", "model-session 的 session 无效（长度 ${session.length}）")
+                    return null
+                }
+                // 上游 expiresAt 是毫秒时间戳；缺失或非法时留 0，由调用方回退
+                val expiresAt = d.optLong("expiresAt", 0L)
+                ModelSession(
+                    session = session,
+                    userId = d.optString("userId"),
+                    baseUrl = d.optString("baseUrl"),
+                    expiresAtMs = if (expiresAt > 0) expiresAt else 0L,
+                )
+            }
+        }.getOrNull()
     }
 
     /**
@@ -278,12 +395,16 @@ object LoomyDesktopLogin {
      * [cookie] 存进 refreshToken 槽：上游没有换票接口，续期靠校验 session 是否仍有效。
      * 空着会让 401 后的 `renewAfterAuthInvalid` 直接 return false（它先判 refreshToken
      * 是否为空），账号被吊销后无法自动恢复。
+     *
+     * [expiresAtMs] 优先用上游 `model-session` 给的真实到期时间；没给才回退到
+     * 本地推算。之前一律用本地推算，会和上游真实有效期不一致。
      */
     fun build(
         session: String,
         info: JSONObject?,
         deviceId: String = "",
         cookie: String = "",
+        expiresAtMs: Long = 0L,
     ): Account? {
         if (session.isEmpty()) return null
         val userId = info?.optString("userId").orEmpty()
@@ -291,6 +412,10 @@ object LoomyDesktopLogin {
         val masked = info?.optString("maskedPhone").orEmpty()
         val nick = masked.takeIf { it.isNotEmpty() && it != "****" }
             ?: LoomyLogin.nicknameFallback("Loomy", uid)
+        val now = TimeSource.millis()
+        // 上游给了就用上游的；给的值若已过期或明显离谱（>1 年）也回退，避免把账号判死
+        val expires = expiresAtMs.takeIf { it > now && it < now + 365L * 24 * 3600 * 1000 }
+            ?: (now + LoomyLogin.SESSION_TTL_SECONDS * 1000)
         return Account(
             uid = uid,
             provider = "loomy",
@@ -298,8 +423,8 @@ object LoomyDesktopLogin {
             accessToken = session,
             // 续期靠校验 session 有效性，槽里得有个非空值才不会被判定「无法续期」
             refreshToken = cookie.ifEmpty { session },
-            expiresAtMs = TimeSource.millis() + LoomyLogin.SESSION_TTL_SECONDS * 1000,
-            issuedAtMs = TimeSource.millis(),
+            expiresAtMs = expires,
+            issuedAtMs = now,
             extra = JSONObject()
                 .put("login_via", "desktop_oauth")
                 .put("user_id", userId)
@@ -307,6 +432,7 @@ object LoomyDesktopLogin {
                 .apply {
                     if (deviceId.isNotEmpty()) put("device_id", deviceId)
                     if (cookie.isNotEmpty()) put("session_cookie", cookie)
+                    if (expiresAtMs > 0) put("upstream_expires_at", expiresAtMs)
                     info?.optString("loggedInAt")?.takeIf { it.isNotEmpty() }
                         ?.let { put("logged_in_at", it) }
                 },
