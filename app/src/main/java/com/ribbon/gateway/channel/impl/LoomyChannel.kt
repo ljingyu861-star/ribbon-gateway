@@ -475,23 +475,31 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                         "凭据刚才验通了，现在又取不到用户信息（来源 ${result.source}）。" +
                             "可能是上游会话被顶掉，请重试登录"
                     )
-                LoomyDesktopLogin.build(result.session, info, cookie = result.cookie)
+                LoomyDesktopLogin.build(
+                    result.session, info,
+                    cookie = result.cookie,
+                    expiresAtMs = result.expiresAtMs,
+                )
             }
             is LoomyDesktopLogin.ExchangeResult.NeedConfirm -> {
                 // 客户端的真实顺序：token → confirmInstalled → model-session。
                 // exchange 里抢在确认安装前取的那次没取到，这里按顺序补。
                 LoomyDesktopLogin.confirmInstalled(
                     p.requestId, p.codeVerifier, result.completionToken)
-                val session = LoomyDesktopLogin.sessionAfterConfirm(result.cookie)
+                val ms = LoomyDesktopLogin.sessionAfterConfirm(result.cookie)
                     ?: error(
                         "换票成功、也确认了安装，但 model-session 仍取不到 session。" +
                             "Cookie 键=" + result.cookie.split(";")
                             .map { it.trim().substringBefore("=") }
                             .filter { it.isNotEmpty() }
                     )
-                val info = LoomyDesktopLogin.userInfo(session, result.cookie)
+                val info = LoomyDesktopLogin.userInfo(ms.session, result.cookie)
                     ?: error("model-session 取到了 session，但 auth/me 不认它，请把这个提示发出来")
-                LoomyDesktopLogin.build(session, info, cookie = result.cookie)
+                LoomyDesktopLogin.build(
+                    ms.session, info,
+                    cookie = result.cookie,
+                    expiresAtMs = ms.expiresAtMs,
+                )
             }
             is LoomyDesktopLogin.ExchangeResult.Pending ->
                 if (raw.isEmpty()) null else error("登录凭证无效或已过期，请重新登录")
