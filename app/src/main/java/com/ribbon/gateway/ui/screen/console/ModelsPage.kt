@@ -184,7 +184,7 @@ class ModelsPage : WbPage {
                     if (index > 0) Spacer(Modifier.width(tokens.gapSm))
                     ChannelTab(
                         tokens = tokens,
-                        text = tabLabels[ch.id] ?: ch.displayName,
+                        text = tabLabels[ch.id] ?: ChannelRegistry.labelOf(ch.id),
                         selected = ch.id == selectedId,
                         onClick = {
                             if (ch.id != selectedId) {
