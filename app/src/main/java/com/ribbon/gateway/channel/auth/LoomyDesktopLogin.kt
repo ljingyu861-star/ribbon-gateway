@@ -282,20 +282,24 @@ object LoomyDesktopLogin {
                 .build())
             .post("{}".toByteArray(Charsets.UTF_8).toRequestBody(JSON))
             .build()
-        return runCatching {
+        // 这个端点上游 nginx 502 率实测 50~70%（与协议无关），必须重试：
+        // 一次 502 就放弃会让登录「换票成功却拿不到 session」。
+        return withGatewayRetry("model-session") {
             http1Client.newCall(req).execute().use { resp ->
+                // 5xx 是网关自己的错误，不是业务拒绝：交给外层重试
+                if (resp.code in 500..599) return@withGatewayRetry null
                 val text = resp.body?.string().orEmpty()
-                val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+                val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withGatewayRetry null
                 if (!root.optBoolean("success", false)) {
                     RLog.w("LoomyDesktop", "model-session 被拒：${root.optString("code")} ${root.optString("error")}")
-                    return null
+                    return@withGatewayRetry null
                 }
-                val d = root.optJSONObject("data") ?: return null
+                val d = root.optJSONObject("data") ?: return@withGatewayRetry null
                 val session = d.optString("session")
                 // 与客户端一致：session 必须是非空字符串且不超长
                 if (session.isEmpty() || session.length > 16384) {
                     RLog.w("LoomyDesktop", "model-session 的 session 无效（长度 ${session.length}）")
-                    return null
+                    return@withGatewayRetry null
                 }
                 // 上游 expiresAt 是毫秒时间戳；缺失或非法时留 0，由调用方回退
                 val expiresAt = d.optLong("expiresAt", 0L)
@@ -306,7 +310,7 @@ object LoomyDesktopLogin {
                     expiresAtMs = if (expiresAt > 0) expiresAt else 0L,
                 )
             }
-        }.getOrNull()
+        }
     }
 
     /**
@@ -378,15 +382,18 @@ object LoomyDesktopLogin {
             .url("$BASE/api/workspace/auth/me")
             .headers(h.build())
             .get().build()
-        return runCatching {
+        // 同样要重试：auth/me 的 502 率实测也有 50~70%，一次失败就判「凭据不认」
+        // 会把网关抖动误报成凭据问题。
+        return withGatewayRetry("auth/me") {
             http1Client.newCall(req).execute().use { resp ->
+                if (resp.code in 500..599) return@withGatewayRetry null
                 val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) return null
-                val root = JSONObject(text)
-                if (!root.optBoolean("success", false)) return null
+                if (!resp.isSuccessful) return@withGatewayRetry null
+                val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withGatewayRetry null
+                if (!root.optBoolean("success", false)) return@withGatewayRetry null
                 root.optJSONObject("data")
             }
-        }.getOrNull()
+        }
     }
 
     /**
@@ -464,6 +471,38 @@ object LoomyDesktopLogin {
     private sealed class Post {
         data class Ok(val json: JSONObject, val setCookies: List<String> = emptyList()) : Post()
         data class Fail(val message: String) : Post()
+    }
+
+    /**
+     * 上游网关 502 的通用重试。
+     *
+     * 实测 `model-session` / `auth/me` / `desktop/requests` 这几个端点的 502 率
+     * 在 50~70%（与 HTTP 协议无关，是上游 nginx 自己的问题）。**只有 `post()`
+     * 有重试，另外两个端点一次 502 就放弃** —— 于是「换票成功却拿不到 session」，
+     * 报错文案还指向凭据，把网关抖动误报成账号问题。
+     *
+     * [block] 返回 null 表示这次没成功（网关 5xx 或网络异常），值得重试；
+     * 非 null 立刻返回。业务层拒绝（401 等）由调用方自己在 block 里判，
+     * 那种重试也没用 —— 所以这里只按「null 就重试」处理，不去猜状态码。
+     *
+     * 故意不用 `inline`：lambda 里的 `return` 会变成非局部返回，
+     * 调用方的 `return@withGatewayRetry` 容易和它混在一起出错。
+     */
+    private fun <T> withGatewayRetry(label: String, block: () -> T?): T? {
+        var last: Throwable? = null
+        for (attempt in 0 until POST_ATTEMPTS) {
+            val r = try {
+                block()
+            } catch (e: Exception) {
+                last = e
+                RLog.w("LoomyDesktop", "$label 第 ${attempt + 1} 次异常：${e.javaClass.simpleName}")
+                null
+            }
+            if (r != null) return r
+            if (attempt < POST_ATTEMPTS - 1) Thread.sleep(RETRY_DELAY_MS * (attempt + 1))
+        }
+        RLog.w("LoomyDesktop", "$label 重试 $POST_ATTEMPTS 次仍未成功${last?.let { "：${it.message}" }.orEmpty()}")
+        return null
     }
 
     private fun post(path: String, body: JSONObject): Post {
