@@ -34,9 +34,10 @@ import org.json.JSONObject
 import java.io.InputStream
 
 /**
- * TRAE（字节跳动）。对话走 trae-api-cn.mchost.guru 的 llm_utils_chat。
- * 鉴权用 Authorization: Cloud-IDE-JWT + 一整套 SOLO 头；请求体做 SOLO 变换
- * （stream:true、function:"solo_work_lite"、content 转数组、function→function_call）；
+ * TRAE（字节跳动）。对话走 trae-api-cn.mchost.guru 的 llm_raw_chat。
+ * 鉴权用 Authorization: Cloud-IDE-JWT + 一整套 SOLO 头（对话身份按 uid 派生：
+ * X-Device-Id 15 位数字、X-Machine-Id 64 位 hex）；function 分组走 X-App-Function 头；
+ * 请求体用 model_name（取该分组下的真名）+ conversation_id/session_id；
  * 响应是私有 SSE（output / token_usage / done / error），渠道内转 OpenAI chunk。
  */
 object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, OAuthProtocol,
@@ -68,7 +69,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     /** 对话网关。 */
     private const val BASE = "https://trae-api-cn.mchost.guru"
 
-    private const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
+    /** 对话端点。旧 llm_utils_chat 在新协议下恒回 4011，已停用。 */
+    private const val EP_CHAT = "/api/ide/v2/llm_raw_chat"
 
     /** 用户成长接口域名（签到/额度在 api.trae.cn，与对话网关不同域）。 */
     private const val UG_HOST = "https://api.trae.cn"
@@ -100,12 +102,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     /** 客户端平台版本，进 X-OS-Version。 */
     private const val OS_VERSION = "macOS 15.7.4"
 
-    /** 设备 CPU 标识，进 X-Device-Cpu。 */
-    private const val DEVICE_CPU = "Apple M1"
-
-    /** 系统类型，进 X-System-Type。 */
-    private const val SYSTEM_TYPE = "macOS"
-
     /** 模型列表未拉取时的 function 兜底（上游当前主力分组）。 */
     private const val FUNCTION = "solo_coder"
 
@@ -134,6 +130,15 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     /** 模型 → function 分组映射：fetchModels 时记录，chat 按它选 function。 */
     private val modelFunction = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * (uid/function/config_name) → 真模型名。
+     *
+     * raw_chat 的 `model_name` 必须用该 function 下 `model_detail_list` 的真名，
+     * 同一 config_name 在不同 function 下后缀不同（`solo_coder` 给 `Xxx__dev`，
+     * `chat` 给裸 `Xxx`），所以按三元组建索引。
+     */
+    private val modelNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** 拉上游模型 id 列表：按 config_name 去重，跳过隐藏/关闭/非对话配置。 */
     override suspend fun fetchModels(account: Account): List<String> = withContext(Dispatchers.IO) {
@@ -177,9 +182,19 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     if (!c.optBoolean("config_switch", true)) continue
                     if (c.optBoolean("is_invisible_to_user", false)) continue
                     val name = c.optString("config_name")
-                    if (name.isEmpty() || !seen.add(name)) continue
+                    if (name.isEmpty()) continue
+                    // 真模型名按 (function, config_name) 记录：跨分组的同名 config 后缀不同，
+                    // 所以放在去重判断之前，别让先到的分组把后到的真名挤掉。
+                    if (fn.isNotBlank()) {
+                        // 先到的分组优先：同名 config 在多个分组下都有，沿用原来的「首次出现」语义
+                        modelFunction.putIfAbsent(account.uid + "/" + name, fn)
+                        c.optJSONArray("model_detail_list")
+                            ?.optJSONObject(0)?.optString("model_name")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { modelNameCache.putIfAbsent(account.uid + "/" + fn + "/" + name, it) }
+                    }
+                    if (!seen.add(name)) continue
                     out.add(name)
-                    if (fn.isNotBlank()) modelFunction[account.uid + "/" + name] = fn
                     val disp = c.optJSONObject("display_config")
                     val o = JSONObject().put("id", name)
                         .put("name", disp?.optString("display_name")?.ifEmpty { name } ?: name)
@@ -218,13 +233,20 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
-    /** SOLO 头：Cloud-IDE-JWT 而非 Bearer，加一整套设备指纹。 */
-    private fun soloHeaders(account: Account, accept: String = "text/event-stream"): Map<String, String> {
+    /**
+     * SOLO 头：Cloud-IDE-JWT 而非 Bearer，加一整套设备指纹。
+     *
+     * 对话身份必须按 uid 派生（15 位数字 / 64 位 hex），不能原样发凭据里的
+     * 32 位 hex —— 上游把这套身份判为非法设备，一律回流内 `code=4011`
+     * （文案写的是限流，实为校验不通过；换号换模型换 function 均无效）。
+     * 签到头 [checkinHeaders] 仍用 32 位 hex，那边没变。
+     */
+    private fun soloHeaders(
+        account: Account,
+        accept: String = "text/event-stream",
+        function: String = "",
+    ): Map<String, String> {
         val uid = account.uid.ifEmpty { account.extra.optString("uid") }
-        val machineId = account.extra.optString("machine_id")
-            .ifEmpty { fallbackId("machine", uid) }
-        val deviceId = account.extra.optString("device_id")
-            .ifEmpty { fallbackId("device", uid) }
         return buildMap {
             put("Content-Type", "application/json")
             put("Accept", accept)
@@ -234,7 +256,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             put("X-Ide-Token", account.accessToken)
             if (uid.isNotEmpty()) put("X-Uid", uid)
             put("X-App-Id", APP_ID)
-            put("X-App-Version", IDE_VERSION)
+            put("X-App-Version", "default")
             put("X-Ide-Version", IDE_VERSION)
             put("X-Ide-Version-Code", IDE_VERSION_CODE)
             put("X-App-Version-Code", IDE_VERSION_CODE)
@@ -242,35 +264,94 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             put("X-Device-Type", "macos")
             put("X-OS-Version", OS_VERSION)
             put("X-Device-Brand", "Apple")
-            put("X-Device-Cpu", DEVICE_CPU)
-            put("X-System-Type", SYSTEM_TYPE)
             put("X-Request-Id", uuidV4())
             put("Request-Traffic-Type", "prod")
-            put("X-Machine-Id", machineId)
-            put("X-Device-Id", deviceId)
+            put("X-Machine-Id", chatMachineId(account))
+            put("X-Device-Id", chatDeviceId(account))
+            // raw_chat 用头传 function 分组，body 里不再有 function 字段
+            if (function.isNotEmpty()) {
+                put("X-App-Function", function)
+                put("X-Ide-Function", function)
+            }
             if (account.enterpriseId.isNotEmpty()) put("X-Tenant-Id", account.enterpriseId)
         }
     }
 
-    /** 账号没存设备指纹时按 uid 派生稳定值。 */
-    private fun fallbackId(salt: String, uid: String): String {
-        val d = java.security.MessageDigest.getInstance("MD5")
-            .digest("$salt:$uid".toByteArray(Charsets.UTF_8))
-        return d.joinToString("") { "%02x".format(it) }
+    /**
+     * 对话设备号：15 位纯数字。
+     *
+     * 凭据里已是合法形态就原样透传（不二次派生，避免换号时设备身份漂移）；
+     * 否则按 uid 确定性派生，同一账号每次同值。
+     */
+    private fun chatDeviceId(account: Account): String {
+        val raw = account.extra.optString("device_id").trim()
+        if (Regex("^\\d{15}$").matches(raw)) return raw
+        val seed = identitySeed(account)
+        val bytes = seededBytes(seed, "devid", 15)
+        return bytes.joinToString("") { (it.toInt() and 0xFF).rem(10).toString() }
     }
 
-    /** 请求体 SOLO 变换：白名单字段重建，content 转数组、tools/tool_choice 按上游形状。 */
+    /** 对话机器指纹：64 位小写 hex。已是合法形态则透传。 */
+    private fun chatMachineId(account: Account): String {
+        val raw = account.extra.optString("machine_id").trim().lowercase()
+        if (Regex("^[0-9a-f]{64}$").matches(raw)) return raw
+        val seed = identitySeed(account)
+        return java.security.MessageDigest.getInstance("SHA-256")
+            .digest("trae-chat-machine:$seed".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    /** 对话身份种子：优先 uid（跨设备稳定），否则退回凭据里的两个指纹。 */
+    private fun identitySeed(account: Account): String {
+        val uid = account.uid.ifEmpty { account.extra.optString("uid") }.trim()
+        if (uid.isNotEmpty()) return uid
+        return account.extra.optString("machine_id") + "|" + account.extra.optString("device_id")
+    }
+
+    /**
+     * 确定性伪随机字节流：`SHA256(salt:seed ++ counterBE32)` 串联至 n 字节。
+     */
+    private fun seededBytes(seed: String, salt: String, n: Int): ByteArray {
+        val prefix = "$salt:$seed".toByteArray(Charsets.UTF_8)
+        val out = java.io.ByteArrayOutputStream(n)
+        var counter = 0
+        while (out.size() < n) {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            md.update(prefix)
+            md.update(byteArrayOf(
+                ((counter shr 24) and 0xFF).toByte(),
+                ((counter shr 16) and 0xFF).toByte(),
+                ((counter shr 8) and 0xFF).toByte(),
+                (counter and 0xFF).toByte(),
+            ))
+            out.write(md.digest())
+            counter++
+        }
+        return out.toByteArray().copyOf(n)
+    }
+
+    /**
+     * 请求体变换：raw_chat 契约。
+     *
+     * 与旧 llm_utils_chat 的差异：字段是 `model_name`（不是 `model`），且必须取
+     * 该 function 分组下 `model_detail_list` 里的真名（常带 `__dev` 等后缀），
+     * 直接用 config_name 会回 `4023 the model is unknown`；`function` 改由请求头传。
+     */
     private fun transformBody(body: JSONObject, account: Account): JSONObject {
         val model = body.optString("model").substringBefore("__").ifBlank { defaultModel }
         // function 分组：客户端显式给的优先，其次模型列表记录的映射，最后默认
         val fn = body.optString("function").ifBlank {
             modelFunction[account.uid + "/" + model]?.takeIf { it.isNotBlank() } ?: FUNCTION
         }
+        val modelName = modelNameOf(account, fn, model)
+        val sid = uuidV4()
         val out = JSONObject()
-        out.put("model", model)
         out.put("config_name", model)
-        out.put("function", fn)
+        out.put("model_name", modelName)
+        out.put("conversation_id", sid)
+        out.put("session_id", sid)
         out.put("stream", true)
+        out.put("config_source", 1)
         out.put("messages", buildTraeMessages(body.optJSONArray("messages")))
         buildTraeTools(body.optJSONArray("tools"))?.let { out.put("tools", it) }
         applyTraeToolChoice(out, body)
@@ -278,6 +359,18 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             if (body.has(k)) out.put(k, body.opt(k))
         }
         return out
+    }
+
+    /**
+     * 该 function 分组下 config_name 对应的真模型名。
+     *
+     * 上游同一 config_name 在不同 function 下的 model_name 不同（`solo_coder` 给
+     * `Xxx__dev`，`chat` 给裸 `Xxx`），缓存缺失时退回 `config_name + "__dev"`。
+     */
+    private fun modelNameOf(account: Account, function: String, configName: String): String {
+        modelNameCache[account.uid + "/" + function + "/" + configName]
+            ?.takeIf { it.isNotBlank() }?.let { return it }
+        return "$configName__dev"
     }
 
     /** OpenAI messages → SOLO messages（system/user/assistant/tool 四角色）。 */
@@ -433,10 +526,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             runCatching { fetchModels(account) }
         }
         val soloBody = transformBody(body, account)
+        val fn = body.optString("function").ifBlank {
+            modelFunction[account.uid + "/" + model0]?.takeIf { it.isNotBlank() } ?: FUNCTION
+        }
         val raw = soloBody.toString().toByteArray(Charsets.UTF_8)
         val req = Request.Builder()
             .url(url)
-            .headers(soloHeaders(account).toHeaders())
+            .headers(soloHeaders(account, function = fn).toHeaders())
             .post(raw.toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -459,7 +555,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                         code = resp.code, kind = ErrorKind.Unknown, message = "上游返回空响应体")
                 }
                 // TRAE 返回私有 SSE，需要转成 OpenAI 格式再交出
-                val openAiStream = convertSoloToOpenAi(respBody.byteStream(), soloBody.optString("model"))
+                val openAiStream = convertSoloToOpenAi(respBody.byteStream(), soloBody.optString("config_name"))
                 ChatResult.Streaming(
                     stream = openAiStream,
                     contentType = "text/event-stream",
@@ -472,7 +568,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
-    /** 错误分类：TRAE 业务码优先（额度 1005/4008、模型限流 4011、参数 4001），其余走通用。 */
+    /**
+     * 错误分类：TRAE 业务码优先，其余走通用。
+     *
+     * 4011 不再归限流：上游对「对话身份格式不对」也回这个码（文案仍写
+     * exceeded the rate limit）。归成 ModelRateLimited 会让界面提示换号换模型，
+     * 而实测这两条路都无效，误导排查。归 Unknown 让真实原因露出来。
+     */
     private fun classifyTrae(httpCode: Int, text: String): ErrorKind {
         val o = runCatching { JSONObject(text) }.getOrNull()
         val biz = o?.let {
@@ -484,8 +586,9 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         } ?: -1
         return when (biz) {
             1005, 4008 -> ErrorKind.Quota
-            4011 -> ErrorKind.ModelRateLimited
             4001 -> ErrorKind.ParamError
+            4023 -> ErrorKind.ModelGone
+            1001 -> ErrorKind.AuthInvalid
             else -> ErrorClassifier.classify(httpCode, text)
         }
     }
@@ -628,7 +731,11 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     ?.ifEmpty { "trae error" } ?: "trae error"
                 val errorType = when (bizCode) {
                     4008 -> "insufficient_quota"
-                    4011 -> "model_concurrency_limit_exceeded"
+                    4023 -> "model_not_found"
+                    1001 -> "invalid_api_key"
+                    // 4011 文案写限流，实为请求校验不通过（对话身份格式不对时也回它），
+                    // 报 concurrency 会误导排查方向
+                    4011 -> "request_validation_failed"
                     else -> "upstream_error"
                 }
                 val err = JSONObject().put("error", JSONObject()
