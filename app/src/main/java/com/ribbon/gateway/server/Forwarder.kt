@@ -147,7 +147,8 @@ class Forwarder {
      * 转发一次对话请求。
      *
      * 成功路径把响应写进 [out]；失败路径不写 [out]，由调用方决定重试或写错误。
-     * [firstFrameTimeoutMs] 仅限制流式上游响应与首帧等待，首帧后不再限时。
+     * [firstFrameTimeoutMs] 限制上游响应头与首帧等待；传 0 时退回静默超时
+     * （[com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs]），不会被关掉。
      */
     suspend fun forward(
         channel: ChatChannel,
@@ -158,15 +159,20 @@ class Forwarder {
     ): ForwardOutcome {
         val wantStream = body.optBoolean("stream", false)
         val startedAt = TimeSource.millis()
-        val result = if (wantStream && firstFrameTimeoutMs > 0L) {
-            kotlinx.coroutines.withTimeoutOrNull(firstFrameTimeoutMs) {
-                channel.chat(account, body)
-            }
-        } else {
+        // 静默兜底：总时限设成不限时（0）时也必须有上限。否则上游接受连接后
+        // 不回数据会永久占住 worker，客户端什么都收不到——连接池被耗干后
+        // 整个网关表现为「没有任何反应」。
+        val idleMs = runCatching {
+            com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs
+        }.getOrNull() ?: 120_000L
+        val firstFrameMs = if (firstFrameTimeoutMs > 0L) firstFrameTimeoutMs else idleMs
+        val result = kotlinx.coroutines.withTimeoutOrNull(firstFrameMs) {
             channel.chat(account, body)
         }
         if (result == null) {
-            return ForwardOutcome(false, 504, reason = "上游响应超时")
+            return ForwardOutcome(
+                false, 504,
+                reason = "上游响应头超时（${firstFrameMs / 1000} 秒无数据）")
         }
         // 非流式读取受外层总时限控制：Job 结束时关闭上游流，读完后解绑
         val nonStreamBinding = (result as? ChatResult.Streaming)
@@ -189,15 +195,10 @@ class Forwarder {
                 // 上游可能回非流式 JSON（contentType 不是 event-stream），按普通 JSON 处理
                 val isSse = result.contentType?.contains("event-stream", ignoreCase = true) == true
                 if (!isSse) {
-                    val left = firstFrameTimeoutMs - (TimeSource.millis() - startedAt)
-                    val closeTask = if (wantStream && firstFrameTimeoutMs > 0L)
-                        scheduleStreamClose(result.stream, left) else null
+                    val left = firstFrameMs - (TimeSource.millis() - startedAt)
+                    val closeTask = scheduleStreamClose(result.stream, left.coerceAtLeast(1L))
                     val text = try {
-                        if (wantStream && firstFrameTimeoutMs > 0L) {
-                            kotlinx.coroutines.withTimeoutOrNull(left.coerceAtLeast(1L)) {
-                                readBounded(result.stream, maxAggregateBytes).toString(Charsets.UTF_8)
-                            }
-                        } else {
+                        kotlinx.coroutines.withTimeoutOrNull(left.coerceAtLeast(1L)) {
                             readBounded(result.stream, maxAggregateBytes).toString(Charsets.UTF_8)
                         }
                     } catch (e: ResponseTooLarge) {
@@ -206,9 +207,7 @@ class Forwarder {
                         return ForwardOutcome(false, 502, reason = "上游响应超过大小上限（32MB），已中止")
                     } catch (e: Exception) {
                         runCatching { result.stream.close() }
-                        if (wantStream && firstFrameTimeoutMs > 0L &&
-                            TimeSource.millis() - startedAt >= firstFrameTimeoutMs
-                        ) {
+                        if (TimeSource.millis() - startedAt >= firstFrameMs) {
                             return ForwardOutcome(false, 504, reason = "上游首帧超时")
                         }
                         RLog.e("Forwarder", "读取非流式响应失败", e)
@@ -275,33 +274,30 @@ class Forwarder {
                 val events = parser.parse(result.stream) {
                     lastActivity.set(TimeSource.millis())
                 }.iterator()
-                val firstLeft = firstFrameTimeoutMs - (TimeSource.millis() - startedAt)
-                val firstCloseTask = if (firstFrameTimeoutMs > 0L)
-                    scheduleStreamClose(result.stream, firstLeft) else null
+                val firstLeft = firstFrameMs - (TimeSource.millis() - startedAt)
+                val firstCloseTask = scheduleStreamClose(result.stream, firstLeft.coerceAtLeast(1L))
                 val firstEvent = try {
-                    if (firstFrameTimeoutMs > 0L) {
-                        kotlinx.coroutines.withTimeoutOrNull(firstLeft.coerceAtLeast(1L)) {
-                            while (events.hasNext()) {
-                                val e = events.next()
-                                if (e.isDone || !e.isEmpty) return@withTimeoutOrNull e
-                            }
-                            null
+                    kotlinx.coroutines.withTimeoutOrNull(firstLeft.coerceAtLeast(1L)) {
+                        while (events.hasNext()) {
+                            val e = events.next()
+                            if (e.isDone || !e.isEmpty) return@withTimeoutOrNull e
                         }
-                    } else null
+                        null
+                    }
                 } catch (e: Exception) {
                     runCatching { result.stream.close() }
-                    if (firstFrameTimeoutMs > 0L &&
-                        TimeSource.millis() - startedAt >= firstFrameTimeoutMs
-                    ) {
+                    if (TimeSource.millis() - startedAt >= firstFrameMs) {
                         return ForwardOutcome(false, 504, reason = "上游首帧超时")
                     }
                     RLog.e("Forwarder", "读取上游首帧失败", e)
                     return ForwardOutcome(false, 502, reason = "读取上游首帧失败")
                 }
-                firstCloseTask?.cancel(false)
-                if (firstFrameTimeoutMs > 0L && firstEvent == null) {
+                firstCloseTask.cancel(false)
+                if (firstEvent == null) {
                     runCatching { result.stream.close() }
-                    return ForwardOutcome(false, 504, reason = "上游首帧超时")
+                    return ForwardOutcome(
+                        false, 504,
+                        reason = "上游首帧超时（${firstFrameMs / 1000} 秒无数据）")
                 }
                 var interrupted = false
                 var clientGone = false
@@ -312,11 +308,10 @@ class Forwarder {
                 var contentAfterError = false
                 var usage: Usage? = null
                 // 首帧后的 idle 看门狗：上游静默超过预算即关流，解除阻塞读；
-                // 客户端断开由写失败分支关流。预算实时读偏好，0 = 关闭看门狗。
-                val idleMs = runCatching {
-                    com.ribbon.gateway.data.StrategyPrefs.requestTimeoutMs
-                }.getOrNull() ?: 120_000L
-                val idleWatchdog = if (idleMs > 0L) timeoutScheduler.scheduleWithFixedDelay(
+                // 客户端断开由写失败分支关流。预算走 streamIdleTimeoutMs，
+                // 与总时限解耦——总时限设成不限时也不能把看门狗一起关掉，
+                // 否则移动网络 NAT 回收的静默死连会永久占住 worker。
+                val idleWatchdog = timeoutScheduler.scheduleWithFixedDelay(
                     {
                         if (TimeSource.millis() - lastActivity.get() > idleMs) {
                             RLog.w("Forwarder", "上游流静默超过 ${idleMs}ms，主动关流")
@@ -325,7 +320,7 @@ class Forwarder {
                     },
                     idleMs, (idleMs / 2L).coerceAtLeast(1_000L),
                     java.util.concurrent.TimeUnit.MILLISECONDS,
-                ) else null
+                )
                 try {
                     val eventSequence = sequence {
                         if (firstEvent != null) yield(firstEvent)
@@ -453,6 +448,22 @@ class Forwarder {
         out: BufferedOutputStream,
     ): ForwardOutcome {
         val parser = SseParser()
+        // 非流式聚合同样要有静默兜底：总时限设成不限时的时候，上游静默死连
+        // 会让这次聚合永久阻塞，worker 也跟着被占住。
+        val idleMs = runCatching {
+            com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs
+        }.getOrNull() ?: 120_000L
+        val lastActivity = java.util.concurrent.atomic.AtomicLong(TimeSource.millis())
+        val idleWatchdog = timeoutScheduler.scheduleWithFixedDelay(
+            {
+                if (TimeSource.millis() - lastActivity.get() > idleMs) {
+                    RLog.w("Forwarder", "聚合期上游静默超过 ${idleMs}ms，主动关流")
+                    runCatching { result.stream.close() }
+                }
+            },
+            idleMs, (idleMs / 2L).coerceAtLeast(1_000L),
+            java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
         // 每个 choice 独立聚合；工具调用按 (choiceIndex, index) 分组，
         // 同一 index 出现新 id 即开始新调用段，避免拼出非法 JSON。
         class ToolAcc {
@@ -479,7 +490,7 @@ class Forwarder {
         var usage: JSONObject? = null
         var doneSeen = false
         try {
-            for (event in parser.parse(result.stream)) {
+            for (event in parser.parse(result.stream) { lastActivity.set(TimeSource.millis()) }) {
                 // 总时限取消（withTimeoutOrNull）时尽快让出：Job 绑定的关流
                 // 负责解除底层阻塞读；每个事件边界再主动检查取消状态。
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -556,6 +567,7 @@ class Forwarder {
             RLog.e("Forwarder", "聚合读取上游流失败", e)
             return ForwardOutcome(false, 502, reason = "读取上游响应失败")
         } finally {
+            idleWatchdog.cancel(false)
             runCatching { result.stream.close() }
         }
         // EOF 但没 [DONE] = 截断：不算成功；聚合尚未写客户端，可 failover

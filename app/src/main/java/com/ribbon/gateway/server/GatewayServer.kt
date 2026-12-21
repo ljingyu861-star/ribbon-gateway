@@ -367,6 +367,12 @@ class GatewayServer(
                 val budgetMs = requestTimeoutMs
                 val deadlineAt = if (budgetMs > 0L)
                     com.ribbon.gateway.core.TimeSource.millis() + budgetMs else Long.MAX_VALUE
+                // 空等预算：排队等槽位、等冷却到期、等串行锁的累计上限。
+                // 没有立即可用的号时立刻 503（带上最早可用时间），而不是把整个总时限
+                // 睡完——那会让本该秒回的请求占住 worker 120 秒，64 个 worker 占满后
+                // 整个网关表现为「没有任何反应」。
+                val waitBudgetMs = com.ribbon.gateway.data.StrategyPrefs.retryWaitBudgetMs
+                var waitedMs = 0L
                 // 全局选号策略：路由组优先；无组时稳定优先=FAILOVER+粘性，
                 // 额度优先=FAILOVER 不粘，轮询=ROUND_ROBIN 不粘。
                 val globalId = com.ribbon.gateway.store.AccountStore.normalizeStrategyId(
@@ -432,9 +438,19 @@ class GatewayServer(
                         if (readyIn == null && ordered.none { it.isAvailable }) break
                         val left = if (budgetMs > 0L) deadlineAt - now else Long.MAX_VALUE
                         if (left <= 0L) break
-                        val sleepMs = minOf(readyIn ?: 250L, left)
-                        if (sleepMs <= 0L) break
+                        val sleepMs = minOf(readyIn ?: 250L, left, waitBudgetMs - waitedMs)
+                        if (sleepMs <= 0L) {
+                            // 空等预算用完：立刻回 503，带上最早可用时间，别再占 worker
+                            val soon = readyIn ?: 0L
+                            lastOutcome = Forwarder.ForwardOutcome(
+                                false, 503,
+                                reason = if (soon > 0L)
+                                    "所有账号都在冷却，最早 " + (soon / 1000) + " 秒后可用"
+                                else "没有立即可用的账号")
+                            break
+                        }
                         runCatching { Thread.sleep(sleepMs) }
+                        waitedMs += sleepMs
                         candidateCursor = 0
                         continue
                     }
@@ -469,8 +485,11 @@ class GatewayServer(
                                 com.ribbon.gateway.core.TimeSource.millis() - reserve
                             if (cfgQueue <= 0L) 0L else minOf(cfgQueue, left.coerceAtLeast(0L))
                         } else cfgQueue
-                        if (waitMs > 0L) {
-                            val waitUntil = com.ribbon.gateway.core.TimeSource.millis() + waitMs
+                        // 排队等待同样吃空等预算：占不到槽就换号或立刻 429，
+                        // 不让一个请求在闸门前耗掉整个总时限
+                        val cappedWaitMs = minOf(waitMs, waitBudgetMs - waitedMs).coerceAtLeast(0L)
+                        if (cappedWaitMs > 0L) {
+                            val waitUntil = com.ribbon.gateway.core.TimeSource.millis() + cappedWaitMs
                             while (!acquired &&
                                 com.ribbon.gateway.core.TimeSource.millis() < waitUntil &&
                                 !socket.isClosed && !socket.isInputShutdown && !socket.isOutputShutdown
@@ -478,6 +497,7 @@ class GatewayServer(
                                 runCatching { Thread.sleep(200L) }
                                 acquired = gate.tryAcquire(gateKey)
                             }
+                            waitedMs += cappedWaitMs
                         }
                     }
                     if (socket.isClosed || socket.isInputShutdown || socket.isOutputShutdown) {
@@ -641,20 +661,19 @@ class GatewayServer(
                             runtime.updateInFlightPhase(flightId, InFlightPhase.QUEUING)
                             val lock = serializeLockOf(account.provider, model)
                             val configuredQueueMs = com.ribbon.gateway.data.StrategyPrefs.queueTimeoutMs
-                            val queueMs = if (budgetMs > 0L) {
+                            val budgetQueueMs = if (budgetMs > 0L) {
                                 val reserve = com.ribbon.gateway.data.StrategyPrefs.queueReserveMs
                                 val left = deadlineAt - com.ribbon.gateway.core.TimeSource.millis() - reserve
                                 val capped = left.coerceAtLeast(0L)
                                 if (configuredQueueMs <= 0L) capped
                                 else minOf(configuredQueueMs, capped)
                             } else configuredQueueMs
-                            val got = if (queueMs <= 0L && budgetMs <= 0L) {
-                                lock.lock(); true
-                            } else if (queueMs <= 0L) {
-                                lock.tryLock(0L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            } else {
-                                lock.tryLock(queueMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            }
+                            // 串行锁同样吃空等预算。原来「总时限不限 + 排队超时 0」会走到
+                            // lock.lock() 无界阻塞，前车卡死时后车永久排队、worker 被占满。
+                            val queueMs = minOf(budgetQueueMs, waitBudgetMs - waitedMs)
+                                .coerceAtLeast(0L)
+                            val got = lock.tryLock(queueMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            waitedMs += queueMs
                             if (!got) {
                                 // 排队超时是本地调度未完成：记一条本地失败，换下一个候选。
                                 // 不带 errorKind：本地排队不算上游限流，不写账号冷却。
@@ -879,6 +898,8 @@ class GatewayServer(
                     // 本地闸门/排队失败无 errorKind，按限流语义报
                     finalOutcome.httpCode == 429 -> "rate_limited"
                     finalOutcome.httpCode == 504 -> "timeout"
+                    // 空等预算用完：没有立即可用的号
+                    finalOutcome.httpCode == 503 -> "no_available_account"
                     else -> "upstream_error"
                 }
                 writeJson(out, finalOutcome.httpCode, errorJson(type, finalOutcome.reason))

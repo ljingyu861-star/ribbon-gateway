@@ -28,6 +28,8 @@ object StrategyPrefs {
     private const val K_QUEUE_RESERVE_S = "queue_reserve_s"
     private const val K_MAX_ATTEMPTS = "max_attempts"
     private const val K_REQUEST_TIMEOUT_S = "request_timeout_s"
+    private const val K_STREAM_IDLE_S = "stream_idle_s"
+    private const val K_RETRY_WAIT_S = "retry_wait_s"
 
     @Volatile private var cached: SharedPreferences? = null
 
@@ -67,6 +69,25 @@ object StrategyPrefs {
 
     /** 单次上游请求的超时（毫秒）。与 [queueTimeoutMs]（排队超时）独立。 */
     val requestTimeoutMs: Long get() = (sp(null)?.getLong(K_REQUEST_TIMEOUT_S, 120L) ?: 120L) * 1000
+
+    /**
+     * 上游静默超时（毫秒）：连续这么久没有任何字节就判死。
+     *
+     * 与 [requestTimeoutMs] 解耦，且**不会被 0 关掉**——总时限设成不限时的时候，
+     * 上游接受连接后不回数据会永久占住 worker，客户端什么都收不到。
+     */
+    val streamIdleTimeoutMs: Long
+        get() = (sp(null)?.getLong(K_STREAM_IDLE_S, 120L) ?: 120L)
+            .coerceAtLeast(10L) * 1000
+
+    /**
+     * 单请求的「空等」预算（毫秒）：排队等槽位、等冷却到期、等串行锁的累计上限。
+     *
+     * 没有立即可用的号时，宁可立刻 503 告诉客户端最近何时可用，也不要把整个
+     * 总时限睡完——那会让一个本该秒回的请求占住 worker 120 秒。
+     */
+    val retryWaitBudgetMs: Long
+        get() = (sp(null)?.getLong(K_RETRY_WAIT_S, 5L) ?: 5L).coerceAtLeast(0L) * 1000
 
     // ── 写（带 ctx） ────────────────────────────────────────────────
 

@@ -140,6 +140,9 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      */
     private val modelNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    /** 正在后台补拉模型列表的账号，避免同号并发重复拉 3.4MB。 */
+    private val refreshing = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     /** 拉上游模型 id 列表：按 config_name 去重，跳过隐藏/关闭/非对话配置。 */
     override suspend fun fetchModels(account: Account): List<String> = withContext(Dispatchers.IO) {
         val body = JSONObject()
@@ -370,7 +373,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     private fun modelNameOf(account: Account, function: String, configName: String): String {
         modelNameCache[account.uid + "/" + function + "/" + configName]
             ?.takeIf { it.isNotBlank() }?.let { return it }
-        return "$configName__dev"
+        return "${configName}__dev"
     }
 
     /** OpenAI messages → SOLO messages（system/user/assistant/tool 四角色）。 */
@@ -517,13 +520,34 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         return sb.toString()
     }
 
+    /**
+     * 后台补拉模型列表，同账号并发只跑一次。
+     *
+     * 失败不抛：冷启动期间靠默认分组 + `__dev` 兜底，对话照常发出。
+     */
+    private fun refreshModelsInBackground(account: Account) {
+        val key = id + "/" + account.uid
+        if (refreshing.putIfAbsent(key, true) != null) return
+        Thread({
+            try {
+                kotlinx.coroutines.runBlocking { fetchModels(account) }
+            } catch (_: Exception) {
+                // 忽略：下一次请求还会再触发
+            } finally {
+                refreshing.remove(key)
+            }
+        }, "trae-models-refresh").apply { isDaemon = true }.start()
+    }
+
     override suspend fun chat(account: Account, body: JSONObject): ChatResult {
         val url = "$BASE$EP_CHAT"
-        // function 映射缓存为空（重启后直接对话）时补拉一次，避免错分组被 4001 拒
         val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
+        // 缓存冷启动时**不阻塞首帧**：模型列表端点实测返回 3.4MB，解析要几百毫秒到
+        // 数秒，放在对话热路径上会直接拖慢每一次请求。冷启动用默认分组 + `__dev`
+        // 兜底（实测 6 个模型都可用），后台线程补拉一次把真名与分组映射填进缓存。
         if (body.optString("function").isEmpty() &&
             !modelFunction.containsKey(account.uid + "/" + model0)) {
-            runCatching { fetchModels(account) }
+            refreshModelsInBackground(account)
         }
         val soloBody = transformBody(body, account)
         val fn = body.optString("function").ifBlank {
