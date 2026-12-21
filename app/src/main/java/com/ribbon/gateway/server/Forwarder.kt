@@ -292,7 +292,7 @@ class Forwarder {
                     RLog.e("Forwarder", "读取上游首帧失败", e)
                     return ForwardOutcome(false, 502, reason = "读取上游首帧失败")
                 }
-                firstCloseTask.cancel(false)
+                firstCloseTask?.cancel(false)
                 if (firstEvent == null) {
                     runCatching { result.stream.close() }
                     return ForwardOutcome(
