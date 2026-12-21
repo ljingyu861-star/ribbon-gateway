@@ -295,8 +295,6 @@ private fun oauthCookieValidator(channel: Channel): ((String) -> Boolean)? {
 private fun loginUrlOf(channel: Channel): String {
     val domain = when (channel.id) {
         "raccoon" -> "https://xiaohuanxiong.com/login?lang=zh"
-        "xfyun" -> "https://agent.xfyun.cn/overview/"
-        "meoo" -> "https://meoo.com"
         else -> ""
     }
     // vendor 是中文，不能拼域名
@@ -386,5 +384,4 @@ private suspend fun submitSmsLogin(
         ?: error("${ChannelRegistry.labelOf(channel.id)} 暂不支持短信登录")
     return proto.submit(phone, code)
 }
-
 
