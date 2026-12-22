@@ -76,16 +76,25 @@ private class DeferredSink(
 class HedgeCoordinator(
     private val real: OutputStream,
     private val delayMs: Long,
-    private val scheduler: ScheduledExecutorService = defaultScheduler(),
+    private val scheduler: ScheduledExecutorService = sharedScheduler,
 ) {
     companion object {
         const val PRIMARY = "primary"
         const val HEDGE = "hedge"
 
-        private fun defaultScheduler(): ScheduledExecutorService =
+        /**
+         * 进程级共享的对冲定时器。
+         *
+         * 每次尝试都会新建一个协调器；默认参数如果每次都 new 一个单线程 executor，
+         * 而 `shutdown()` 只 cancel 定时任务不关 executor，单线程 ScheduledExecutorService
+         * 的核心线程又不会被回收，就会**每请求泄漏一个线程**（实测建 200 个协调器泄漏 200 个）。
+         * 定时器只做「到点触发一次」，用进程级共享的一个线程足够。
+         */
+        private val sharedScheduler: ScheduledExecutorService by lazy {
             Executors.newSingleThreadScheduledExecutor { r ->
                 Thread(r, "hedge-timer").apply { isDaemon = true }
             }
+        }
     }
 
     val arbiter = HedgeArbiter()
@@ -220,6 +229,7 @@ class HedgeCoordinator(
         runCatching { timer.get()?.cancel(false) }
     }
 
+    /** 作废本协调器的定时任务。共享调度器是进程级的，**不在这里关**。 */
     fun shutdown() {
         runCatching { timer.get()?.cancel(false) }
     }
