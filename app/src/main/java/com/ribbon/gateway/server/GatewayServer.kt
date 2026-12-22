@@ -367,6 +367,16 @@ class GatewayServer(
                 val budgetMs = requestTimeoutMs
                 val deadlineAt = if (budgetMs > 0L)
                     com.ribbon.gateway.core.TimeSource.millis() + budgetMs else Long.MAX_VALUE
+                // 单次尝试的上游首帧上限：一个号静默不吃数据时，最多等这么久就判死换号。
+                // 不设上限的话（原来直接传剩余总时限），第一个静默的号会把整段预算耗光，
+                // 循环回到 while 头就撞上 deadlineAt，客户端等满总时限也换不到号。
+                val attemptFirstFrameCapMs =
+                    com.ribbon.gateway.data.StrategyPrefs.attemptFirstFrameMs
+                fun attemptFirstFrameMs(atMs: Long): Long {
+                    val left = if (budgetMs > 0L) (deadlineAt - atMs).coerceAtLeast(1L)
+                        else Long.MAX_VALUE
+                    return minOf(left, attemptFirstFrameCapMs).coerceAtLeast(1L)
+                }
                 // 空等预算：排队等槽位、等冷却到期、等串行锁的累计上限。
                 // 没有立即可用的号时立刻 503（带上最早可用时间），而不是把整个总时限
                 // 睡完——那会让本该秒回的请求占住 worker 120 秒，64 个 worker 占满后
@@ -454,7 +464,10 @@ class GatewayServer(
                         candidateCursor = 0
                         continue
                     }
-                    attempts++
+                    // 注意：attempts 在真正发出上游请求前才 +1（见 REQUESTING 处）。
+                    // 取到号但本地跳过（渠道不支持对话 / 模型冷却 / 排队超时 / 占不到槽位）
+                    // 不该吃掉故障转移的重试预算，否则 maxAttempts=1 时一个本地跳过就把
+                    // 后面所有可用号挡在门外。
                     var account: Account = pickedAccount ?: break
 
                     // 半开试探槽账本：在 gate 获取之前建立，外层 finally 覆盖本尝试
@@ -529,9 +542,11 @@ class GatewayServer(
                                 gateKey = altKey
                                 acquired = true
                                 tried.add(alt.provider + "/" + alt.uid)
-                                // 换号后同步粘性映射，避免会话粘到没发请求的号
-                                router.writeSticky(pickSession, alt.provider + "/" + alt.uid)
-                                stickyChanged = true
+                                // 这里**不**写粘性：请求还没发出去，写了就会让 stickyChanged
+                                // 变 true，把末尾的 rollbackSticky 挡掉——一旦这次尝试失败
+                                // （或被下面的模型冷却/排队超时 continue 掉），会话就永久粘在
+                                // 一个从没成功过的号上。成功路径会在写回处按实际发请求的号
+                                // 更新粘性，失败路径则回滚到原映射。
                                 break
                             }
                             // 并发槽没拿到：只释放半开试探槽，不计上游失败
@@ -705,27 +720,34 @@ class GatewayServer(
                             serialLock = lock
                         }
                         runtime.updateInFlightPhase(flightId, InFlightPhase.REQUESTING)
+                        // 到这里才真正要发上游请求：重试预算按「实际发出的上游请求数」计。
+                        attempts++
                         // 转发到上游（Forwarder 是 suspend，在线程里用 runBlocking 桥接）。
                         // 流式预算只限首帧前；非流式保留整段总时限。
                         val startedAt = com.ribbon.gateway.core.TimeSource.millis()
+                        // 单次尝试的上游首帧上限 = min(剩余总时限, 单次上限)：
+                        // 一个静默的号最多耗掉一个单次上限，剩下的预算留给后面的号。
+                        val attemptFirstMs = attemptFirstFrameMs(startedAt)
                         val outcome = if (streaming) {
-                            val left = if (budgetMs > 0L)
-                                (deadlineAt - startedAt).coerceAtLeast(1L) else 0L
                             runBlocking {
                                 forwarder.forward(channel, account, json, out,
-                                    firstFrameTimeoutMs = left)
+                                    firstFrameTimeoutMs = attemptFirstMs)
                             }
                         } else if (budgetMs > 0L) {
                             val left = (deadlineAt - startedAt).coerceAtLeast(1L)
                             val r = runBlocking {
                                 kotlinx.coroutines.withTimeoutOrNull(left) {
-                                    forwarder.forward(channel, account, json, out)
+                                    forwarder.forward(channel, account, json, out,
+                                        headerTimeoutMs = attemptFirstMs)
                                 }
                             }
                             r ?: Forwarder.ForwardOutcome(
                                 false, 504, reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
                         } else {
-                            runBlocking { forwarder.forward(channel, account, json, out) }
+                            runBlocking {
+                                forwarder.forward(channel, account, json, out,
+                                    headerTimeoutMs = attemptFirstMs)
+                            }
                         }
                         val elapsed = com.ribbon.gateway.core.TimeSource.millis() - startedAt
                         endFlight(
@@ -837,8 +859,19 @@ class GatewayServer(
 
                         // 成功或响应头已写给客户端：不能再重试
                         if (outcome.ok || outcome.committed) break
-                        // 总时限超时：预算用尽，不再换号
-                        if (outcome.httpCode == 504) break
+                        if (outcome.httpCode == 504) {
+                            // 上游连响应头都没回（静默黑洞）：按账号故障记一次失败，
+                            // 让熔断计数推进——否则这个号下一轮还会被选中，每次都白等
+                            // 一个单次上限。响应头已到、只是首帧慢（长思考）不计入，
+                            // 避免误伤慢模型。
+                            if (outcome.upstreamSilent) {
+                                router.reportResult(account, false)
+                                probeSettled = true
+                            }
+                            // 总时限真的用尽才收口；否则换下一个号继续故障转移。
+                            if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) break
+                            continue
+                        }
                         // 参数错误是我们发错了，换号也一样错；模型下线换号可能成功，继续试
                         if (kind == ErrorKind.ParamError) break
                     } finally {
