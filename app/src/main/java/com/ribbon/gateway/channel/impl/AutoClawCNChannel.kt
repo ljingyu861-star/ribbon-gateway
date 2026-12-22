@@ -10,7 +10,6 @@ import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
-import com.ribbon.gateway.channel.CheckinCapability
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.auth.SmsProtocol
 import com.ribbon.gateway.core.RLog
@@ -40,7 +39,15 @@ import com.ribbon.gateway.channel.CreditPackage
 object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, SmsProtocol {
 
     override val capabilities = ChannelCapabilities(
-        checkin = CheckinCapability(daily = true, repeatable = false),
+        // 签到能力暂时关闭：上游两个任务端点已 404 下线
+        //   GET  /autoclaw-proxy/proxy/autoclaw-task-list
+        //   POST /autoclaw-proxy/proxy/autoclaw-task-complete
+        // （2026-12-22 实测 5 个账号 × GET/POST 全 404，同 token 打 model-config / wallets 均 200，
+        // 鉴权正常）。留着声明只会在界面上摆一个必然失败的签到按钮。
+        // 签到代码（checkin / checkinStatus / EP_TASKS / EP_TASK_COMPLETE）原样保留，
+        // 上游恢复后把下面这行改回 CheckinCapability(daily = true, repeatable = false)
+        // （记得补回 CheckinCapability 的 import）即可重新开。
+        checkin = null,
         refresh = RefreshCapability(
             supported = true, oneShot = false,
             lifespanMs = 86400_000L, renewAtPercent = 50,
