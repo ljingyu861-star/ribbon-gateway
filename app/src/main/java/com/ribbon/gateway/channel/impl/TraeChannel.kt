@@ -64,7 +64,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     override val brandColor = 0xFF00BFA6
     /** 登录走 OAuth loopback：浏览器授权后回调 127.0.0.1 换票。 */
     override val loginKind = Channel.LoginKind.OAUTH
-    override val defaultModel = "glm-5.2"
+    /** 默认模型。必须在默认分组 [FUNCTION] 下真实存在，否则上游回 4001。 */
+    override val defaultModel = "Doubao-Seed-Code"
 
     /** 对话网关。 */
     private const val BASE = "https://trae-api-cn.mchost.guru"
@@ -128,20 +129,16 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         "multimodal", "system_diagnosis",
     )
 
-    /** 模型 → function 分组映射：fetchModels 时记录，chat 按它选 function。 */
-    private val modelFunction = java.util.concurrent.ConcurrentHashMap<String, String>()
-
     /**
-     * (uid/function/config_name) → 真模型名。
+     * 模型 → (分组, 真模型名) 的解析与缓存。
      *
-     * raw_chat 的 `model_name` 必须用该 function 下 `model_detail_list` 的真名，
-     * 同一 config_name 在不同 function 下后缀不同（`solo_coder` 给 `Xxx__dev`，
-     * `chat` 给裸 `Xxx`），所以按三元组建索引。
+     * 抽成独立对象是为了能脱离 Android 单独编译做检查（见 TraeModelBindingTest）。
      */
-    private val modelNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val binding = TraeModelBinding
 
-    /** 正在后台补拉模型列表的账号，避免同号并发重复拉 3.4MB。 */
-    private val refreshing = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** 正在后台补拉模型列表的账号，值为完成信号；同号并发只拉一次 3.4MB。 */
+    private val refreshing =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
 
     /** 拉上游模型 id 列表：按 config_name 去重，跳过隐藏/关闭/非对话配置。 */
     override suspend fun fetchModels(account: Account): List<String> = withContext(Dispatchers.IO) {
@@ -189,12 +186,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     // 真模型名按 (function, config_name) 记录：跨分组的同名 config 后缀不同，
                     // 所以放在去重判断之前，别让先到的分组把后到的真名挤掉。
                     if (fn.isNotBlank()) {
-                        // 先到的分组优先：同名 config 在多个分组下都有，沿用原来的「首次出现」语义
-                        modelFunction.putIfAbsent(account.uid + "/" + name, fn)
-                        c.optJSONArray("model_detail_list")
-                            ?.optJSONObject(0)?.optString("model_name")
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let { modelNameCache.putIfAbsent(account.uid + "/" + fn + "/" + name, it) }
+                        binding.record(
+                            account.uid, fn, name,
+                            c.optJSONArray("model_detail_list")
+                                ?.optJSONObject(0)?.optString("model_name")
+                                ?.takeIf { it.isNotBlank() },
+                        )
                     }
                     if (!seen.add(name)) continue
                     out.add(name)
@@ -340,17 +337,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * 该 function 分组下 `model_detail_list` 里的真名（常带 `__dev` 等后缀），
      * 直接用 config_name 会回 `4023 the model is unknown`；`function` 改由请求头传。
      */
-    private fun transformBody(body: JSONObject, account: Account): JSONObject {
-        val model = body.optString("model").substringBefore("__").ifBlank { defaultModel }
-        // function 分组：客户端显式给的优先，其次模型列表记录的映射，最后默认
-        val fn = body.optString("function").ifBlank {
-            modelFunction[account.uid + "/" + model]?.takeIf { it.isNotBlank() } ?: FUNCTION
-        }
-        val modelName = modelNameOf(account, fn, model)
-        val sid = uuidV4()
+    /** 一次对话请求的模型绑定：config_name + 实际使用的分组 + 该分组下的真模型名。 */
+    private typealias Binding = TraeModelBinding.Binding
+
+    private fun transformBody(body: JSONObject, binding: Binding): JSONObject {
         val out = JSONObject()
-        out.put("config_name", model)
-        out.put("model_name", modelName)
+        out.put("config_name", binding.configName)
+        out.put("model_name", binding.modelName)
+        val sid = uuidV4()
         out.put("conversation_id", sid)
         out.put("session_id", sid)
         out.put("stream", true)
@@ -365,15 +359,21 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     }
 
     /**
-     * 该 function 分组下 config_name 对应的真模型名。
+     * 解析这次请求该用哪个分组、哪个真模型名。
      *
-     * 上游同一 config_name 在不同 function 下的 model_name 不同（`solo_coder` 给
-     * `Xxx__dev`，`chat` 给裸 `Xxx`），缓存缺失时退回 `config_name + "__dev"`。
+     * 判定逻辑在 [TraeModelBinding]（纯逻辑，可单独检查）。冷启动时模型列表还在
+     * 后台补拉，这里最多等它 3 秒，避免首帧就因为分组不对回 4001/4023。
      */
-    private fun modelNameOf(account: Account, function: String, configName: String): String {
-        modelNameCache[account.uid + "/" + function + "/" + configName]
-            ?.takeIf { it.isNotBlank() }?.let { return it }
-        return "${configName}__dev"
+    private fun resolveBinding(account: Account, body: JSONObject): Binding {
+        val configName = body.optString("model").substringBefore("__").ifBlank { defaultModel }
+        val requested = body.optString("function").ifBlank { null }
+        val cached = binding.resolve(account.uid, configName, requested)
+        if (cached.modelName != "${configName}__dev") return cached
+        refreshing[id + "/" + account.uid]?.let { latch ->
+            runCatching { latch.await(3, java.util.concurrent.TimeUnit.SECONDS) }
+            return binding.resolve(account.uid, configName, requested)
+        }
+        return cached
     }
 
     /** OpenAI messages → SOLO messages（system/user/assistant/tool 四角色）。 */
@@ -524,10 +524,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * 后台补拉模型列表，同账号并发只跑一次。
      *
      * 失败不抛：冷启动期间靠默认分组 + `__dev` 兜底，对话照常发出。
+     * 完成后 countDown，正在等缓存的请求可以接着用真名。
      */
     private fun refreshModelsInBackground(account: Account) {
         val key = id + "/" + account.uid
-        if (refreshing.putIfAbsent(key, true) != null) return
+        val latch = java.util.concurrent.CountDownLatch(1)
+        if (refreshing.putIfAbsent(key, latch) != null) return
         Thread({
             try {
                 kotlinx.coroutines.runBlocking { fetchModels(account) }
@@ -535,6 +537,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 // 忽略：下一次请求还会再触发
             } finally {
                 refreshing.remove(key)
+                latch.countDown()
             }
         }, "trae-models-refresh").apply { isDaemon = true }.start()
     }
@@ -542,21 +545,18 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     override suspend fun chat(account: Account, body: JSONObject): ChatResult {
         val url = "$BASE$EP_CHAT"
         val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
-        // 缓存冷启动时**不阻塞首帧**：模型列表端点实测返回 3.4MB，解析要几百毫秒到
-        // 数秒，放在对话热路径上会直接拖慢每一次请求。冷启动用默认分组 + `__dev`
-        // 兜底（实测 6 个模型都可用），后台线程补拉一次把真名与分组映射填进缓存。
+        // 缓存冷启动时**不阻塞首帧**：模型列表端点实测返回 3.4MB，放在对话热路径上
+        // 会拖慢每一次请求。改成后台补拉，resolveBinding 最多等它 3 秒。
         if (body.optString("function").isEmpty() &&
-            !modelFunction.containsKey(account.uid + "/" + model0)) {
+            binding.primary(account.uid, model0) == null) {
             refreshModelsInBackground(account)
         }
-        val soloBody = transformBody(body, account)
-        val fn = body.optString("function").ifBlank {
-            modelFunction[account.uid + "/" + model0]?.takeIf { it.isNotBlank() } ?: FUNCTION
-        }
+        val binding = resolveBinding(account, body)
+        val soloBody = transformBody(body, binding)
         val raw = soloBody.toString().toByteArray(Charsets.UTF_8)
         val req = Request.Builder()
             .url(url)
-            .headers(soloHeaders(account, function = fn).toHeaders())
+            .headers(soloHeaders(account, function = binding.function).toHeaders())
             .post(raw.toRequestBody("application/json".toMediaType()))
             .build()
 
