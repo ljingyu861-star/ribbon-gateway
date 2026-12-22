@@ -1424,7 +1424,9 @@ private fun refreshAllCredits(
     val channelCreditSum = snapshot.groupBy { it.provider }
         .mapValues { (_, list) -> list.filter { it.credits >= 0 }.sumOf { it.credits } }
     val targets = snapshot.filter { a ->
-        a.enabled && com.ribbon.gateway.channel.ChannelRegistry.of(a)?.supportsCredits != false
+        a.enabled && com.ribbon.gateway.channel.ChannelRegistry.of(a)?.supportsCredits != false &&
+            // 问题账号不参与批量刷新（统一走 isProblemAccount）
+            !isProblemAccount(a)
     }.sortedWith(
         compareByDescending<Account> { channelCreditSum[it.provider] ?: -1.0 }
             .thenByDescending { creditsSortKey(it) }

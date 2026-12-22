@@ -999,7 +999,11 @@ private fun refreshCredits(
     onDone: () -> Unit,
 ): Boolean {
     // 刷新顺序与列表显示一致：积分从高到低
-    val targets = mine.filter { ChannelRegistry.of(it)?.supportsCredits != false }
+    val targets = mine.filter {
+        ChannelRegistry.of(it)?.supportsCredits != false &&
+            // 问题账号不参与批量刷新（统一走 isProblemAccount）
+            !isProblemAccount(it)
+    }
         .sortedByDescending { creditsSortKey(it) }
     if (mine.isEmpty()) {
         chToast(context, "该渠道没有账号")
@@ -1072,7 +1076,8 @@ private fun startCheckin(
     onLabelChange: (String) -> Unit,
     onAccountsChanged: () -> Unit,
 ): Boolean {
-    val enabledOnes = mine.filter { it.enabled }
+    // 问题账号不参与批量签到（统一走 isProblemAccount）
+    val enabledOnes = mine.filter { it.enabled && !isProblemAccount(it) }
     if (enabledOnes.isEmpty()) {
         chToast(context, "该渠道没有可用账号")
         return false

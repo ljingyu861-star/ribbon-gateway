@@ -647,6 +647,8 @@ class AccountStore(
         val today = com.ribbon.gateway.data.DayKey.today()
         val accounts = (if (provider != null) pool.byProvider(provider) else pool.all())
             .filter { acc ->
+                // 问题账号不参与批量签到（统一走 isProblemAccount）
+                if (com.ribbon.gateway.ui.screen.channels.isProblemAccount(acc)) return@filter false
                 if (!acc.enabled || acc.authInvalid) return@filter false
                 val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
                 if (ch == null ||
