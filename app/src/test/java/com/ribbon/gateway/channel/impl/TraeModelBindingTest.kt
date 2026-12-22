@@ -1,72 +1,94 @@
 package com.ribbon.gateway.channel.impl
 
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
 /**
  * TRAE 模型绑定解析的检查用例。
  *
- * 不依赖 Android / 网络，用 `fun main()` 直接跑（CI 只跑 assembleDebug，不跑单测，
- * 所以本地用 kotlinc 编译这两个文件执行）：
+ * 不依赖 Android / 网络，是标准 JUnit 用例：CI 的 `./gradlew testDebugUnitTest` 会直接执行。
+ * 本机没有 JDK / Android SDK、跑不了 gradle 时，也可以脱离 gradle 单独编译运行：
  *
  * ```
  * java -cp <compiler>:<stdlib> org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
  *   app/src/main/java/com/ribbon/gateway/channel/impl/TraeModelBinding.kt \
  *   app/src/test/java/com/ribbon/gateway/channel/impl/TraeModelBindingTest.kt \
- *   -no-stdlib -cp <stdlib> -d /tmp/out
- * java -cp /tmp/out:<stdlib> com.ribbon.gateway.channel.impl.TraeModelBindingTestKt
+ *   -no-stdlib -cp <stdlib>:<junit>:<hamcrest> -d /tmp/out
+ * java -cp /tmp/out:<stdlib>:<junit>:<hamcrest> \
+ *   org.junit.runner.JUnitCore com.ribbon.gateway.channel.impl.TraeModelBindingTest
  * ```
  *
- * 任何一条断言不成立就抛异常，进程非 0 退出。
+ * 任何一条断言不成立，JUnit 即判该用例失败（CI 随之变红）。
  */
-private var checks = 0
+class TraeModelBindingTest {
 
-private fun check(name: String, cond: Boolean, detail: String = "") {
-    checks++
-    if (!cond) throw AssertionError("FAIL: $name ${if (detail.isEmpty()) "" else "— $detail"}")
-    println("  ok  $name")
-}
+    /**
+     * 上游真实情况：同一个 config 在不同分组下的真名不同，且不是每个分组都有这个模型。
+     *
+     * 第 1～4 组原本共用同一份预置数据；拆成独立 @Test 后每个用例自己重放这份预置，
+     * 这样用例之间不再依赖执行顺序（断言本身一条没动）。
+     */
+    private fun seed() {
+        TraeModelBinding.clear()
+        TraeModelBinding.record("u1", "solo_coder", "Doubao-Seed-Code", "Doubao-Seed-Code__max")
+        TraeModelBinding.record("u1", "solo_coder", "glm-5.1", "glm-5.1__dev")
+        TraeModelBinding.record("u1", "chat_v3", "glm-5.2", "glm-5.2__dev")
+        // 该分组下没有真名，不应被采用
+        TraeModelBinding.record("u1", "solo_coder", "glm-5.2", null)
+    }
 
-fun main() {
-    val uid = "u1"
+    @Test
+    fun `默认分组里有的模型直接用它的真名`() {
+        seed()
+        val a = TraeModelBinding.resolve("u1", "Doubao-Seed-Code", null)
+        assertTrue("分组=solo_coder — 实际 ${a.function}", a.function == "solo_coder")
+        assertTrue("真名带 __max — 实际 ${a.modelName}", a.modelName == "Doubao-Seed-Code__max")
+    }
 
-    // 上游真实情况：同一个 config 在不同分组下的真名不同，且不是每个分组都有这个模型。
-    TraeModelBinding.clear()
-    TraeModelBinding.record(uid, "solo_coder", "Doubao-Seed-Code", "Doubao-Seed-Code__max")
-    TraeModelBinding.record(uid, "solo_coder", "glm-5.1", "glm-5.1__dev")
-    TraeModelBinding.record(uid, "chat_v3", "glm-5.2", "glm-5.2__dev")
-    TraeModelBinding.record(uid, "solo_coder", "glm-5.2", null) // 该分组下没有真名，不应被采用
+    @Test
+    fun `默认分组里没有的模型换一个真的有它的分组`() {
+        seed()
+        val b = TraeModelBinding.resolve("u1", "glm-5.2", null)
+        assertTrue("分组换成 chat_v3 — 实际 ${b.function}", b.function == "chat_v3")
+        assertTrue("真名取该分组的 — 实际 ${b.modelName}", b.modelName == "glm-5.2__dev")
+    }
 
-    println("== 1. 默认分组里有的模型，直接用它的真名 ==")
-    val a = TraeModelBinding.resolve(uid, "Doubao-Seed-Code", null)
-    check("分组=solo_coder", a.function == "solo_coder", "实际 ${a.function}")
-    check("真名带 __max", a.modelName == "Doubao-Seed-Code__max", "实际 ${a.modelName}")
+    @Test
+    fun `客户端显式指定分组时优先用它`() {
+        seed()
+        val c = TraeModelBinding.resolve("u1", "glm-5.2", "chat_v3")
+        assertTrue("显式分组生效 — 实际 ${c.function}", c.function == "chat_v3")
+        assertTrue("真名正确 — 实际 ${c.modelName}", c.modelName == "glm-5.2__dev")
+    }
 
-    println("== 2. 默认分组里没有的模型，换一个真的有它的分组 ==")
-    val b = TraeModelBinding.resolve(uid, "glm-5.2", null)
-    check("分组换成 chat_v3", b.function == "chat_v3", "实际 ${b.function}")
-    check("真名取该分组的", b.modelName == "glm-5.2__dev", "实际 ${b.modelName}")
+    @Test
+    fun `显式指定的分组里没有这个模型时仍然要换一个有的`() {
+        seed()
+        val d = TraeModelBinding.resolve("u1", "glm-5.2", "solo_coder")
+        assertTrue("不能停在没有真名的分组 — 实际 ${d.function}", d.function != "solo_coder")
+        assertTrue("真名存在 — 实际「${d.modelName}」", d.modelName.isNotBlank())
+    }
 
-    println("== 3. 客户端显式指定分组时优先用它 ==")
-    val c = TraeModelBinding.resolve(uid, "glm-5.2", "chat_v3")
-    check("显式分组生效", c.function == "chat_v3", "实际 ${c.function}")
-    check("真名正确", c.modelName == "glm-5.2__dev", "实际 ${c.modelName}")
+    @Test
+    fun `缓存完全没有时退回兜底`() {
+        TraeModelBinding.clear()
+        val e = TraeModelBinding.resolve("u1", "unknown-model", null)
+        assertTrue("退回默认分组 — 实际 ${e.function}", e.function == TraeModelBinding.DEFAULT_FUNCTION)
+        assertTrue("退回 __dev — 实际 ${e.modelName}", e.modelName == "unknown-model__dev")
+    }
 
-    println("== 4. 显式指定的分组里没有这个模型时，仍然要换一个有的 ==")
-    val d = TraeModelBinding.resolve(uid, "glm-5.2", "solo_coder")
-    check("不能停在没有真名的分组", d.function != "solo_coder", "实际 ${d.function}")
-    check("真名存在", d.modelName.isNotBlank(), "实际「${d.modelName}」")
-
-    println("== 5. 缓存完全没有时退回兜底 ==")
-    TraeModelBinding.clear()
-    val e = TraeModelBinding.resolve(uid, "unknown-model", null)
-    check("退回默认分组", e.function == TraeModelBinding.DEFAULT_FUNCTION, "实际 ${e.function}")
-    check("退回 __dev", e.modelName == "unknown-model__dev", "实际 ${e.modelName}")
-
-    println("== 6. 同一账号不同模型互不串 ==")
-    TraeModelBinding.clear()
-    TraeModelBinding.record(uid, "solo_coder", "m1", "m1__max")
-    TraeModelBinding.record(uid, "chat_v3", "m2", "m2__dev")
-    check("m1 取自己的", TraeModelBinding.resolve(uid, "m1", null).modelName == "m1__max")
-    check("m2 取自己的", TraeModelBinding.resolve(uid, "m2", null).modelName == "m2__dev")
-
-    println()
-    println("全部通过：$checks 项断言")
+    @Test
+    fun `同一账号不同模型互不串`() {
+        TraeModelBinding.clear()
+        TraeModelBinding.record("u1", "solo_coder", "m1", "m1__max")
+        TraeModelBinding.record("u1", "chat_v3", "m2", "m2__dev")
+        assertTrue(
+            "m1 取自己的",
+            TraeModelBinding.resolve("u1", "m1", null).modelName == "m1__max",
+        )
+        assertTrue(
+            "m2 取自己的",
+            TraeModelBinding.resolve("u1", "m2", null).modelName == "m2__dev",
+        )
+    }
 }
