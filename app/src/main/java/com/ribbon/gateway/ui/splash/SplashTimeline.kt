@@ -9,11 +9,11 @@ import kotlin.math.sin
  * 不依赖 Compose，可以单独检查。界面每帧只是按时间取值渲染。
  *
  * 节奏（默认）：
- * - 0ms      近黑暗幕盖住壁纸，随后 1.6s 内淡出，壁纸渐显
- * - 150ms+   星尘从四周向中心汇聚（每颗有自己的延迟，1.1s 到位后消散）
- * - 1050ms   图标从 0.7 倍带一点回弹落到原位，外圈蓝光呼吸一下
- * - 1500ms   名字浮现
- * - 退场     内容就绪后开始，但不早于 [MIN_SHOW]、不晚于 [MAX_SHOW]，0.35s 淡出
+ * - 0ms      轻微暗幕压暗壁纸，随后 2.0s 内淡出
+ * - 150ms+   星尘从四周向中心汇聚（每颗有自己的延迟，1.5s 到位后消散）
+ * - 1200ms   图标从 0.7 倍带一点回弹落到原位，外圈蓝光呼吸一下
+ * - 1700ms   名字浮现
+ * - 退场     所有元素播完后再停留一下才开始（[MIN_SHOW]），不晚于 [MAX_SHOW]，0.45s 淡出
  */
 class SplashTimeline(
     /** 星尘数量；0 = 关闭动效时不画。 */
@@ -108,19 +108,19 @@ class SplashTimeline(
     companion object {
         const val PARTICLES = 36
         const val DUST_START = 150L
-        const val DUST_SPREAD = 250L
-        const val DUST_TRAVEL = 1100L
-        const val LOGO_AT = 1050L
-        const val LOGO_DUR = 1000L
-        const val GLOW_AT = 1000L
-        const val NAME_AT = 1500L
-        const val NAME_DUR = 1000L
-        const val VEIL_DUR = 1600L
+        const val DUST_SPREAD = 400L
+        const val DUST_TRAVEL = 1500L
+        const val LOGO_AT = 1200L
+        const val LOGO_DUR = 900L
+        const val GLOW_AT = 1150L
+        const val NAME_AT = 1700L
+        const val NAME_DUR = 800L
+        const val VEIL_DUR = 2000L
         /** 起始暗幕：0.55 够压暗，又能看清背景。 */
         const val VEIL_START = 0.55f
-        const val MIN_SHOW = 1600L
-        const val MAX_SHOW = 3200L
-        const val EXIT_DUR = 350L
+        const val MIN_SHOW = 2900L
+        const val MAX_SHOW = 4200L
+        const val EXIT_DUR = 450L
 
         /** 默认节奏。 */
         val Default = SplashTimeline(

@@ -51,7 +51,10 @@ class SplashTimelineTest {
     @Test
     fun `内容就绪再早也不早于最短展示时间，再晚也不超过最长`() {
         assertEquals(SplashTimeline.MIN_SHOW.toLong(), SplashTimeline.exitStartMs(0L))
-        assertEquals(2200L, SplashTimeline.exitStartMs(2200L))
+        // 内容在 2.2s 就绪：早于最短展示，仍要等到最短展示
+        assertEquals(SplashTimeline.MIN_SHOW.toLong(), SplashTimeline.exitStartMs(2200L))
+        // 内容在 3.5s 才就绪：晚于最短展示，就绪即退
+        assertEquals(3500L, SplashTimeline.exitStartMs(3500L))
         assertEquals(SplashTimeline.MAX_SHOW.toLong(), SplashTimeline.exitStartMs(99_000L))
     }
 
@@ -70,5 +73,21 @@ class SplashTimelineTest {
         assertEquals(0, t.particles)
         assertTrue(t.exitStartMs(0L) <= 800L)
         assertEquals(0f, t.dustProgress(10_000L, SplashTimeline.particle(0)), 0.001f)
+    }
+
+    @Test
+    fun `退场必须晚于所有元素播完并留一点停留`() {
+        // 这是真实踩过的坑：最短展示 1.6s，但图标 2.05s、名字 2.5s 才播完，
+        // 结果动画没放完就被盖掉，用户看到的是"没播完就进去了"。
+        val lastElement = maxOf(
+            SplashTimeline.LOGO_AT + SplashTimeline.LOGO_DUR,
+            SplashTimeline.NAME_AT + SplashTimeline.NAME_DUR,
+            SplashTimeline.DUST_START + SplashTimeline.DUST_SPREAD + SplashTimeline.DUST_TRAVEL,
+        )
+        assertTrue(
+            "最短展示 ${SplashTimeline.MIN_SHOW}ms 要不早于最后一个元素播完 + 300ms（${lastElement + 300}ms）",
+            SplashTimeline.MIN_SHOW >= lastElement + 300,
+        )
+        assertTrue(SplashTimeline.MAX_SHOW > SplashTimeline.MIN_SHOW)
     }
 }
