@@ -97,7 +97,10 @@ class HedgeCoordinator(
     private val hedgeThread = AtomicReference<Thread?>(null)
     private val timer = AtomicReference<ScheduledFuture<*>?>(null)
 
-    @Volatile private var primarySettled = false
+    private val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val launching = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val primaryCancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val hedgeCancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var trigger: (() -> Boolean)? = null
 
     /** 主路用的输出流（受仲裁）。 */
@@ -117,9 +120,27 @@ class HedgeCoordinator(
     }
 
     private fun fire() {
-        if (primarySettled || arbiter.claimed || hedgeThread.get() != null) return
+        if (settled.get() || arbiter.claimed || hedgeThread.get() != null) return
         val t = trigger ?: return
         runCatching { t() }
+    }
+
+    /**
+     * 原子地「检查主路仍活跃 + 起对冲线程」。主路已结束或已出首帧时返回 false。
+     *
+     * 定时器线程与主路收尾线程之间用这把 CAS 互斥，避免出现
+     * 「主路刚结束、对冲线程刚起来」——那一路的资源没人收。
+     */
+    fun launchHedgeIfActive(body: (BufferedOutputStream) -> Unit): Boolean {
+        if (settled.get() || arbiter.claimed) return false
+        if (!launching.compareAndSet(false, true)) return false
+        if (settled.get() || arbiter.claimed) {
+            launching.set(false)
+            return false
+        }
+        val started = startHedgeThread(body)
+        launching.set(false)
+        return started
     }
 
     /** 起对冲线程；已在跑返回 false。body 里跑真正的上游转发。 */
@@ -137,22 +158,31 @@ class HedgeCoordinator(
     /** 登记主路的上游流：取消主路时关掉它，解除阻塞读。 */
     fun registerPrimaryStream(stream: InputStream) {
         primaryStream.set(stream)
-        if (primaryLost()) runCatching { stream.close() }
+        if (primaryLost() || primaryCancelRequested.get()) runCatching { stream.close() }
     }
 
     /** 登记对冲路的上游流：主路已胜出时立刻关掉，不留连接。 */
     fun registerHedgeStream(stream: InputStream) {
         hedgeStream.set(stream)
-        if (primaryWon()) runCatching { stream.close() }
+        if (primaryWon() || hedgeCancelRequested.get()) runCatching { stream.close() }
     }
 
     /** 登记主路协程的取消钩子（对冲路胜出时用来取消还在等响应头的请求）。 */
     fun registerPrimaryCancel(cancel: () -> Unit) {
+        if (primaryCancelRequested.get() || primaryLost()) {
+            // 取消请求先到、登记后到：立刻执行，不能漏掉
+            runCatching { cancel() }
+            return
+        }
         primaryCancel.set(cancel)
     }
 
     /** 登记对冲路协程的取消钩子。 */
     fun registerHedgeCancel(cancel: () -> Unit) {
+        if (hedgeCancelRequested.get() || primaryWon()) {
+            runCatching { cancel() }
+            return
+        }
         hedgeCancel.set(cancel)
     }
 
@@ -164,6 +194,7 @@ class HedgeCoordinator(
 
     /** 取消对冲路：取消协程 + 关上游流 + 打断线程（资源释放由对冲路自己的 finally 完成）。 */
     fun cancelHedge() {
+        hedgeCancelRequested.set(true)
         runCatching { hedgeCancel.get()?.invoke() }
         runCatching { hedgeStream.get()?.close() }
         runCatching { hedgeThread.get()?.interrupt() }
@@ -171,6 +202,7 @@ class HedgeCoordinator(
 
     /** 取消主路：取消协程 + 关上游流。资源释放由主路自己的 finally 完成。 */
     fun cancelPrimary() {
+        primaryCancelRequested.set(true)
         runCatching { primaryCancel.get()?.invoke() }
         runCatching { primaryStream.get()?.close() }
     }
@@ -184,7 +216,7 @@ class HedgeCoordinator(
 
     /** 主路已结束（成功 / 失败 / 异常）：定时器作废。 */
     fun markPrimarySettled() {
-        primarySettled = true
+        settled.set(true)
         runCatching { timer.get()?.cancel(false) }
     }
 

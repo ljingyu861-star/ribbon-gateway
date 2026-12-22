@@ -228,6 +228,67 @@ fun main() {
     c5.markPrimarySettled()
     c5.shutdown()
 
+    println("== 10. 主路结束后不再起对冲（settle 与 launch 互斥） ==")
+    val sink6 = java.io.ByteArrayOutputStream()
+    val c6 = HedgeCoordinator(sink6, 1L)
+    val launched6 = java.util.concurrent.atomic.AtomicInteger(0)
+    c6.start {
+        c6.launchHedgeIfActive { _ -> launched6.incrementAndGet() }
+    }
+    c6.markPrimarySettled()
+    Thread.sleep(200L)
+    check("settle 之后不再起对冲", launched6.get() == 0, "实际 ${launched6.get()}")
+    check("对冲线程未启动", !c6.hedgeLaunched())
+    c6.shutdown()
+
+    println("== 11. 候选账本：两路并发取号不重复、不漏 ==")
+    val ledger = CandidateLedger(listOf("a/1", "b/2", "c/3"))
+    check("初始全部未试", ledger.untried().size == 3)
+    check("主路取号成功", ledger.claim("a/1"))
+    check("同一号不会被取第二次", !ledger.claim("a/1"))
+    check("对冲路取到别的号", ledger.claim("b/2"))
+    check("只剩一个未试", ledger.untried() == listOf("c/3"))
+    check("没有未试候选时 untried 为空", CandidateLedger(listOf("a/1")).also { it.claim("a/1") }
+        .untried().isEmpty())
+    // 并发：两个线程同时抢同一个号，只能有一个成功
+    val race = CandidateLedger(listOf("x/1"))
+    val wins = java.util.concurrent.atomic.AtomicInteger(0)
+    val start = java.util.concurrent.CountDownLatch(1)
+    val threads = (1..8).map {
+        Thread { start.await(); if (race.claim("x/1")) wins.incrementAndGet() }
+    }
+    threads.forEach { it.start() }
+    start.countDown()
+    threads.forEach { it.join(2_000L) }
+    check("并发抢号只有一个成功", wins.get() == 1, "实际 ${wins.get()}")
+
+    println("== 12. 取消先到、登记后到：钩子与流不能漏 ==")
+    val sink7 = java.io.ByteArrayOutputStream()
+    val c7 = HedgeCoordinator(sink7, 10L)
+    val lateStreamClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+    val lateCancelRan = java.util.concurrent.atomic.AtomicBoolean(false)
+    c7.cancelHedge() // 取消发生在对冲线程登记资源之前
+    c7.registerHedgeStream(object : java.io.InputStream() {
+        override fun read(): Int = -1
+        override fun close() { lateStreamClosed.set(true) }
+    })
+    c7.registerHedgeCancel { lateCancelRan.set(true) }
+    check("迟登记的上游流立刻被关", lateStreamClosed.get())
+    check("迟登记的取消钩子立刻执行", lateCancelRan.get())
+
+    val latePrimaryStream = java.util.concurrent.atomic.AtomicBoolean(false)
+    val latePrimaryCancel = java.util.concurrent.atomic.AtomicBoolean(false)
+    c7.cancelPrimary()
+    c7.registerPrimaryStream(object : java.io.InputStream() {
+        override fun read(): Int = -1
+        override fun close() { latePrimaryStream.set(true) }
+    })
+    c7.registerPrimaryCancel { latePrimaryCancel.set(true) }
+    check("主路迟登记的上游流立刻被关", latePrimaryStream.get())
+    check("主路迟登记的取消钩子立刻执行", latePrimaryCancel.get())
+    c7.markPrimarySettled()
+    c7.shutdown()
+
     println()
     println("全部通过：$checks 项")
 }

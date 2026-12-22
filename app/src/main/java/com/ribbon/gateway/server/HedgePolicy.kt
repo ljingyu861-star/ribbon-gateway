@@ -109,3 +109,24 @@ class HedgeArbiter {
 
     val claimed: Boolean get() = owner.get() != null
 }
+
+/**
+ * 候选账本：主路（请求线程）与对冲路（定时器线程）共用，
+ * 保证同一个号不会被两路同时取走，也不会被重复尝试。
+ *
+ * 纯逻辑、无锁外泄：所有读写都在同一把内置锁内完成。
+ */
+class CandidateLedger(keys: List<String>) {
+    private val lock = Any()
+    private val order = keys
+    private val tried = HashSet<String>()
+
+    /** 原子地认领一个号；已被取过返回 false。 */
+    fun claim(key: String): Boolean = synchronized(lock) { tried.add(key) }
+
+    /** 还没试过的候选（保持预排序顺序）。 */
+    fun untried(): List<String> = synchronized(lock) { order.filter { it !in tried } }
+
+    /** 是否还有没试过的候选。 */
+    fun hasUntried(): Boolean = synchronized(lock) { order.any { it !in tried } }
+}
