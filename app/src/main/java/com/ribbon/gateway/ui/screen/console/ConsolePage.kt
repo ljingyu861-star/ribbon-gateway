@@ -1456,7 +1456,8 @@ private fun refreshAllCredits(
     val runIds = runCatching {
         com.ribbon.gateway.store.BatchJobs.startCredits(context, store, provider = null)
     }.getOrElse {
-        creditsToast(context, "刷新没开始")        onDone()
+        creditsToast(context, "刷新没开始")
+        onDone()
         return null
     }
     if (runIds.isEmpty()) {
