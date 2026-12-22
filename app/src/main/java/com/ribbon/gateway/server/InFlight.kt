@@ -53,4 +53,11 @@ data class InFlight(
     val outcome: InFlightOutcome? = null,
     /** 失败原因。仅 outcome == FAILED 时有意义，来自本地收口判断，不猜。 */
     val failReason: String = "",
+    /**
+     * 这次请求的候选账号链（`provider/uid`，按 Router 排好的顺序，含粘性提到队首后的顺序）。
+     *
+     * 只存 key、不存状态快照：候选的冷却/熔断/风控状态随时在变，界面每次渲染都重新算。
+     * 空列表 = 这次请求没有候选（或还没登记）。
+     */
+    val candidateKeys: List<String> = emptyList(),
 )

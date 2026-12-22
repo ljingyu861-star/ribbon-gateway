@@ -55,6 +55,8 @@ data class FlowRow(
     val outcome: InFlightOutcome? = null,
     /** 失败原因。仅 outcome == FAILED 时有内容。 */
     val failReason: String = "",
+    /** 这次请求的候选账号链（provider/uid，按 Router 排好的顺序）。 */
+    val candidateKeys: List<String> = emptyList(),
 )
 
 /** 该行是否已结束（结束态要按结局着色、且不计入「在途」数）。 */
@@ -749,6 +751,7 @@ fun buildInFlightRows(store: AccountStore): Pair<List<FlowRow>, Int> {
                 // 结束态直传网关算好的结构化结果
                 outcome = it.outcome,
                 failReason = it.failReason,
+                candidateKeys = it.candidateKeys,
             )
         }
     // 「还有 N 条未展开」只数仍在途的，不含停留期内的已结束条目

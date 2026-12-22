@@ -110,6 +110,7 @@ class GatewayRuntime {
         streaming: Boolean,
         requestedModel: String = "",
         groupId: String = "",
+        candidateKeys: List<String> = emptyList(),
     ): Long {
         val id = nextInFlightId.incrementAndGet()
         inFlight[id] = InFlight(
@@ -120,6 +121,7 @@ class GatewayRuntime {
             streaming = streaming,
             requestedModel = requestedModel,
             groupId = groupId,
+            candidateKeys = candidateKeys,
         )
         while (inFlight.size > MAX_IN_FLIGHT) {
             inFlight.keys.minOrNull()?.let { inFlight.remove(it) }

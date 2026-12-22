@@ -499,6 +499,7 @@ class GatewayServer(
                         streaming = streaming,
                         requestedModel = modelRaw,
                         groupId = resolution.group?.id.orEmpty(),
+                        candidateKeys = ordered.map { it.provider + "/" + it.uid },
                     )
                     var flightEnded = false
                     fun endFlight(outcome: InFlightOutcome, reason: String) {
@@ -884,6 +885,8 @@ class GatewayServer(
                         streaming = streaming,
                         requestedModel = modelRaw,
                         groupId = resolution.group?.id.orEmpty(),
+                        // 候选链按 Router 排好的顺序交给界面，动态展示每个候选的状态
+                        candidateKeys = ordered.map { it.provider + "/" + it.uid },
                     )
                     // finally 保证槽位与串行锁必释放；在途条目只结束一次
                     var serialLock: java.util.concurrent.locks.ReentrantLock? = null
