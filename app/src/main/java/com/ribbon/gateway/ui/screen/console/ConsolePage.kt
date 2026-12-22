@@ -2,6 +2,8 @@ package com.ribbon.gateway.ui.screen.console
 
 import com.ribbon.gateway.ui.screen.channels.creditsSortKey
 import com.ribbon.gateway.ui.screen.channels.isCredentialDead
+import com.ribbon.gateway.ui.screen.channels.isProblemAccount
+import com.ribbon.gateway.ui.screen.channels.channelStats
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -137,8 +139,12 @@ class ConsolePage(
         }
 
         // 账号池快照按 revision 失效：数据没变就复用同一份列表，不每次 tick 重建整组派生。
+        // 问题账号（凭据失效 / 风控中 / 凭据已过期且无法续期）在控制台一律不显示，
+        // 统一走 isProblemAccount 这一个入口；它们只在「问题账号」页出现。
         val poolRevision = remember(now) { store.pool.revision }
-        val accounts = remember(poolRevision) { store.snapshot() }
+        val accounts = remember(poolRevision, now) {
+            store.snapshot().filter { !isProblemAccount(it, now) }
+        }
         // 额度只读池内缓存显示；进 Tab 不自动查上游，用户点刷新才查。
 
         val gateRev = gateTick
@@ -318,6 +324,31 @@ class ConsolePage(
                     authCount = agg.dead,
                     cooldownCount = agg.cooldown,
                     onOpenChannels = onOpenChannels,
+                )
+
+                Spacer(Modifier.height(tokens.cardGap))
+                CandidatesCard(
+                    tokens = tokens,
+                    modifier = introModifier(8, reduceMotion, offsetPx),
+                    store = store,
+                    now = now,
+                )
+
+                Spacer(Modifier.height(tokens.cardGap))
+                ChannelQuotaCard(
+                    tokens = tokens,
+                    modifier = introModifier(9, reduceMotion, offsetPx),
+                    store = store,
+                    accounts = accounts,
+                    now = now,
+                )
+
+                Spacer(Modifier.height(tokens.cardGap))
+                ModelSummaryCard(
+                    tokens = tokens,
+                    modifier = introModifier(10, reduceMotion, offsetPx),
+                    context = context,
+                    now = now,
                 )
 
                 if (!hasAccounts) {
@@ -753,6 +784,232 @@ private fun OverviewCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 候选号卡片：对当前模型做一次 `Router.resolve`，只读展示候选账号的状态分布。
+ *
+ * 「当前模型」取最近一次请求用的模型；没有请求记录时退回模型目录的第一个 key。
+ * 只读：不消费熔断许可、不写粘性（sessionKey 传空串）。
+ */
+@Composable
+private fun CandidatesCard(
+    tokens: ConsoleTokens,
+    modifier: Modifier,
+    store: AccountStore,
+    now: Long,
+) {
+    val modelRaw = remember(now) {
+        val last = GatewayService.records.firstOrNull()
+        if (last != null) last.provider + "/" + last.model
+        else ModelCatalog.allKeys().firstOrNull().orEmpty()
+    }
+    val router = remember(store) {
+        com.ribbon.gateway.server.Router(
+            store.pool,
+            breakers = com.ribbon.gateway.data.Breakers.default,
+        )
+    }
+    val resolution = remember(modelRaw, now, store.pool.revision) {
+        router.resolve(modelRaw, "")
+    }
+    val candidates = resolution.candidates
+    val usable = candidates.count { it.isAvailable && store.isCredentialUsable(it) }
+    val cooling = candidates.count { acc ->
+        now < acc.rateLimitedUntilMs ||
+            (resolution.model.isNotEmpty() && acc.modelCooling(resolution.model, now))
+    }
+    val breakerOpen = candidates.count { acc ->
+        com.ribbon.gateway.data.Breakers.default
+            .breakerFor(acc.provider, acc.uid).current !=
+            com.ribbon.gateway.data.BreakerState.CLOSED
+    }
+    val risk = candidates.count { it.riskActive(now) }
+
+    WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
+        CcGroupTitle(tokens, "候选号")
+        if (modelRaw.isEmpty()) {
+            CcText(
+                text = "还没有模型可解析",
+                style = tokens.caption,
+                color = tokens.textTertiary,
+                maxLines = 1,
+            )
+        } else {
+            CcText(
+                text = modelRaw,
+                style = tokens.micro,
+                color = tokens.textTertiary,
+                monospace = true,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = tokens.gapSm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CcStatCell(
+                    tokens = tokens,
+                    value = candidates.size.toString(),
+                    label = "候选",
+                    modifier = Modifier.weight(1f),
+                )
+                CcStatDivider(tokens)
+                CcStatCell(
+                    tokens = tokens,
+                    value = usable.toString(),
+                    label = "可用",
+                    modifier = Modifier.weight(1f),
+                    valueColor = if (usable > 0) tokens.ok else tokens.bad,
+                )
+                CcStatDivider(tokens)
+                CcStatCell(
+                    tokens = tokens,
+                    value = cooling.toString(),
+                    label = "冷却中",
+                    modifier = Modifier.weight(1f),
+                    valueColor = if (cooling > 0) tokens.warn else tokens.textPrimary,
+                )
+                CcStatDivider(tokens)
+                CcStatCell(
+                    tokens = tokens,
+                    value = breakerOpen.toString(),
+                    label = "熔断中",
+                    modifier = Modifier.weight(1f),
+                    valueColor = if (breakerOpen > 0) tokens.warn else tokens.textPrimary,
+                )
+                CcStatDivider(tokens)
+                CcStatCell(
+                    tokens = tokens,
+                    value = risk.toString(),
+                    label = "风控中",
+                    modifier = Modifier.weight(1f),
+                    valueColor = if (risk > 0) tokens.bad else tokens.textPrimary,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 渠道卡片：各渠道的可用账号数与额度合计，按额度降序。
+ *
+ * 计数与渠道页同一入口（channelStats），只读、点击不跳转。
+ */
+@Composable
+private fun ChannelQuotaCard(
+    tokens: ConsoleTokens,
+    modifier: Modifier,
+    store: AccountStore,
+    accounts: List<Account>,
+    now: Long,
+) {
+    val channels = remember { ChannelRegistry.all() }
+    val stats = remember(accounts, now, store) {
+        channelStats(channels, accounts, now, store.pool)
+    }
+    val rows = remember(channels, stats) {
+        channels.mapNotNull { ch ->
+            val s = stats[ch.id] ?: return@mapNotNull null
+            if (s.total == 0) null else ch.id to s
+        }.sortedByDescending { it.second.creditSum }
+    }
+
+    WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
+        CcGroupTitle(tokens, "渠道")
+        if (rows.isEmpty()) {
+            CcText(
+                text = "还没有账号",
+                style = tokens.caption,
+                color = tokens.textTertiary,
+                maxLines = 1,
+            )
+        } else {
+            rows.forEachIndexed { index, row ->
+                if (index > 0) {
+                    CcDivider(tokens, Modifier.padding(vertical = tokens.gapXxs))
+                }
+                val channelId = row.first
+                val s = row.second
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CcText(
+                        text = ChannelRegistry.labelOf(channelId).ifEmpty { channelId },
+                        style = tokens.caption,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CcText(
+                        text = "可用 " + s.usable + "/" + s.total,
+                        style = tokens.micro,
+                        color = tokens.textTertiary,
+                        maxLines = 1,
+                    )
+                    CcText(
+                        // 额度未全部查到的渠道加「+」，与渠道页同一写法
+                        text = formatCredits(s.creditSum) +
+                            if (s.creditKnown < s.total) "+" else "",
+                        style = tokens.caption,
+                        color = if (s.creditSum > 0) tokens.textSecondary else tokens.warn,
+                        maxLines = 1,
+                        modifier = Modifier.padding(start = tokens.gapSm),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 模型卡片：模型目录里的模型总数 / 可用数 / 来源渠道数。
+ *
+ * 可用 = 未被标记为已下线（ModelPrefs.isModelGone）。只读、点击不跳转。
+ */
+@Composable
+private fun ModelSummaryCard(
+    tokens: ConsoleTokens,
+    modifier: Modifier,
+    context: Context,
+    now: Long,
+) {
+    val keys = remember(now) { ModelCatalog.allKeys() }
+    val providers = remember(keys) { keys.map { it.substringBefore('/') }.distinct().size }
+    val usable = remember(keys, context) {
+        keys.count { !com.ribbon.gateway.data.ModelPrefs.isModelGone(context, it) }
+    }
+
+    WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
+        CcGroupTitle(tokens, "模型")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            CcStatCell(
+                tokens = tokens,
+                value = keys.size.toString(),
+                label = "模型总数",
+                modifier = Modifier.weight(1f),
+            )
+            CcStatDivider(tokens)
+            CcStatCell(
+                tokens = tokens,
+                value = usable.toString(),
+                label = "可用",
+                modifier = Modifier.weight(1f),
+                valueColor = if (usable > 0) tokens.ok else tokens.textPrimary,
+            )
+            CcStatDivider(tokens)
+            CcStatCell(
+                tokens = tokens,
+                value = providers.toString(),
+                label = "来源渠道",
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }

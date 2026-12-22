@@ -865,7 +865,10 @@ private fun AddMembersDialog(
     var expandedChannel by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(group.id) {
-        val accounts = store.snapshot().filter { it.enabled }
+        // 问题账号不进路由组成员选择（统一走 isProblemAccount）
+        val accounts = store.snapshot().filter {
+            it.enabled && !isProblemAccount(it)
+        }
         if (accounts.isEmpty()) {
             loadError = "先去「渠道」页登录至少一个账号，才能添加成员。"
             loading = false

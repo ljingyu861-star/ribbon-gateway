@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.ribbon.gateway.channel.ChatChannel
+import com.ribbon.gateway.ui.screen.channels.isProblemAccount
 import com.ribbon.gateway.channel.ChannelErrors
 import com.ribbon.gateway.channel.ChannelRegistry
 import com.ribbon.gateway.store.AccountStore
@@ -333,7 +334,8 @@ private data class AccountFetch(
 }
 
 private suspend fun fetchModels(ctx: android.content.Context, store: AccountStore, pid: String): LoadResult {
-    val snap = store.snapshot()
+    // 问题账号不参与模型清单拉取（统一走 isProblemAccount）
+    val snap = store.snapshot().filter { !isProblemAccount(it) }
     val candidates = snap.filter { it.provider == pid && it.enabled }
         .ifEmpty { snap.filter { it.provider == pid } }
         .sortedWith(compareByDescending<com.ribbon.gateway.store.Account> {
@@ -579,7 +581,8 @@ private suspend fun probeModels(
     models: List<ModelItem>,
     onProgress: (Int, String) -> Unit,
 ) {
-    val snap = store.snapshot()
+    // 问题账号不参与模型探测（统一走 isProblemAccount）
+    val snap = store.snapshot().filter { !isProblemAccount(it) }
     val accounts = snap.filter { it.provider == pid && it.enabled }
         .ifEmpty { snap.filter { it.provider == pid } }
         .sortedWith(compareByDescending<com.ribbon.gateway.store.Account> {

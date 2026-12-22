@@ -246,15 +246,20 @@ private fun ChannelListScreen(
 
     val allChannels = remember { ChannelRegistry.all() }
     val channels = allChannels
-    val totalAccounts = accounts.size
+    // 问题账号（凭据失效 / 风控中 / 凭据已过期且无法续期）统一不显示，
+    // 判定只走 isProblemAccount 这一个入口；它们只在「问题账号」页出现。
+    val visibleAccounts = remember(accounts, now) {
+        accounts.filter { !isProblemAccount(it, now) }
+    }
+    val totalAccounts = visibleAccounts.size
     // pool 传入是为了让「可用 N」与网关真实可达性同口径（isAvailable && isCredentialUsable），
     // 见 ChannelCards.channelStats 的注释。注意 remember 的 key 里要带 store：
     // 账号池状态变化（如续期隔离）时要重算，否则渠道卡数字不更新。
     // 失效渠道数与逐渠道统计同一次计算：一趟遍历收集失效 provider，避免 channels×accounts 笛卡尔扫描。
-    val statsBundle = remember(accounts, now, store) {
-        val stats = channelStats(channels, accounts, now, store.pool)
+    val statsBundle = remember(visibleAccounts, now, store) {
+        val stats = channelStats(channels, visibleAccounts, now, store.pool)
         val brokenProviders = HashSet<String>()
-        for (a in accounts) {
+        for (a in visibleAccounts) {
             if (a.riskActive(now) || isCredentialDead(a, now)) brokenProviders += a.provider
         }
         stats to brokenProviders.size
@@ -281,8 +286,8 @@ private fun ChannelListScreen(
         }
     }
 
-    val orphanAccounts = remember(accounts) {
-        accounts.filter { ChannelRegistry.byId(it.provider) == null }
+    val orphanAccounts = remember(visibleAccounts) {
+        visibleAccounts.filter { ChannelRegistry.byId(it.provider) == null }
     }
 
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -422,7 +427,7 @@ private fun ChannelListScreen(
     }
 
     if (exportPickOpen) {
-        val countEnabled = accounts.count { it.enabled }
+        val countEnabled = visibleAccounts.count { it.enabled }
         ChDialog(
             title = "导出账号",
             message = null,
@@ -510,8 +515,13 @@ private fun ChannelDetailScreen(
     }
     var dialog by remember { mutableStateOf<DetailDialog?>(null) }
 
-    val mine = accounts.filter { it.provider == channelId }
-    val shown = remember(accounts) { applySort(accounts, channelId) }
+    // 问题账号在渠道详情页一律不显示（列表、统计、批量操作都不含它们）；
+    // 判定统一走 isProblemAccount，它们只在「问题账号」页出现。
+    val visibleAccounts = remember(accounts, now) {
+        accounts.filter { !isProblemAccount(it, now) }
+    }
+    val mine = visibleAccounts.filter { it.provider == channelId }
+    val shown = remember(visibleAccounts) { applySort(visibleAccounts, channelId) }
     val callbackGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val creditsQueryGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val manualCheckinGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
@@ -535,6 +545,7 @@ private fun ChannelDetailScreen(
         val pending = store.snapshot().filter {
             it.provider == channelId && it.creditDetail == null &&
                     !it.creditFailed &&
+                    !isProblemAccount(it) &&
                     ChannelRegistry.of(it)?.supportsCredits != false
         }
         var lastProvider = ""
@@ -636,7 +647,7 @@ private fun ChannelDetailScreen(
 
         item(key = "actions") {
             DetailActionBar(
-                showCheckin = checkinEntryVisible(channel, accounts),
+                showCheckin = checkinEntryVisible(channel, visibleAccounts),
                 checkinLabel = checkinLabel,
 
                 refreshBusy = creditsBusy,

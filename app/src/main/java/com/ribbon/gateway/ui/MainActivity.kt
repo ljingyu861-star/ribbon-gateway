@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
@@ -39,6 +40,7 @@ import com.ribbon.gateway.ui.core.WbTheme
 import com.ribbon.gateway.ui.core.WbAppRoot
 import com.ribbon.gateway.ui.core.WbTabItem
 import com.ribbon.gateway.ui.screen.channels.ChannelsPage
+import com.ribbon.gateway.ui.screen.channels.ProblemAccountsPage
 import com.ribbon.gateway.ui.screen.console.ConsolePage
 import com.ribbon.gateway.ui.screen.console.ModelsPage
 import com.ribbon.gateway.ui.screen.logs.LogsPage
@@ -64,7 +66,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             RibbonTheme(dark = true) {
                 val scope = rememberCoroutineScope()
-                val pagerState = rememberPagerState(pageCount = { 5 })
+                val pagerState = rememberPagerState(pageCount = { 6 })
                 // 关闭动效时直接跳页，不跑滚动动画；rememberUpdatedState 避免闭包捕获旧值
                 val reduceNow by androidx.compose.runtime.rememberUpdatedState(
                     com.ribbon.gateway.ui.core.rememberReduceMotion()
@@ -91,6 +93,7 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.List, "模型", ModelsPage()),
                         WbTabItem(Icons.Filled.Info, "日志", LogsPage()),
                         WbTabItem(Icons.Filled.Settings, "设置", MorePage()),
+                        WbTabItem(Icons.Filled.Warning, "问题账号", ProblemAccountsPage()),
                     )
                 }
                 // 直接进入主界面，不播放任何开屏动画
