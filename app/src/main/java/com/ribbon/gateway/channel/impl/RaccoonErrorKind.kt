@@ -1,0 +1,48 @@
+package com.ribbon.gateway.channel.impl
+
+import com.ribbon.gateway.channel.ErrorClassifier
+import com.ribbon.gateway.channel.ErrorKind
+import org.json.JSONObject
+
+/**
+ * 小浣熊上游错误分类（纯逻辑，不依赖 Android / okhttp，可单独编译做检查）。
+ *
+ * 业务码可能出现在两个位置：顶层 `code`（签到/积分类接口）或 `error.code`（对话接口）。
+ * 两处都要认。
+ */
+internal object RaccoonErrorKind {
+
+    /** 积分余额不足。上游塞在 HTTP 400 + `invalid_request_error` 里。 */
+    private const val BIZ_NO_CREDIT = 1000007
+
+    /**
+     * 分类一个失败响应。
+     *
+     * **1000007 必须判 Quota**：上游把「积分余额不足，请充值后重试」放在
+     * HTTP 400 + `type=invalid_request_error` 里，不认这个业务码就会落到通用分类器的
+     * HTTP 400 → ParamError，而 `route()` 见到 ParamError 直接 break 不换号——
+     * 用户挂 100 多个号，一个号没额度就把整个请求打断了。
+     */
+    fun classify(httpCode: Int, text: String): ErrorKind {
+        val o = runCatching { JSONObject(text) }.getOrNull()
+        val biz = when (val c = o?.opt("code")) {
+            is Number -> c.toInt()
+            is String -> c.trim().toIntOrNull() ?: -1
+            else -> o?.optJSONObject("error")?.optInt("code", -1) ?: -1
+        }
+        return when {
+            httpCode == 402 || biz == 402 -> ErrorKind.Quota
+            // 积分余额不足：是账号级额度问题，换一个号就能继续，必须判额度
+            biz == BIZ_NO_CREDIT -> ErrorKind.Quota
+            biz == 200003 -> ErrorKind.AuthInvalid
+            // 200108 与 200103 都是限流；200103 是实测拿到的 limiter_request_error
+            biz == 200108 || biz == 200103 -> ErrorKind.RateLimited
+            // 200109 风控封禁（非官方客户端/异常调用），不是普通限流
+            biz == 200109 -> ErrorKind.PolicyBlocked
+            httpCode == 401 -> ErrorKind.AuthInvalid
+            httpCode == 403 -> ErrorKind.PolicyBlocked
+            httpCode == 429 -> ErrorKind.RateLimited
+            else -> ErrorClassifier.classify(httpCode, text)
+        }
+    }
+}

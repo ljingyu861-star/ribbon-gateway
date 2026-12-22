@@ -362,9 +362,13 @@ class GatewayServer(
                     return
                 }
 
-                // 故障转移：候选预排序一次，游标顺序取号；可重试错误换号，参数错误不换
+                // 故障转移：候选预排序一次，游标顺序取号；可重试错误换号
                 val attemptLimit = maxAttempts.coerceIn(1, MAX_ATTEMPTS_LIMIT)
                 var attempts = 0
+                // 连续「参数错误」计数：上游常把账号级问题（额度不足、权限）塞进 HTTP 400，
+                // 被分类成 ParamError。单个号这样是误判，换号就能好；连续多个号都这样
+                // 才认定确实是我们发错了，快速失败。
+                var consecutiveParamErrors = 0
                 var lastOutcome: Forwarder.ForwardOutcome? = null
                 // 单请求总时限：0 = 不限。超预算后不再开新一轮尝试。
                 val budgetMs = requestTimeoutMs
@@ -1187,10 +1191,19 @@ class GatewayServer(
                             }
                             // 总时限真的用尽才收口；否则换下一个号继续故障转移。
                             if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) break
+                            // 超时不是参数错误，打断「连续参数错误」的计数
+                            consecutiveParamErrors = 0
                             continue
                         }
-                        // 参数错误是我们发错了，换号也一样错；模型下线换号可能成功，继续试
-                        if (kind == ErrorKind.ParamError) break
+                        // 参数错误多半是我们发错了，换号也一样错；但上游也常把账号级问题
+                        // （积分余额不足、权限）塞进 HTTP 400，被分类成 ParamError。
+                        // 单个号这样是误判，换号就能好；连续两个号都报参数错误才认定是我们发错了。
+                        if (kind == ErrorKind.ParamError) {
+                            consecutiveParamErrors++
+                            if (consecutiveParamErrors >= 2) break
+                            continue
+                        }
+                        consecutiveParamErrors = 0
                     } finally {
                         // 转发异常尚未结束时按本地未完成收口；已结束则不重复写
                         endFlight(InFlightOutcome.INCOMPLETE, "转发异常")

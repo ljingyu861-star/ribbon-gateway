@@ -329,27 +329,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
     }
 
-    /** 错误分类：402 额度、200003 凭据过期、200108 限流；403 判 PolicyBlocked（有时限自恢复）。 */
-    private fun classifyRaccoon(httpCode: Int, text: String): ErrorKind {
-        val o = runCatching { JSONObject(text) }.getOrNull()
-        val biz = when (val c = o?.opt("code")) {
-            is Number -> c.toInt()
-            is String -> c.trim().toIntOrNull() ?: -1
-            else -> o?.optJSONObject("error")?.optInt("code", -1) ?: -1
-        }
-        return when {
-            httpCode == 402 || biz == 402 -> ErrorKind.Quota
-            biz == 200003 -> ErrorKind.AuthInvalid
-            // 200108 与 200103 都是限流；200103 是实测拿到的 limiter_request_error
-            biz == 200108 || biz == 200103 -> ErrorKind.RateLimited
-            // 200109 风控封禁（非官方客户端/异常调用），不是普通限流
-            biz == 200109 -> ErrorKind.PolicyBlocked
-            httpCode == 401 -> ErrorKind.AuthInvalid
-            httpCode == 403 -> ErrorKind.PolicyBlocked
-            httpCode == 429 -> ErrorKind.RateLimited
-            else -> ErrorClassifier.classify(httpCode, text)
-        }
-    }
+    /** 错误分类：委托给纯逻辑的 [RaccoonErrorKind]（可单独编译做检查）。 */
+    private fun classifyRaccoon(httpCode: Int, text: String): ErrorKind =
+        RaccoonErrorKind.classify(httpCode, text)
 
     /** 显示名归一到上游 id：小写、空格转连字符，无 sn- 前缀补上。 */
     private fun normalizeModelId(raw: String): String {

@@ -91,4 +91,32 @@ class TraeModelBindingTest {
             TraeModelBinding.resolve("u1", "m2", null).modelName == "m2__dev",
         )
     }
+
+    /**
+     * 模型名大小写不敏感。
+     *
+     * 客户端常写 `MiniMax-M4`（大写 M），上游模型列表里是 `minimax-m4`（小写）。
+     * 区分大小写时匹配不上，会落到默认分组 + `MiniMax-M4__dev`，上游回 4001 param is invalid。
+     */
+    @Test
+    fun `模型名大小写不敏感`() {
+        TraeModelBinding.clear()
+        TraeModelBinding.record("u1", "chat_v3", "minimax-m4", "minimax-m4__dev")
+        TraeModelBinding.record("u1", "chat_v3", "minimax-m4-highspeed", "minimax-m4-highspeed__dev")
+
+        val upper = TraeModelBinding.resolve("u1", "MiniMax-M4", null)
+        assertTrue("大写请求要能匹配到小写条目 — 实际 ${upper.function}", upper.function == "chat_v3")
+        assertTrue("真名取上游的 — 实际 ${upper.modelName}", upper.modelName == "minimax-m4__dev")
+        assertTrue(
+            "config_name 用上游的写法 — 实际 ${upper.configName}",
+            upper.configName == "minimax-m4",
+        )
+
+        val mixed = TraeModelBinding.resolve("u1", "MiniMax-M4-Highspeed", null)
+        assertTrue("混合大小写也要能匹配 — 实际 ${mixed.function}", mixed.function == "chat_v3")
+        assertTrue(
+            "真名正确 — 实际 ${mixed.modelName}",
+            mixed.modelName == "minimax-m4-highspeed__dev",
+        )
+    }
 }

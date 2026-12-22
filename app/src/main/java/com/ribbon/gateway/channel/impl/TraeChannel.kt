@@ -599,23 +599,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * exceeded the rate limit）。归成 ModelRateLimited 会让界面提示换号换模型，
      * 而实测这两条路都无效，误导排查。归 Unknown 让真实原因露出来。
      */
-    private fun classifyTrae(httpCode: Int, text: String): ErrorKind {
-        val o = runCatching { JSONObject(text) }.getOrNull()
-        val biz = o?.let {
-            when (val c = it.opt("code")) {
-                is Number -> c.toInt()
-                is String -> c.trim().toIntOrNull() ?: -1
-                else -> it.optJSONObject("error")?.optInt("code", -1) ?: -1
-            }
-        } ?: -1
-        return when (biz) {
-            1005, 4008 -> ErrorKind.Quota
-            4001 -> ErrorKind.ParamError
-            4023 -> ErrorKind.ModelGone
-            1001 -> ErrorKind.AuthInvalid
-            else -> ErrorClassifier.classify(httpCode, text)
-        }
-    }
+    private fun classifyTrae(httpCode: Int, text: String): ErrorKind =
+        TraeErrorKind.classify(httpCode, text)
 
     /**
      * 把 TRAE 的私有 SSE 转成 OpenAI chunk 格式。

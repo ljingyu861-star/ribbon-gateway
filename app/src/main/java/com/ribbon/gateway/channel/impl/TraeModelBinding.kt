@@ -19,15 +19,18 @@ object TraeModelBinding {
     /** 模型列表未拉取、也查不到任何分组时的兜底分组。 */
     const val DEFAULT_FUNCTION = "solo_coder"
 
-    /** uid/function/config_name → 该分组下的真模型名。 */
+    /** uid/function/config_name（小写） → 该分组下的真模型名。 */
     private val nameCache = ConcurrentHashMap<String, String>()
 
-    /** uid/config_name → 拥有该模型的分组集合。 */
+    /** uid/config_name（小写） → 拥有该模型的分组集合。 */
     private val configFunctions =
         ConcurrentHashMap<String, CopyOnWriteArraySet<String>>()
 
-    /** uid/config_name → 模型列表里首次出现的分组（沿用「先到优先」语义）。 */
+    /** uid/config_name（小写） → 模型列表里首次出现的分组（沿用「先到优先」语义）。 */
     private val primaryFunction = ConcurrentHashMap<String, String>()
+
+    /** uid/config_name（小写） → 上游模型列表里的原始写法。发给上游的 config_name 必须用它。 */
+    private val canonicalNames = ConcurrentHashMap<String, String>()
 
     /** 一次对话请求的绑定结果。 */
     data class Binding(val configName: String, val function: String, val modelName: String)
@@ -36,20 +39,25 @@ object TraeModelBinding {
      * 记录模型列表里的一条：某分组下某 config 的真名。
      *
      * [modelName] 为空表示该分组下这个 config 没有可用真名（不写进真名缓存）。
+     *
+     * 缓存键统一小写：客户端常写 `MiniMax-M4`，上游列表里是 `minimax-m4`，
+     * 区分大小写就匹配不上，会落到默认分组 + `MiniMax-M4__dev`，上游回 4001。
      */
     fun record(uid: String, function: String, configName: String, modelName: String?) {
         if (function.isBlank() || configName.isBlank()) return
-        primaryFunction.putIfAbsent("$uid/$configName", function)
-        configFunctions.computeIfAbsent("$uid/$configName") { CopyOnWriteArraySet() }
-            .add(function)
+        val lower = configName.lowercase()
+        val key = "$uid/$lower"
+        primaryFunction.putIfAbsent(key, function)
+        configFunctions.computeIfAbsent(key) { CopyOnWriteArraySet() }.add(function)
+        canonicalNames.putIfAbsent(key, configName)
         if (!modelName.isNullOrBlank()) {
-            nameCache.putIfAbsent("$uid/$function/$configName", modelName)
+            nameCache.putIfAbsent("$uid/$function/$lower", modelName)
         }
     }
 
     /** 模型列表里记录的分组（没有记录时返回 null）。 */
     fun primary(uid: String, configName: String): String? =
-        primaryFunction["$uid/$configName"]?.takeIf { it.isNotBlank() }
+        primaryFunction["$uid/${configName.lowercase()}"]?.takeIf { it.isNotBlank() }
 
     /**
      * 解析这次请求该用哪个分组、哪个真名。
@@ -60,9 +68,15 @@ object TraeModelBinding {
      * 换成一个真的有它的分组才能发出去。
      *
      * 全部查不到才退回 `config_name + "__dev"` 兜底。
+     *
+     * 匹配大小写不敏感；返回的 [Binding.configName] 是**上游列表里的原始写法**
+     * （客户端写 `MiniMax-M4`，上游是 `minimax-m4`，发给上游必须用后者）。
      */
     fun resolve(uid: String, configName: String, requestedFunction: String?): Binding {
-        val key = "$uid/$configName"
+        val lower = configName.lowercase()
+        val key = "$uid/$lower"
+        // 上游的原始写法：查得到就用它，查不到才沿用客户端的
+        val canonical = canonicalNames[key] ?: configName
         val preferred = requestedFunction?.takeIf { it.isNotBlank() }
             ?: primary(uid, configName)
             ?: DEFAULT_FUNCTION
@@ -73,15 +87,16 @@ object TraeModelBinding {
             addAll(configFunctions[key].orEmpty())
         }
         for (fn in order.distinct()) {
-            nameCache["$uid/$fn/$configName"]?.takeIf { it.isNotBlank() }
-                ?.let { return Binding(configName, fn, it) }
+            nameCache["$uid/$fn/$lower"]?.takeIf { it.isNotBlank() }
+                ?.let { return Binding(canonical, fn, it) }
         }
-        return Binding(configName, preferred, "${configName}__dev")
+        return Binding(canonical, preferred, "${canonical}__dev")
     }
 
     /** 清空全部缓存（检查用例用）。 */
     fun clear() {
         nameCache.clear()
+        canonicalNames.clear()
         configFunctions.clear()
         primaryFunction.clear()
     }
