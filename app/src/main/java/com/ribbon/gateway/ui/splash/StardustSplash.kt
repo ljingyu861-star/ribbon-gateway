@@ -32,7 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import com.ribbon.gateway.R
+import com.ribbon.app.R
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
