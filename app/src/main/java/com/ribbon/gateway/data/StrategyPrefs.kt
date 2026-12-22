@@ -30,6 +30,7 @@ object StrategyPrefs {
     private const val K_REQUEST_TIMEOUT_S = "request_timeout_s"
     private const val K_STREAM_IDLE_S = "stream_idle_s"
     private const val K_RETRY_WAIT_S = "retry_wait_s"
+    private const val K_BATCH_GAP_DEFAULT_MS = "batch_gap_default_ms"
 
     @Volatile private var cached: SharedPreferences? = null
 
@@ -88,6 +89,47 @@ object StrategyPrefs {
      */
     val retryWaitBudgetMs: Long
         get() = (sp(null)?.getLong(K_RETRY_WAIT_S, 5L) ?: 5L).coerceAtLeast(0L) * 1000
+
+    // ── 批量任务节流（按渠道的最小请求间隔） ──────────────────────────
+
+    /** 批量任务（签到 / 额度）同渠道相邻两次请求的默认最小间隔。 */
+    const val BATCH_GAP_DEFAULT_MS = 300L
+
+    /** 小浣熊上游限流严：批量任务默认放到 1500ms 一次。 */
+    const val BATCH_GAP_RACCOON_MS = 1500L
+
+    /** 间隔上限，防止误配把整批拖死。 */
+    const val BATCH_GAP_MAX_MS = 60_000L
+
+    private fun batchGapKey(provider: String) = "batch_gap_ms/$provider"
+
+    private fun builtinBatchGapMs(provider: String): Long =
+        if (provider == "raccoon") BATCH_GAP_RACCOON_MS else BATCH_GAP_DEFAULT_MS
+
+    /**
+     * 该渠道批量任务的最小请求间隔（毫秒）。
+     * 优先级：单渠道覆盖 > 全局默认覆盖 > 内置默认（raccoon 1500ms，其它 300ms）。
+     */
+    fun batchGapMs(provider: String): Long {
+        val prefs = sp(null) ?: return builtinBatchGapMs(provider)
+        val fallback = prefs.getLong(K_BATCH_GAP_DEFAULT_MS, builtinBatchGapMs(provider))
+        return prefs.getLong(batchGapKey(provider), fallback).coerceIn(0L, BATCH_GAP_MAX_MS)
+    }
+
+    /** 设置单渠道的批量最小间隔；0 = 不额外等待。 */
+    fun setBatchGapMs(ctx: Context, provider: String, ms: Long) {
+        sp(ctx)?.edit()?.putLong(batchGapKey(provider), ms.coerceIn(0L, BATCH_GAP_MAX_MS))?.apply()
+    }
+
+    /** 设置所有渠道（未单独覆盖的）的批量最小间隔。 */
+    fun setBatchGapDefaultMs(ctx: Context, ms: Long) {
+        sp(ctx)?.edit()?.putLong(K_BATCH_GAP_DEFAULT_MS, ms.coerceIn(0L, BATCH_GAP_MAX_MS))?.apply()
+    }
+
+    /** 清掉单渠道覆盖，回到默认。 */
+    fun clearBatchGapMs(ctx: Context, provider: String) {
+        sp(ctx)?.edit()?.remove(batchGapKey(provider))?.apply()
+    }
 
     // ── 写（带 ctx） ────────────────────────────────────────────────
 

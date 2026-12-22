@@ -168,13 +168,83 @@ class ChannelsPage(
 }
 
 
-private const val CREDITS_UI_TIMEOUT_MS = 90_000L
-/** 积分刷新并发数：同一渠道最多同时查几个号。 */
-private const val CREDITS_REFRESH_WORKERS = 4
+/**
+ * 订阅若干批量批次并把进度聚合给页面；回调统一投递到主线程。
+ *
+ * 批次本身跑在应用级作用域上（[com.ribbon.gateway.core.TaskRunner]），
+ * 页面只是订阅者：切页时 [dispose] 只停订阅，不影响任务。
+ */
+internal class BatchSubscription(
+    context: android.content.Context,
+    runIds: List<String>,
+    private val onTick: (
+        done: Int,
+        total: Int,
+        active: Boolean,
+        perAccount: Map<String, com.ribbon.gateway.data.TaskAccountResult>,
+    ) -> Unit,
+) {
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val latest =
+        java.util.concurrent.ConcurrentHashMap<String, com.ribbon.gateway.core.TaskProgress>()
+    private val unsubs = mutableListOf<() -> Unit>()
 
-/** 同渠道相邻两个号的发出间隔，避免瞬时打满上游。 */
-private const val CREDITS_SAME_PROVIDER_GAP_MS = 300L
-private const val CHECKIN_UI_TIMEOUT_MS = 90_000L
+    @Volatile
+    private var disposed = false
+
+    init {
+        for (runId in runIds) {
+            unsubs += com.ribbon.gateway.core.TaskRunner.observe(context, runId) { p ->
+                latest[runId] = p
+                post()
+            }
+        }
+        post()
+    }
+
+    private fun post() {
+        main.post {
+            if (disposed) return@post
+            val all = latest.values.toList()
+            val merged = HashMap<String, com.ribbon.gateway.data.TaskAccountResult>()
+            for (p in all) merged.putAll(p.perAccount)
+            onTick(all.sumOf { it.done }, all.sumOf { it.total }, all.any { it.active }, merged)
+        }
+    }
+
+    /** 停订阅；不取消任务。 */
+    fun dispose() {
+        disposed = true
+        unsubs.forEach { runCatching { it() } }
+        unsubs.clear()
+    }
+}
+
+/** 任务状态 → 账号卡上的刷新状态。 */
+internal fun refreshStateOf(
+    status: com.ribbon.gateway.data.TaskStatus,
+): com.ribbon.gateway.ui.core.components.WbRefreshState = when (status) {
+    com.ribbon.gateway.data.TaskStatus.waiting ->
+        com.ribbon.gateway.ui.core.components.WbRefreshState.Waiting
+    com.ribbon.gateway.data.TaskStatus.running ->
+        com.ribbon.gateway.ui.core.components.WbRefreshState.Refreshing
+    com.ribbon.gateway.data.TaskStatus.success ->
+        com.ribbon.gateway.ui.core.components.WbRefreshState.Success
+    com.ribbon.gateway.data.TaskStatus.alreadyDone ->
+        com.ribbon.gateway.ui.core.components.WbRefreshState.Success
+    com.ribbon.gateway.data.TaskStatus.rateLimited ->
+        com.ribbon.gateway.ui.core.components.WbRefreshState.RateLimited
+    com.ribbon.gateway.data.TaskStatus.invalid ->
+        com.ribbon.gateway.ui.core.components.WbRefreshState.Invalid
+    else -> com.ribbon.gateway.ui.core.components.WbRefreshState.Failed
+}
+
+/** 额度批次结束时的提示文案。 */
+internal fun creditsDoneText(ok: Int, bad: Int): String = when {
+    bad == 0 -> "积分已刷新 " + ok + " 个"
+    ok == 0 -> "积分刷新失败：" + bad + " 个账号都没查到，原因见卡片"
+    else -> "积分已刷新 " + ok + " 个，失败 " + bad + " 个"
+}
 
 @Composable
 private fun RoutingGroupsEntry(onOpen: () -> Unit, revision: Int = 0) {
@@ -514,10 +584,92 @@ private fun ChannelDetailScreen(
     val shown = remember(accounts) { applySort(accounts, channelId) }
     val callbackGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val creditsQueryGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
-    val manualCheckinGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
-    val manualCreditsGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    // 批量任务的订阅：页面只订阅，任务跑在应用级作用域上，切页不中断
+    val batchSubs = remember {
+        java.util.Collections.synchronizedList(mutableListOf<BatchSubscription>())
+    }
+    // 已订阅过的批次：重进页面时不重复订阅同一个 runId
+    val attachedRuns = remember { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
     androidx.compose.runtime.DisposableEffect(channelId) {
-        onDispose { callbackGeneration.incrementAndGet() }
+        onDispose {
+            callbackGeneration.incrementAndGet()
+            batchSubs.forEach { it.dispose() }
+            batchSubs.clear()
+            attachedRuns.clear()
+        }
+    }
+
+    // 订阅批量额度批次：只在页面存活时更新 UI，任务本身不受页面影响
+    fun attachCredits(runIds: List<String>, pageGeneration: Long) {
+        runIds.forEach { attachedRuns.add(it) }
+        var settled = false
+        val sub = BatchSubscription(context, runIds) { done, total, running, per ->
+            if (running) settled = false
+            if (callbackGeneration.get() == pageGeneration) {
+                creditsBusy = running
+                creditsProgress = done to total
+                creditStates = if (running) {
+                    per.mapValues { (_, r) -> refreshStateOf(r.status) }
+                } else {
+                    emptyMap()
+                }
+                accounts = store.snapshot()
+                if (!running && !settled) {
+                    settled = true
+                    val ok = per.values.count {
+                        it.status == com.ribbon.gateway.data.TaskStatus.success ||
+                            it.status == com.ribbon.gateway.data.TaskStatus.alreadyDone
+                    }
+                    chToast(context, creditsDoneText(ok, per.size - ok))
+                }
+            }
+        }
+        batchSubs.add(sub)
+    }
+
+    // 订阅批量签到批次；签到结束后顺带起一次应用级额度刷新（页面不在也照跑）
+    fun attachCheckin(runIds: List<String>, pageGeneration: Long) {
+        runIds.forEach { attachedRuns.add(it) }
+        var settled = false
+        val sub = BatchSubscription(context, runIds) { done, total, running, per ->
+            if (running) settled = false
+            if (running) {
+                if (callbackGeneration.get() == pageGeneration) {
+                    checkinBusy = true
+                    checkinLabel = done.toString() + "/" + total
+                    accounts = store.snapshot()
+                }
+            } else if (!settled) {
+                settled = true
+                // 签到收尾不依赖页面是否还在：额度刷新同样跑在应用级作用域上
+                val creditsIds = com.ribbon.gateway.store.BatchJobs.startCredits(
+                    context, store, channelId)
+                if (callbackGeneration.get() == pageGeneration) {
+                    checkinBusy = false
+                    checkinLabel = checkinButtonLabel(store, channelId)
+                    accounts = store.snapshot()
+                    if (creditsIds.isNotEmpty()) {
+                        creditsBusy = true
+                        creditsProgress = 0 to 0
+                        attachCredits(creditsIds, pageGeneration)
+                    }
+                    val summary = runIds.firstNotNullOfOrNull {
+                        com.ribbon.gateway.store.BatchJobs.checkinSummary(it)
+                    }
+                    val reasons = store.lastCheckinReasons[channelId]?.values?.toList().orEmpty()
+                    if (summary != null) {
+                        chToast(context, checkinSummaryText(summary, reasons, channelId))
+                    } else {
+                        val ok = per.values.count {
+                            it.status == com.ribbon.gateway.data.TaskStatus.success ||
+                                it.status == com.ribbon.gateway.data.TaskStatus.alreadyDone
+                        }
+                        chToast(context, "签到结束：成功 " + ok + " 个，共 " + per.size + " 个")
+                    }
+                }
+            }
+        }
+        batchSubs.add(sub)
     }
 
     // 进页只读缓存刷新签到标签，不发起网络查询。
@@ -526,7 +678,7 @@ private fun ChannelDetailScreen(
         checkinLabel = checkinButtonLabel(store, channelId)
     }
 
-    // 进页补查没有额度快照的号：逐个串行，同渠道间隔 2s；切页或手动刷新即停止。
+    // 进页补查没有额度快照的号：逐个串行，走共用节流器；切页或手动刷新即停止。
     LaunchedEffect(channelId, revision, mine.size) {
         val generation = creditsQueryGeneration.incrementAndGet()
         val pageGeneration = callbackGeneration.get()
@@ -537,15 +689,32 @@ private fun ChannelDetailScreen(
                     !it.creditFailed &&
                     ChannelRegistry.of(it)?.supportsCredits != false
         }
-        var lastProvider = ""
         for (acc in pending) {
             if (!isCurrent()) return@LaunchedEffect
-            if (acc.provider == lastProvider) delay(CREDITS_SAME_PROVIDER_GAP_MS)
-            lastProvider = acc.provider
-            withContext(Dispatchers.IO) {
-                runCatching { store.refreshCreditsBlocking(acc, silent = true) }
+            runCatching {
+                com.ribbon.gateway.core.BatchThrottle.run(acc.provider) {
+                    store.refreshCreditsSuspend(acc, silent = true)
+                }
             }
             if (isCurrent()) accounts = store.snapshot()
+        }
+    }
+
+    // 重进页面时接上仍在跑的批量任务：任务不随页面销毁，页面只补订阅。
+    LaunchedEffect(channelId, revision) {
+        val pageGeneration = callbackGeneration.get()
+        val creditsRun = com.ribbon.gateway.core.TaskRunner.activeRun(
+            context, channelId, com.ribbon.gateway.store.BatchJobs.KIND_CREDITS)
+        if (creditsRun != null && attachedRuns.add(creditsRun.runId)) {
+            creditsBusy = true
+            creditsProgress = creditsRun.done to creditsRun.total
+            attachCredits(listOf(creditsRun.runId), pageGeneration)
+        }
+        val checkinRun = com.ribbon.gateway.core.TaskRunner.activeRun(
+            context, channelId, com.ribbon.gateway.store.BatchJobs.KIND_CHECKIN)
+        if (checkinRun != null && attachedRuns.add(checkinRun.runId)) {
+            checkinBusy = true
+            attachCheckin(listOf(checkinRun.runId), pageGeneration)
         }
     }
 
@@ -645,121 +814,69 @@ private fun ChannelDetailScreen(
                 checkinBusy = checkinBusy,
                 onRefresh = {
                     if (creditsBusy) return@DetailActionBar
-                    val generation = manualCreditsGeneration.incrementAndGet()
                     val pageGeneration = callbackGeneration.get()
-                    fun isCurrent() = callbackGeneration.get() == pageGeneration &&
-                        manualCreditsGeneration.get() == generation
                     val targets = mine.filter { ChannelRegistry.of(it)?.supportsCredits != false }
+                    if (targets.isEmpty()) {
+                        chToast(
+                            context,
+                            if (mine.isEmpty()) "该渠道没有账号" else "该渠道不提供积分信息",
+                        )
+                        return@DetailActionBar
+                    }
+                    val runIds = runCatching {
+                        com.ribbon.gateway.store.BatchJobs.startCredits(context, store, channelId)
+                    }.getOrElse {
+                        chToast(context, chErrorText(it, "刷新没开始"))
+                        emptyList()
+                    }
+                    if (runIds.isEmpty()) {
+                        chToast(context, "刷新没开始")
+                        return@DetailActionBar
+                    }
+                    chToast(context, "正在刷新 " + targets.size + " 个账号积分")
+                    creditsBusy = true
                     creditsProgress = 0 to targets.size
                     creditStates = targets.associate {
                         it.provider + "/" + it.uid to
                             com.ribbon.gateway.ui.core.components.WbRefreshState.Waiting
                     }
-                    val started = runCatching {
-                        refreshCredits(
-                            context = context,
-                            store = store,
-                            mine = mine,
-                            onChanged = {
-                                if (isCurrent()) accounts = store.snapshot()
-                            },
-                            onProgress = { done, total ->
-                                if (isCurrent()) creditsProgress = done to total
-                            },
-                            onAccountStart = { acc ->
-                                if (isCurrent()) {
-                                    creditStates = creditStates + (
-                                        acc.provider + "/" + acc.uid to
-                                            com.ribbon.gateway.ui.core.components.WbRefreshState.Refreshing
-                                    )
-                                }
-                            },
-                            onAccountResult = { acc, info ->
-                                if (isCurrent()) {
-                                    val latest = store.snapshot().firstOrNull {
-                                        it.provider == acc.provider && it.uid == acc.uid
-                                    } ?: acc
-                                    val kind = com.ribbon.gateway.channel.ChannelErrorText
-                                        .kindOf(latest.lastErrorKind)
-                                    val state = when {
-                                        info != null ->
-                                            com.ribbon.gateway.ui.core.components.WbRefreshState.Success
-                                        isCredentialDead(latest, System.currentTimeMillis()) ->
-                                            com.ribbon.gateway.ui.core.components.WbRefreshState.Invalid
-                                        latest.rateLimitedUntilMs > System.currentTimeMillis() ||
-                                            kind == com.ribbon.gateway.channel.ErrorKind.RateLimited ||
-                                            kind == com.ribbon.gateway.channel.ErrorKind.ModelRateLimited ->
-                                            com.ribbon.gateway.ui.core.components.WbRefreshState.RateLimited
-                                        else -> com.ribbon.gateway.ui.core.components.WbRefreshState.Failed
-                                    }
-                                    creditStates = creditStates + (acc.provider + "/" + acc.uid to state)
-                                }
-                            },
-                            onDone = {
-                                if (isCurrent()) {
-                                    creditsBusy = false
-                                    creditStates = emptyMap()
-                                }
-                            },
-                        )
-                    }.getOrElse {
-                        chToast(context, chErrorText(it, "刷新没开始"))
-                        false
-                    }
-                    if (started) {
-                        creditsBusy = true
-                        val g = generation
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            if (callbackGeneration.get() == pageGeneration &&
-                                manualCreditsGeneration.get() == g && creditsBusy) {
-                                creditsBusy = false
-                                creditStates = emptyMap()
-                                chToast(context, "刷新超时，已解除等待；可再点一次重试")
-                            }
-                        }, CREDITS_UI_TIMEOUT_MS)
-                    }
+                    attachCredits(runIds, pageGeneration)
                 },
                 onCheckin = {
                     if (checkinBusy) return@DetailActionBar
-                    val generation = manualCheckinGeneration.incrementAndGet()
                     val pageGeneration = callbackGeneration.get()
-                    fun isCurrent() = callbackGeneration.get() == pageGeneration &&
-                        manualCheckinGeneration.get() == generation
-                    val result = runCatching {
-                        startCheckin(
-                        context = context,
-                        store = store,
-                        channelId = channelId,
-                        mine = mine,
-                        isCurrent = ::isCurrent,
-                        onProgress = { done, total ->
-                            if (isCurrent()) checkinLabel = done.toString() + "/" + total
-                        },
-                        onLabelChange = { label ->
-                            // busy 与标签都只在当前任务写回：旧任务的迟到回调不能解除新任务的 busy
-                            if (isCurrent()) {
-                                checkinBusy = false
-                                checkinLabel = label
-                            }
-                        },
-                        onAccountsChanged = { if (isCurrent()) accounts = store.snapshot() },
-                        )
+                    val enabledOnes = mine.filter { it.enabled }
+                    if (enabledOnes.isEmpty()) {
+                        chToast(context, "该渠道没有可用账号")
+                        return@DetailActionBar
+                    }
+                    // 没有签到快照的账号也算待签：还没查过的号不能因为别的号签了就被当成「都已签过」
+                    val pending = enabledOnes.count { acc ->
+                        val ci = acc.checkinInfo
+                        ci == null || (!ci.checkedInToday && ci.active)
+                    }
+                    val signed = enabledOnes.count { it.checkinInfo?.checkedInToday == true }
+                    if (pending == 0 && signed > 0) {
+                        chToast(context, "今天都已经签过了 " + signed + " 个账号，明天再来")
+                        return@DetailActionBar
+                    }
+                    if (pending == 0) {
+                        chToast(context, "该渠道 " + enabledOnes.size + " 个账号今天没有可参与的签到")
+                        return@DetailActionBar
+                    }
+                    val runIds = runCatching {
+                        com.ribbon.gateway.store.BatchJobs.startCheckin(context, store, channelId)
                     }.getOrElse {
                         chToast(context, chErrorText(it, "签到没开始"))
-                        false
+                        emptyList()
                     }
-                    if (result) {
-                        checkinBusy = true
-                        val g = generation
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            if (callbackGeneration.get() == pageGeneration &&
-                                manualCheckinGeneration.get() == g && checkinBusy) {
-                                checkinBusy = false
-                                checkinLabel = checkinButtonLabel(store, channelId)
-                                chToast(context, "签到超时，已解除等待；可再点一次重试")
-                            }
-                        }, CHECKIN_UI_TIMEOUT_MS)
+                    if (runIds.isEmpty()) {
+                        chToast(context, "签到没开始")
+                        return@DetailActionBar
                     }
+                    checkinBusy = true
+                    checkinLabel = "签到中"
+                    attachCheckin(runIds, pageGeneration)
                 },
 
             )
@@ -977,136 +1094,6 @@ internal fun EmptyBlock(text: String) {
     }
 }
 
-private fun refreshCredits(
-    context: android.content.Context,
-    store: AccountStore,
-    mine: List<Account>,
-    onChanged: () -> Unit,
-    onProgress: (Int, Int) -> Unit,
-    onAccountStart: (Account) -> Unit,
-    onAccountResult: (Account, com.ribbon.gateway.channel.Credits?) -> Unit,
-    onDone: () -> Unit,
-): Boolean {
-    // 刷新顺序与列表显示一致：积分从高到低
-    val targets = mine.filter { ChannelRegistry.of(it)?.supportsCredits != false }
-        .sortedByDescending { creditsSortKey(it) }
-    if (mine.isEmpty()) {
-        chToast(context, "该渠道没有账号")
-        onDone()
-        return false
-    }
-    if (targets.isEmpty()) {
-        chToast(context, "该渠道不提供积分信息")
-        onDone()
-        return false
-    }
-    chToast(context, "正在刷新 " + targets.size + " 个账号积分")
-    val ok = java.util.concurrent.atomic.AtomicInteger(0)
-    val bad = java.util.concurrent.atomic.AtomicInteger(0)
-    val done = java.util.concurrent.atomic.AtomicInteger(0)
-    val main = android.os.Handler(android.os.Looper.getMainLooper())
-    onProgress(0, targets.size)
-    // 最多 4 个号并发，同渠道相邻两个号错开 300ms 发出：比逐个串行快，又不会瞬时打满上游
-    val started = runCatching {
-        Thread {
-            val workers = java.util.concurrent.Executors.newFixedThreadPool(CREDITS_REFRESH_WORKERS)
-            val gate = java.util.concurrent.Semaphore(CREDITS_REFRESH_WORKERS)
-            var lastProvider = ""
-            for (a in targets) {
-                if (a.provider == lastProvider) {
-                    runCatching { Thread.sleep(CREDITS_SAME_PROVIDER_GAP_MS) }
-                }
-                lastProvider = a.provider
-                if (runCatching { gate.acquire() }.isFailure) return@Thread
-                workers.execute {
-                    try {
-                        main.post { onAccountStart(a) }
-                        val info = runCatching { store.refreshCreditsBlocking(a) }.getOrNull()
-                        if (info != null) ok.incrementAndGet() else bad.incrementAndGet()
-                        val finished = done.incrementAndGet()
-                        main.post {
-                            onAccountResult(a, info)
-                            onProgress(finished, targets.size)
-                            onChanged()
-                        }
-                    } finally {
-                        gate.release()
-                    }
-                }
-            }
-            workers.shutdown()
-            runCatching { workers.awaitTermination(15, java.util.concurrent.TimeUnit.MINUTES) }
-            main.post {
-                val msg = when {
-                    bad.get() == 0 -> "积分已刷新 " + ok.get() + " 个"
-                    ok.get() == 0 -> "积分刷新失败：" + bad.get() + " 个账号都没查到，原因见卡片"
-                    else -> "积分已刷新 " + ok.get() + " 个，失败 " + bad.get() + " 个"
-                }
-                chToast(context, msg)
-                onDone()
-            }
-        }.start()
-    }.isSuccess
-    if (!started) onDone()
-    return started
-}
-
-private fun startCheckin(
-    context: android.content.Context,
-    store: AccountStore,
-    channelId: String,
-    mine: List<Account>,
-    isCurrent: () -> Boolean,
-    onProgress: (Int, Int) -> Unit,
-    onLabelChange: (String) -> Unit,
-    onAccountsChanged: () -> Unit,
-): Boolean {
-    val enabledOnes = mine.filter { it.enabled }
-    if (enabledOnes.isEmpty()) {
-        chToast(context, "该渠道没有可用账号")
-        return false
-    }
-    // 没有签到快照的账号也算待签：还没查过的号不能因为别的号签了就被当成「都已签过」
-    val pending = enabledOnes.count { acc ->
-        val ci = acc.checkinInfo
-        ci == null || (!ci.checkedInToday && ci.active)
-    }
-    val done = enabledOnes.count { it.checkinInfo?.checkedInToday == true }
-    if (pending == 0 && done > 0) {
-        chToast(context, "今天都已经签过了 " + done + " 个账号，明天再来")
-        return false
-    }
-    if (pending == 0) {
-        chToast(context, "该渠道 " + enabledOnes.size + " 个账号今天没有可参与的签到")
-        return false
-    }
-    onLabelChange("签到中")
-    store.checkinAll(
-        provider = channelId,
-        onProgress = { done, total -> onProgress(done, total) },
-        onDone = { s ->
-            // checkinAll 已把结果写回 checkinInfo，标签直接按快照计算。
-            onLabelChange(checkinButtonLabel(store, channelId))
-            if (!isCurrent()) return@checkinAll
-            onAccountsChanged()
-            // 签到结束后用并发刷新本渠道全部账号的积分，新领的积分才会显示出来
-            refreshCredits(
-                context = context,
-                store = store,
-                mine = enabledOnes,
-                onChanged = { if (isCurrent()) onAccountsChanged() },
-                onProgress = { _, _ -> },
-                onAccountStart = { },
-                onAccountResult = { _, _ -> },
-                onDone = { },
-            )
-            // lastCheckinReasons 是 provider -> (uid -> 原因)，这里只取本渠道的原因值
-            val reasons = store.lastCheckinReasons[channelId]?.values?.toList().orEmpty()
-            chToast(context, checkinSummaryText(s, reasons, channelId))
-        },
-    )
-    return true
-}
 
 
 /** 渠道详情账号列表：固定按积分从高到低。 */

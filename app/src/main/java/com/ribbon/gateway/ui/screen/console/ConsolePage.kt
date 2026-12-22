@@ -131,11 +131,6 @@ class ConsolePage(
             }
         }
 
-            val creditsGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
-        androidx.compose.runtime.DisposableEffect(Unit) {
-            onDispose { creditsGeneration.incrementAndGet() }
-        }
-
         // 账号池快照按 revision 失效：数据没变就复用同一份列表，不每次 tick 重建整组派生。
         val poolRevision = remember(now) { store.pool.revision }
         val accounts = remember(poolRevision) { store.snapshot() }
@@ -243,6 +238,34 @@ class ConsolePage(
 
         var creditsProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
+        // 批量额度刷新的订阅：任务跑在应用级作用域上，页面只订阅，切页不中断
+        var creditsSub by remember { mutableStateOf<com.ribbon.gateway.ui.screen.channels.BatchSubscription?>(null) }
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            // 重进页面时接上仍在跑的批次
+            val activeRuns = com.ribbon.gateway.core.TaskRunner.activeRuns(context)
+                .filter { it.kind == com.ribbon.gateway.store.BatchJobs.KIND_CREDITS }
+            if (activeRuns.isNotEmpty()) {
+                creditsProgress = activeRuns.sumOf { it.done } to activeRuns.sumOf { it.total }
+                var settled = false
+                creditsSub = com.ribbon.gateway.ui.screen.channels.BatchSubscription(
+                    context, activeRuns.map { it.runId },
+                ) { d, t, a, _ ->
+                    if (a) {
+                        settled = false
+                        creditsProgress = d to t
+                    } else if (!settled) {
+                        settled = true
+                        creditsProgress = null
+                        creditsSub = null
+                    }
+                }
+            }
+            onDispose {
+                creditsSub?.dispose()
+                creditsSub = null
+            }
+        }
+
         Box(Modifier.fillMaxSize()) {
             CcAmbientBackdrop(tokens)
 
@@ -291,13 +314,15 @@ class ConsolePage(
                     onRefreshCredits = {
                         if (running && creditsProgress == null) {
                             creditsProgress = 0 to 0
-                            refreshAllCredits(
+                            creditsSub?.dispose()
+                            creditsSub = refreshAllCredits(
                                 context = context,
                                 store = store,
-                                generation = creditsGeneration.incrementAndGet(),
-                                isCurrent = { creditsGeneration.get() == it },
                                 onProgress = { d, t -> creditsProgress = d to t },
-                                onDone = { creditsProgress = null },
+                                onDone = {
+                                    creditsProgress = null
+                                    creditsSub = null
+                                },
                             )
                         }
                     },
@@ -1143,137 +1168,73 @@ private fun recentLabel(r: RequestRecord): String {
 /** 积分卡片的重读间隔：只重读账号池版本，不发网络请求。 */
 private const val CREDITS_TICK_MS = 2_000L
 
-/** 全渠道刷新积分的并发数。 */
-private const val CREDITS_WORKERS = 12
+/** 积分卡片当前总额（与卡片大数字同口径：只累加积分渠道的新鲜额度）。 */
+private fun pointSum(store: AccountStore): Double = store.snapshot().filter {
+    it.enabled && !it.authInvalid &&
+        ChannelRegistry.byId(it.provider)?.creditUnit == "积分" &&
+        it.creditsCheckedAtMs > 0 &&
+        System.currentTimeMillis() - it.creditsCheckedAtMs < 6 * 3600_000L
+}.sumOf { it.credits.coerceAtLeast(0.0) }
 
-/** 同渠道相邻两个号之间的间隔。 */
-private const val CREDITS_STAGGER_MS = 300L
+private fun creditsToast(context: Context, msg: String) {
+    if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(msg)) {
+        com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, msg, Toast.LENGTH_SHORT)
+    }
+}
 
-/** 同渠道相邻两个号的发出间隔，避免瞬时打满上游。 */
-
-/** 整轮刷新的兜底时限（分钟）；到点把没结算的号记为失败并收尾。 */
-private const val CREDITS_ALL_TIMEOUT_MIN = 20L
-
+/**
+ * 启动全渠道批量额度刷新并返回订阅。
+ *
+ * 任务跑在应用级作用域上（BatchJobs → TaskRunner → appScope），
+ * 同渠道串行 + 最小间隔由共用节流器控制；页面只订阅进度与收尾提示，
+ * 切页不会中断任务，也不会丢号。
+ */
 private fun refreshAllCredits(
     context: Context,
     store: AccountStore,
-    generation: Long,
-    isCurrent: (Long) -> Boolean,
     onProgress: (Int, Int) -> Unit,
     onDone: () -> Unit,
-) {
-    // 刷新顺序与渠道页一致：渠道按积分总和从高到低，渠道内账号按积分从高到低
-    val snapshot = store.snapshot()
-    val channelCreditSum = snapshot.groupBy { it.provider }
-        .mapValues { (_, list) -> list.filter { it.credits >= 0 }.sumOf { it.credits } }
-    val targets = snapshot.filter { a ->
-        a.enabled && com.ribbon.gateway.channel.ChannelRegistry.of(a)?.supportsCredits != false
-    }.sortedWith(
-        compareByDescending<Account> { channelCreditSum[it.provider] ?: -1.0 }
-            .thenByDescending { creditsSortKey(it) }
-    )
-    if (targets.isEmpty()) {
-        if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow("没有可刷新积分的账号")) com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, "没有可刷新积分的账号", Toast.LENGTH_SHORT)
+): com.ribbon.gateway.ui.screen.channels.BatchSubscription? {
+    val before = pointSum(store)
+    val runIds = runCatching {
+        com.ribbon.gateway.store.BatchJobs.startCredits(context, store, provider = null)
+    }.getOrElse {
+        creditsToast(context, "刷新没开始")
         onDone()
-        return
+        return null
     }
-
-    val total = targets.size
-    val main = android.os.Handler(android.os.Looper.getMainLooper())
-    // 与卡片大数字同一口径：只累加积分渠道的新鲜额度。
-    fun pointSum(): Double = store.snapshot().filter {
-        it.enabled && !it.authInvalid &&
-            ChannelRegistry.byId(it.provider)?.creditUnit == "积分" &&
-            it.creditsCheckedAtMs > 0 &&
-            System.currentTimeMillis() - it.creditsCheckedAtMs < 6 * 3600_000L
-    }.sumOf { it.credits.coerceAtLeast(0.0) }
-    val before = pointSum()
-    val ok = java.util.concurrent.atomic.AtomicInteger(0)
-    val fail = java.util.concurrent.atomic.AtomicInteger(0)
-    // 每个账号按 provider/uid 记 settled：同渠道多号与跨渠道同 uid 都不会互相顶掉
-    val settled = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    val done = java.util.concurrent.atomic.AtomicInteger(0)
-    val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-
-    fun keyOf(a: com.ribbon.gateway.store.Account): String = a.provider + "/" + a.uid
-
-    fun finish() {
-        val current = isCurrent(generation)
-        // 未全部结算时提前返回，不占 finished 位；陈旧世代直接收尾
-        if (current && settled.size < total) return
-        if (!finished.compareAndSet(false, true)) return
-        if (!current) {
-            main.post { onDone() }
-            return
-        }
-        // 0 结果（既没成功也没失败）不能显示成功
-        val after = pointSum()
-        val gained = after - before
-        val okN = ok.get()
-        val failN = fail.get()
-        val msg = when {
-            okN == 0 && failN > 0 -> "刷新失败：" + failN + " 个账号都没查到额度"
-            okN == 0 -> "没有账号返回额度结果"
-            failN > 0 -> "成功 " + okN + " 个，失败 " + failN + " 个"
-            gained > 0.0001 -> "积分已刷新，新增 " + formatCredits(gained)
-            else -> "积分已刷新，共 " + formatCredits(after)
-        }
-        main.post {
-            if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(msg)) com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(context, msg, Toast.LENGTH_SHORT)
+    if (runIds.isEmpty()) {
+        creditsToast(context, "没有可刷新积分的账号")
+        onDone()
+        return null
+    }
+    onProgress(0, 0)
+    var settled = false
+    return com.ribbon.gateway.ui.screen.channels.BatchSubscription(
+        context, runIds,
+    ) { done, total, active, per ->
+        if (active) {
+            settled = false
+            onProgress(done, total)
+        } else if (!settled) {
+            settled = true
+            val ok = per.values.count {
+                it.status == com.ribbon.gateway.data.TaskStatus.success ||
+                    it.status == com.ribbon.gateway.data.TaskStatus.alreadyDone
+            }
+            val fail = per.size - ok
+            val after = pointSum(store)
+            val gained = after - before
+            val msg = when {
+                ok == 0 && fail > 0 -> "刷新失败：" + fail + " 个账号都没查到额度"
+                ok == 0 -> "没有账号返回额度结果"
+                fail > 0 -> "成功 " + ok + " 个，失败 " + fail + " 个"
+                gained > 0.0001 -> "积分已刷新，新增 " + formatCredits(gained)
+                else -> "积分已刷新，共 " + formatCredits(after)
+            }
+            creditsToast(context, msg)
             onDone()
         }
-    }
-
-    // 单账号幂等结算：超时与正常回调谁先到都算一次，后到的不重复计数
-    fun settle(a: com.ribbon.gateway.store.Account, success: Boolean) {
-        if (!settled.add(keyOf(a))) return
-        if (success) ok.incrementAndGet() else fail.incrementAndGet()
-        val d = done.incrementAndGet()
-        main.post { if (isCurrent(generation)) onProgress(d, total) }
-        if (settled.size >= total) finish()
-    }
-
-    // 每个渠道一个号同时跑：渠道内串行且相邻两号隔 CREDITS_STAGGER_MS，渠道间并发
-    fun submitAll() {
-        val groups = targets.groupBy { it.provider }.values.toList()
-        val workers = java.util.concurrent.Executors.newFixedThreadPool(
-            minOf(CREDITS_WORKERS, groups.size.coerceAtLeast(1))
-        )
-        Thread {
-            try {
-                groups.forEach { list ->
-                    workers.execute {
-                        try {
-                            for ((i, a) in list.withIndex()) {
-                                if (!isCurrent(generation)) break
-                                if (i > 0 && runCatching { Thread.sleep(CREDITS_STAGGER_MS) }.isFailure) break
-                                val info = runCatching { store.refreshCreditsBlocking(a) }.getOrNull()
-                                settle(a, info != null)
-                            }
-                        } catch (t: Throwable) {
-                            list.forEach { a -> settle(a, false) }
-                        }
-                    }
-                }
-            } finally {
-                workers.shutdown()
-                runCatching {
-                    workers.awaitTermination(CREDITS_ALL_TIMEOUT_MIN, java.util.concurrent.TimeUnit.MINUTES)
-                }
-                // 兜底：没结算的号统一记一次失败（settle 幂等，回调随后到达不会重复计）
-                targets.forEach { a -> settle(a, false) }
-                finish()
-            }
-        }.start()
-    }
-
-    onProgress(0, total)
-    try {
-        submitAll()
-    } catch (t: Throwable) {
-        // 异常中断：剩余账号按失败结算后收尾，不悬挂进度
-        targets.forEach { a -> settle(a, false) }
-        finish()
     }
 }
 
