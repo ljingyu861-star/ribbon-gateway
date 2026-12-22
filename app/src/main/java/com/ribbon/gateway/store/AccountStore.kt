@@ -90,14 +90,27 @@ class AccountStore(
     }
 
     /** 每账号额度查询锁：同号查询串行，后完成的旧响应不会盖住更新快照。 */
-    private val creditsLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val creditsLocks =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
 
-    private fun creditsLock(provider: String, uid: String): Any =
-        creditsLocks.computeIfAbsent("$provider/$uid") { Any() }
+    private fun creditsLock(
+        provider: String,
+        uid: String,
+    ): java.util.concurrent.locks.ReentrantLock =
+        creditsLocks.computeIfAbsent("$provider/$uid") { java.util.concurrent.locks.ReentrantLock() }
 
     /** 同步刷新单个账号额度，调用方须不在主线程。null = 失败。 */
-    fun refreshCreditsBlocking(acc: Account, silent: Boolean = false): Credits? {
-        return synchronized(creditsLock(acc.provider, acc.uid)) {
+    fun refreshCreditsBlocking(acc: Account, silent: Boolean = false): Credits? =
+        kotlinx.coroutines.runBlocking { refreshCreditsSuspend(acc, silent) }
+
+    /**
+     * 额度刷新的挂起实现（单账号与批量任务共用的唯一实现）：同号串行、结果写回、
+     * 顺带查一次只读签到状态。语义与原阻塞版一致，区别只是网络调用可被协程取消/超时打断。
+     */
+    suspend fun refreshCreditsSuspend(acc: Account, silent: Boolean = false): Credits? {
+        val lock = creditsLock(acc.provider, acc.uid)
+        lock.lock()
+        try {
             val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
                 as? com.ribbon.gateway.channel.CredentialChannel
             if (ch == null) {
@@ -108,19 +121,25 @@ class AccountStore(
                         creditDetail = CreditSummary(failed = true, atMs = TimeSource.millis()),
                     )
                 }
-                return@synchronized null
+                return null
             }
-            val info = runCatching {
-                kotlinx.coroutines.runBlocking { ch.credits(acc) }
-            }.getOrNull()
+            val info = try {
+                ch.credits(acc)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             writeCreditResult(acc, info, reportError = !silent)
             refreshCheckinStatusIfSupported(acc)
-            info
+            return info
+        } finally {
+            lock.unlock()
         }
     }
 
     /** 额度刷新顺带查一次只读签到状态；同日 6 小时内查过且非 stale 就跳过。 */
-    private fun refreshCheckinStatusIfSupported(acc: Account) {
+    private suspend fun refreshCheckinStatusIfSupported(acc: Account) {
         val ci = acc.checkinInfo
         val now = TimeSource.millis()
         if (ci != null && !ci.stale &&
@@ -131,9 +150,13 @@ class AccountStore(
         if (!ch.supportsCheckin) return
         val cred = ch as? com.ribbon.gateway.channel.CredentialChannel ?: return
         val startedAt = TimeSource.millis()
-        val status: com.ribbon.gateway.store.CheckinStatus = runCatching {
-            kotlinx.coroutines.runBlocking { cred.checkinStatus(acc) }
-        }.getOrNull() ?: return
+        val status: com.ribbon.gateway.store.CheckinStatus = try {
+            cred.checkinStatus(acc)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        } ?: return
         pool.update(acc.provider, acc.uid) { cur ->
             // 请求期间出现更新的签到状态时保留新快照
             if ((cur.checkinInfo?.atMs ?: 0L) <= startedAt) cur.copy(checkinInfo = status) else cur
@@ -609,38 +632,103 @@ class AccountStore(
             return out
         }
 
+    /** 手动与闹钟签到共用的每账号互斥锁。 */
+    private val checkinLocks =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+
+    private fun checkinLock(
+        provider: String,
+        uid: String,
+    ): java.util.concurrent.locks.ReentrantLock =
+        checkinLocks.computeIfAbsent("$provider/$uid") { java.util.concurrent.locks.ReentrantLock() }
+
     /**
-     * 批量签到：逐账号调渠道 checkin，分类计数并写回 [Account.checkinInfo]。
-     * 内部起线程；[shouldContinue] 返回 false 时提前中止。
+     * 单账号签到（批量任务与闹钟共用的唯一实现）：
+     * 按账号加锁，锁内按当日缓存复查避免重复领取；结果写回池子并落渠道错误。
+     *
+     * 返回渠道结果：缓存判定今天已签 → AlreadyClaimed；渠道不支持 → NotEligible；
+     * 渠道没返回结果 → null（调用方按失败计）。
      */
-    fun checkinAll(
-        provider: String? = null,
-        onProgress: (Int, Int) -> Unit = { _, _ -> },
-        onDone: (CheckinSummary) -> Unit,
-        shouldContinue: () -> Boolean = { true },
-    ) {
-        Thread {
-            val summary = checkinAllBlocking(
-                provider = provider,
-                shouldContinue = shouldContinue,
-                onProgress = { d, t -> mainHandler.post { onProgress(d, t) } },
-            )
-            mainHandler.post { onDone(summary) }
-        }.start()
+    suspend fun checkinOneSuspend(
+        acc: Account,
+        today: String = com.ribbon.gateway.data.DayKey.today(),
+    ): CheckinResult? {
+        val lock = checkinLock(acc.provider, acc.uid)
+        lock.lock()
+        try {
+            val latestCi = pool.get(acc.provider, acc.uid)?.checkinInfo
+            if (latestCi != null && latestCi.todayCheckedIn && !latestCi.stale &&
+                com.ribbon.gateway.data.DayKey.of(latestCi.atMs) == today
+            ) return CheckinResult.AlreadyClaimed
+
+            val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
+                as? com.ribbon.gateway.channel.CredentialChannel
+                ?: return CheckinResult.NotEligible("渠道不支持签到")
+
+            val now = TimeSource.millis()
+            // 异常转 Failed 保留原因，避免静默吞掉后界面只显示失败数看不到缘由
+            val result: CheckinResult? = try {
+                ch.checkin(acc)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                CheckinResult.Failed(e.message ?: e.javaClass.simpleName)
+            }
+            if (result is CheckinResult.Failed) {
+                com.ribbon.gateway.channel.ChannelErrors.reportFor(
+                    acc.provider, acc.uid,
+                    com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
+                    result.message,
+                )
+            } else {
+                com.ribbon.gateway.channel.ChannelErrors.clearFor(
+                    acc.provider, acc.uid,
+                    com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
+                )
+            }
+            // 原子写回：失败保留池内最新状态只标 stale（界面显示「已签 · 待确认」）
+            pool.update(acc.provider, acc.uid) { cur ->
+                val prev = cur.checkinInfo
+                val status = when (result) {
+                    is CheckinResult.Claimed ->
+                        CheckinStatus(active = true, todayCheckedIn = true, atMs = now)
+                    CheckinResult.AlreadyClaimed ->
+                        CheckinStatus(active = true, todayCheckedIn = true, atMs = now)
+                    is CheckinResult.NotEligible ->
+                        CheckinStatus(active = false, todayCheckedIn = false, atMs = now)
+                    is CheckinResult.Failed -> CheckinStatus(
+                        active = prev?.active ?: true,
+                        todayCheckedIn = prev?.todayCheckedIn ?: false,
+                        streakDays = prev?.streakDays ?: 0,
+                        weekCheckinDays = prev?.weekCheckinDays ?: -1,
+                        weekProgressTitle = prev?.weekProgressTitle ?: "",
+                        atMs = now,
+                        stale = true,
+                    )
+                    null -> CheckinStatus(
+                        active = prev?.active ?: true,
+                        todayCheckedIn = prev?.todayCheckedIn ?: false,
+                        atMs = now,
+                        stale = true,
+                    )
+                }
+                cur.copy(checkinInfo = status)
+            }
+            return result
+        } finally {
+            lock.unlock()
+        }
     }
 
-    /** 手动与闹钟签到共用的每账号互斥锁。 */
-    private val checkinLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
-
     /**
-     * 批量签到的同步实现，调用方须不在主线程。只跑声明了每日签到能力的渠道。
-     * skipCheckedInToday = true 时跳过今天已签过的账号（自动任务用，避免每轮重复领取）。
+     * 批量签到的同步实现（闹钟自动签到用），调用方须不在主线程。
+     * 只跑声明了每日签到能力的渠道；skipCheckedInToday = true 时跳过今天已签过的账号。
+     * 每渠道串行、渠道之间并发；同渠道相邻两次请求的间隔统一由 BatchThrottle 控制。
      * 单轮时间预算 8 分钟：到点截断，剩余账号留到下一轮（它们的缓存状态未变，下轮会再进来）。
      */
     fun checkinAllBlocking(
         provider: String? = null,
         skipCheckedInToday: Boolean = false,
-        shouldContinue: () -> Boolean = { true },
         onProgress: (Int, Int) -> Unit = { _, _ -> },
     ): CheckinSummary {
         val budgetDeadline = TimeSource.millis() + CHECKIN_ROUND_BUDGET_MS
@@ -669,119 +757,44 @@ class AccountStore(
         val claimedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val gained = java.util.concurrent.atomic.AtomicReference(0.0)
 
-        // 单个账号的签到：按账号加锁，锁内按当日缓存复查，避免重复领取
+        // 单个账号的签到：请求节奏交给共用节流器，结果只做计数
         fun checkinOne(acc: Account) {
-            val lock = checkinLocks.computeIfAbsent(acc.provider + "/" + acc.uid) { Any() }
-            synchronized(lock) {
-                val latestCi = pool.get(acc.provider, acc.uid)?.checkinInfo
-                if (latestCi != null && latestCi.todayCheckedIn && !latestCi.stale &&
-                    com.ribbon.gateway.data.DayKey.of(latestCi.atMs) == today
-                ) {
-                    already.incrementAndGet()
-                    onProgress(done.incrementAndGet(), accounts.size)
-                    return
+            val result = kotlinx.coroutines.runBlocking {
+                com.ribbon.gateway.core.BatchThrottle.run(acc.provider) {
+                    checkinOneSuspend(acc, today)
                 }
-                val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
-                    as? com.ribbon.gateway.channel.CredentialChannel
-                if (ch == null) {
-                    inactive.incrementAndGet()
-                    onProgress(done.incrementAndGet(), accounts.size)
-                    return
-                }
-                val now = TimeSource.millis()
-                // 异常转 Failed 保留原因，避免静默吞掉后界面只显示失败数看不到缘由
-                val result = try {
-                    kotlinx.coroutines.runBlocking { ch.checkin(acc) }
-                } catch (e: Exception) {
-                    com.ribbon.gateway.channel.CheckinResult.Failed(
-                        e.message ?: e.javaClass.simpleName)
-                }
-                when (result) {
-                    is com.ribbon.gateway.channel.CheckinResult.Claimed -> {
-                        claimed.incrementAndGet()
-                        gained.updateAndGet { it + result.credit }
-                        claimedKeys.add(acc.provider + "/" + acc.uid)
-                    }
-                    com.ribbon.gateway.channel.CheckinResult.AlreadyClaimed -> already.incrementAndGet()
-                    is com.ribbon.gateway.channel.CheckinResult.NotEligible -> inactive.incrementAndGet()
-                    is com.ribbon.gateway.channel.CheckinResult.Failed -> {
-                        failed.incrementAndGet()
-                        com.ribbon.gateway.channel.ChannelErrors.reportFor(
-                            acc.provider, acc.uid,
-                            com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
-                            result.message,
-                        )
-                    }
-                    null -> failed.incrementAndGet()
-                }
-                if (result !is com.ribbon.gateway.channel.CheckinResult.Failed) {
-                    com.ribbon.gateway.channel.ChannelErrors.clearFor(
-                        acc.provider, acc.uid,
-                        com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
-                    )
-                }
-                // 原子写回：失败保留池内最新状态只标 stale（界面显示「已签 · 待确认」）
-                pool.update(acc.provider, acc.uid) { cur ->
-                    val prev = cur.checkinInfo
-                    val status = when (result) {
-                        is com.ribbon.gateway.channel.CheckinResult.Claimed ->
-                            CheckinStatus(active = true, todayCheckedIn = true, atMs = now)
-                        com.ribbon.gateway.channel.CheckinResult.AlreadyClaimed ->
-                            CheckinStatus(active = true, todayCheckedIn = true, atMs = now)
-                        is com.ribbon.gateway.channel.CheckinResult.NotEligible ->
-                            CheckinStatus(active = false, todayCheckedIn = false, atMs = now)
-                        is com.ribbon.gateway.channel.CheckinResult.Failed -> CheckinStatus(
-                            active = prev?.active ?: true,
-                            todayCheckedIn = prev?.todayCheckedIn ?: false,
-                            streakDays = prev?.streakDays ?: 0,
-                            weekCheckinDays = prev?.weekCheckinDays ?: -1,
-                            weekProgressTitle = prev?.weekProgressTitle ?: "",
-                            atMs = now,
-                            stale = true,
-                        )
-                        null -> CheckinStatus(
-                            active = prev?.active ?: true,
-                            todayCheckedIn = prev?.todayCheckedIn ?: false,
-                            atMs = now,
-                            stale = true,
-                        )
-                    }
-                    cur.copy(checkinInfo = status)
-                }
-                onProgress(done.incrementAndGet(), accounts.size)
             }
+            when (result) {
+                is CheckinResult.Claimed -> {
+                    claimed.incrementAndGet()
+                    gained.updateAndGet { it + result.credit }
+                    claimedKeys.add(acc.provider + "/" + acc.uid)
+                }
+                CheckinResult.AlreadyClaimed -> already.incrementAndGet()
+                is CheckinResult.NotEligible -> inactive.incrementAndGet()
+                is CheckinResult.Failed -> failed.incrementAndGet()
+                null -> failed.incrementAndGet()
+            }
+            onProgress(done.incrementAndGet(), accounts.size)
         }
 
-        // 最多 4 个号并发，同渠道相邻两个号错开 300ms 发出；被中断即停止提交
-        val workers = java.util.concurrent.Executors.newFixedThreadPool(CHECKIN_WORKERS)
-        val gate = java.util.concurrent.Semaphore(CHECKIN_WORKERS)
-        var submitted = 0
-        var lastProvider = ""
+        // 每渠道一个线程串行跑，渠道之间并发；单轮时间预算到点截断，剩余账号下一轮再跑
+        val groups = accounts.groupBy { it.provider }.values.toList()
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(
+            minOf(CHECKIN_WORKERS, groups.size.coerceAtLeast(1))
+        )
+        val budgetHit = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
-            for (acc in accounts) {
-                if (!shouldContinue()) break
-                // 单轮时间预算到点截断，剩余账号下一轮再跑
-                if (TimeSource.millis() >= budgetDeadline) {
-                    RLog.w("Checkin", "本轮签到到达时间预算，剩余 ${accounts.size - submitted} 个号留到下一轮")
-                    break
-                }
-                if (acc.provider == lastProvider) {
-                    if (runCatching { Thread.sleep(CHECKIN_STAGGER_MS) }.isFailure) {
-                        Thread.currentThread().interrupt()
-                        break
-                    }
-                }
-                lastProvider = acc.provider
-                if (runCatching { gate.acquire() }.isFailure) {
-                    Thread.currentThread().interrupt()
-                    break
-                }
-                submitted++
+            for (list in groups) {
                 workers.execute {
-                    try {
+                    for (acc in list) {
+                        if (budgetHit.get()) break
+                        if (TimeSource.millis() >= budgetDeadline) {
+                            budgetHit.set(true)
+                            RLog.w("Checkin", "本轮签到到达时间预算，剩余账号留到下一轮")
+                            break
+                        }
                         checkinOne(acc)
-                    } finally {
-                        gate.release()
                     }
                 }
             }
@@ -813,11 +826,8 @@ class AccountStore(
         /** 签到状态新鲜度：6 小时内不重复只读查询。 */
         private const val CHECKIN_STATUS_FRESH_MS = 6 * 3600_000L
 
-        /** 批量签到并发数。 */
+        /** 批量签到的跨渠道并发数（同渠道内由 BatchThrottle 串行）。 */
         private const val CHECKIN_WORKERS = 4
-
-        /** 同渠道相邻两个号的发出间隔，避免连打触发上游限流。 */
-        private const val CHECKIN_STAGGER_MS = 300L
 
         /** 批量签到单轮时间预算：8 分钟，到点截断剩余账号下轮继续。 */
         private const val CHECKIN_ROUND_BUDGET_MS = 8 * 60 * 1000L

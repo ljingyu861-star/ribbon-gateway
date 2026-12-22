@@ -8,13 +8,17 @@ import com.ribbon.gateway.store.Account
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 渠道任务动作的结果；已领取与本次新成功分开。 */
 sealed interface TaskOutcome {
@@ -59,6 +63,15 @@ object TaskRunner {
     private val listeners = HashMap<String, MutableSet<(TaskProgress) -> Unit>>()
     private val providerLocks = HashMap<String, Mutex>()
     private val crossChannelPermits = Semaphore(4)
+
+    /** 单账号动作的硬超时：到点放弃等待，批次继续跑下一个号。 */
+    const val ACCOUNT_TIMEOUT_MS = 60_000L
+
+    /**
+     * 单账号动作跑在独立作用域里：批次超时或被取消时，
+     * 卡在网络里的孤儿请求自行收口（OkHttp 自带超时），不占住批次。
+     */
+    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var appContext: Context? = null
@@ -205,6 +218,28 @@ object TaskRunner {
         return synchronized(lock) { progressLocked(runId) }
     }
 
+    /** 订阅某渠道某类任务当前活跃批次；没有活跃批次时返回空退订函数。 */
+    fun observeType(
+        context: Context,
+        provider: String,
+        kind: String,
+        onProgress: (TaskProgress) -> Unit,
+    ): () -> Unit {
+        attach(context)
+        val runId = synchronized(lock) { activeTypes[typeKey(provider, kind)] } ?: return { }
+        return observe(context, runId, onProgress)
+    }
+
+    /** 当前所有活跃批次（页面重进时恢复进度用）。 */
+    fun activeRuns(context: Context): List<TaskProgress> {
+        attach(context)
+        return synchronized(lock) {
+            activeTypes.values.mapNotNull { id ->
+                runs[id]?.takeIf { it.active }?.let { progressOf(it) }
+            }
+        }
+    }
+
     /** 重启后读取每账号最后一次同类任务结果。 */
     fun savedResults(
         context: Context,
@@ -240,7 +275,15 @@ object TaskRunner {
                             if (run.cancelled) {
                                 TaskStatus.cancelled to "已取消"
                             } else {
-                                outcomeOf(run.action(account))
+                                val awaited = awaitAction(run, account)
+                                if (awaited == null) {
+                                    // 超时：不阻塞整批，记失败后继续下一个号
+                                    TaskStatus.failed to
+                                        "单号超时（" + (ACCOUNT_TIMEOUT_MS / 1000) + " 秒），已跳过"
+                                } else {
+                                    val outcome = awaited.getOrElse { throw it }
+                                    outcomeOf(outcome)
+                                }
                             }
                         }
                     }
@@ -275,6 +318,33 @@ object TaskRunner {
             }
             emit(run)
         }
+    }
+
+    /**
+     * 执行单账号动作：先过共用节流器（同渠道串行 + 最小间隔），再套单号硬超时。
+     * 返回 null = 超时；动作异常原样带回给 [execute] 的分类逻辑。
+     */
+    private suspend fun awaitAction(run: Run, account: Account): Result<TaskOutcome>? {
+        val deferred = CompletableDeferred<Result<TaskOutcome>>()
+        val job = actionScope.launch {
+            deferred.complete(
+                runCatching { BatchThrottle.run(run.provider) { run.action(account) } }
+            )
+        }
+        val awaited = try {
+            withTimeoutOrNull(ACCOUNT_TIMEOUT_MS) { deferred.await() }
+        } catch (t: Throwable) {
+            job.cancel()
+            throw t
+        }
+        if (awaited == null) {
+            job.cancel()
+            RLog.w(
+                "TaskRunner",
+                "${run.provider}/${run.kind} 单号动作超时 ${ACCOUNT_TIMEOUT_MS}ms，已跳过等待",
+            )
+        }
+        return awaited
     }
 
     private fun outcomeOf(outcome: TaskOutcome): Pair<TaskStatus, String> = when (outcome) {
