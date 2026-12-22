@@ -96,18 +96,27 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.Warning, "问题账号", ProblemAccountsPage()),
                     )
                 }
-                // 直接进入主界面，不播放任何开屏动画
-                WbAppRoot(
-                    tabs = pages,
-                    darkTheme = true,
-                    pagerState = pagerState,
-                    wallpaper = {
-                        // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark
-                        com.ribbon.gateway.ui.core.WbDefaultWallpaper(
-                            light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
+                // 开屏（星尘汇聚）盖在主界面之上：只播一次，退场后移除
+                var showSplash by remember { mutableStateOf(true) }
+                Box(Modifier.fillMaxSize()) {
+                    WbAppRoot(
+                        tabs = pages,
+                        darkTheme = true,
+                        pagerState = pagerState,
+                        wallpaper = {
+                            // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark
+                            com.ribbon.gateway.ui.core.WbDefaultWallpaper(
+                                light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
+                            )
+                        },
+                    )
+                    if (showSplash) {
+                        com.ribbon.gateway.ui.splash.StardustSplash(
+                            reduceMotion = reduceNow,
+                            onDone = { showSplash = false },
                         )
-                    },
-                )
+                    }
+                }
             }
         }
     }
