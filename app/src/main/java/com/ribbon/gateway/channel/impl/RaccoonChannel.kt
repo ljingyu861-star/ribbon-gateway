@@ -11,7 +11,6 @@ import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
-import com.ribbon.gateway.channel.CheckinCapability
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.auth.CookieLoginChannel
 import com.ribbon.gateway.channel.auth.SmsProtocol
@@ -49,8 +48,15 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     CookieLoginChannel, SmsProtocol {
 
     override val capabilities = ChannelCapabilities(
-        // 签到入口是每日登录奖励，不是一次性
-        checkin = CheckinCapability(daily = true),
+        // 签到能力暂时关闭：每日积分的领取已改成
+        //   POST /api/web/points/v2/daily-claim/prepare {}            → 拿 claim_token
+        //   POST /api/web/points/v2/daily-claim {claim_token, captcha_param}
+        // 没有有效阿里云滑块结果时上游回 400 POINTS_DAILY_CLAIM_CAPTCHA_INVALID，
+        // 而 GET setting_info 早已不再触发发放（2026-12-22 实测）—— 自动化领不了，
+        // 留着声明只会在界面上摆一个必然失败的签到按钮。
+        // 签到代码（checkin / checkinStatus）原样保留，拿到验证码方案后改回
+        // CheckinCapability(daily = true)（记得补回 CheckinCapability 的 import）即可重新开。
+        checkin = null,
         refresh = RefreshCapability(
             supported = true, oneShot = false,
             lifespanMs = 86400_000L, renewAtPercent = 50,
@@ -88,6 +94,18 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     /** 网页初始化端点：带 available_points 余额与每日积分发放弹窗。 */
     private const val EP_SETTING_INFO = "/api/web/office/v3/setting_info"
+
+    /**
+     * 积分余额端点。
+     *
+     * [EP_SETTING_INFO]（v3）2026-12-22 实测对全部有效账号一律 403 空体（网页头、桌面头、
+     * 无鉴权裸请求都试过，站点首页 200），是路径版本的问题而不是请求头指纹；
+     * v2 同路径返回 200，`data` 里带 `available_points` 与 `daily_point_claim`。
+     */
+    private const val EP_SETTING_INFO_V2 = "/api/web/office/v2/setting_info"
+
+    /** 积分余额兜底端点（旧注释说它被接入层 403 拦截，实测已恢复 200）。 */
+    private const val EP_BALANCE = "/api/web/points/v1/balance"
 
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -603,42 +621,54 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         JSONObject(json).optString("sub")
     }.getOrDefault("")
 
-    /** 积分余额：读 setting_info 的 available_points（points/v1/balance 被接入层 403 拦截）。 */
+    /**
+     * 积分余额：读 office/v2/setting_info 的 available_points，失败再退到 points/v1/balance。
+     *
+     * v3 路径对全部账号 403 空体（恒查不到余额），v2 与 balance 2026-12-22 实测均 200。
+     */
     override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
         val headers = webHeaders(account).toMutableMap()
         headers["Referer"] = "$BASE/work/home"
-        try {
-            val req = Request.Builder()
-                .url(BASE + EP_SETTING_INFO)
-                .headers(headers.toHeaders())
-                .get()
-                .build()
-            val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
-            val code = resp.code
-            resp.close()
-            if (code !in 200..299) {
-                warnCredits("HTTP $code")
-                return@withContext null
+        for (path in listOf(EP_SETTING_INFO_V2, EP_BALANCE)) {
+            try {
+                val req = Request.Builder()
+                    .url(BASE + path)
+                    .headers(headers.toHeaders())
+                    .get()
+                    .build()
+                val resp = Http.client.newCall(req).execute()
+                val text = resp.body?.string().orEmpty()
+                val code = resp.code
+                resp.close()
+                if (code !in 200..299) {
+                    warnCredits("HTTP $code")
+                    continue
+                }
+                val parsed = parsePoints(text)
+                if (parsed != null) return@withContext parsed
+                warnCredits("响应里没有可用积分")
+            } catch (e: Exception) {
+                warnCredits(e.javaClass.simpleName)
             }
-            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-            // 成功判据：数字 code:0（HTTP 200 不代表业务成功）
-            if (o.optInt("code", -1) != 0) {
-                warnCredits("业务码 ${o.opt("code")}")
-                return@withContext null
-            }
-            val data = o.optJSONObject("data") ?: return@withContext null
-            if (!data.has("available_points")) return@withContext null
-            val available = data.optDouble("available_points", -1.0)
-            if (available < 0 || !available.isFinite()) return@withContext null
-            Credits(
-                total = available, unit = "积分",
-                packages = listOf(CreditPackage("可用积分", available, available, 0.0, "积分")),
-            )
-        } catch (e: Exception) {
-            warnCredits(e.javaClass.simpleName)
-            null
         }
+        null
+    }
+
+    /** 两个端点响应同构：`code:0` + `data.available_points`；成功判据看业务码，不看 HTTP 200。 */
+    private fun parsePoints(text: String): Credits? {
+        val o = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        if (o.optInt("code", -1) != 0) {
+            warnCredits("业务码 ${o.opt("code")}")
+            return null
+        }
+        val data = o.optJSONObject("data") ?: return null
+        if (!data.has("available_points")) return null
+        val available = data.optDouble("available_points", -1.0)
+        if (available < 0 || !available.isFinite()) return null
+        return Credits(
+            total = available, unit = "积分",
+            packages = listOf(CreditPackage("可用积分", available, available, 0.0, "积分")),
+        )
     }
 
     /** 积分查询失败汇总日志：60 秒窗口内最多一条，避免批量查询刷屏。 */
