@@ -30,6 +30,7 @@ object StrategyPrefs {
     private const val K_REQUEST_TIMEOUT_S = "request_timeout_s"
     private const val K_STREAM_IDLE_S = "stream_idle_s"
     private const val K_RETRY_WAIT_S = "retry_wait_s"
+    private const val K_ATTEMPT_FIRST_FRAME_S = "attempt_first_frame_s"
 
     @Volatile private var cached: SharedPreferences? = null
 
@@ -79,6 +80,18 @@ object StrategyPrefs {
     val streamIdleTimeoutMs: Long
         get() = (sp(null)?.getLong(K_STREAM_IDLE_S, 120L) ?: 120L)
             .coerceAtLeast(10L) * 1000
+
+    /**
+     * 单次尝试的上游首帧上限（毫秒）：这一次尝试里上游最多多久必须回响应头/首帧。
+     *
+     * 与 [requestTimeoutMs]（整个请求的总时限）解耦：总时限是「所有尝试加起来」的预算，
+     * 这个是「单个号」的预算。原来单次尝试直接吃满整段剩余总时限，一个静默的号就能把
+     * 故障转移的预算全部耗光，客户端等满总时限也换不到号。设成 0 表示沿用总时限
+     * （老行为），不建议。
+     */
+    val attemptFirstFrameMs: Long
+        get() = (sp(null)?.getLong(K_ATTEMPT_FIRST_FRAME_S, 25L) ?: 25L)
+            .coerceAtLeast(1L) * 1000
 
     /**
      * 单请求的「空等」预算（毫秒）：排队等槽位、等冷却到期、等串行锁的累计上限。

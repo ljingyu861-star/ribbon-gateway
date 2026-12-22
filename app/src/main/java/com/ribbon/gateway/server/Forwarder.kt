@@ -72,6 +72,12 @@ class Forwarder {
         val aborted: Boolean = false,
         /** 上游限流重置提示（秒）；写回冷却时取 min(该值, 本地上限)。 */
         val retryAfterSec: Long = 0L,
+        /**
+         * 上游在**响应头阶段**就静默超时（连接建立后一个字节都没回）。
+         * 这是账号侧故障（号被上游挂死/黑洞），调用方可以据此换号并计入熔断；
+         * 响应头已到、只是首帧慢（长思考）不算，避免误伤慢模型。
+         */
+        val upstreamSilent: Boolean = false,
     )
 
     /** 上游 usage 计数。 */
@@ -149,6 +155,9 @@ class Forwarder {
      * 成功路径把响应写进 [out]；失败路径不写 [out]，由调用方决定重试或写错误。
      * [firstFrameTimeoutMs] 限制上游响应头与首帧等待；传 0 时退回静默超时
      * （[com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs]），不会被关掉。
+     * [headerTimeoutMs] 只限制「拿到响应头」这一段；传 0 时沿用 [firstFrameTimeoutMs]。
+     * 非流式请求用它给响应头阶段单独设上限，响应体读取仍走 [firstFrameTimeoutMs]，
+     * 这样单次尝试的上游无响应能被快速判死并换号，长响应体却不会被误杀。
      */
     suspend fun forward(
         channel: ChatChannel,
@@ -156,6 +165,7 @@ class Forwarder {
         body: JSONObject,
         out: BufferedOutputStream,
         firstFrameTimeoutMs: Long = 0L,
+        headerTimeoutMs: Long = 0L,
     ): ForwardOutcome {
         val wantStream = body.optBoolean("stream", false)
         val startedAt = TimeSource.millis()
@@ -166,13 +176,15 @@ class Forwarder {
             com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs
         }.getOrNull() ?: 120_000L
         val firstFrameMs = if (firstFrameTimeoutMs > 0L) firstFrameTimeoutMs else idleMs
-        val result = kotlinx.coroutines.withTimeoutOrNull(firstFrameMs) {
+        val headerMs = if (headerTimeoutMs > 0L) headerTimeoutMs else firstFrameMs
+        val result = kotlinx.coroutines.withTimeoutOrNull(headerMs) {
             channel.chat(account, body)
         }
         if (result == null) {
             return ForwardOutcome(
                 false, 504,
-                reason = "上游响应头超时（${firstFrameMs / 1000} 秒无数据）")
+                reason = "上游响应头超时（${headerMs / 1000} 秒无数据）",
+                upstreamSilent = true)
         }
         // 非流式读取受外层总时限控制：Job 结束时关闭上游流，读完后解绑
         val nonStreamBinding = (result as? ChatResult.Streaming)
