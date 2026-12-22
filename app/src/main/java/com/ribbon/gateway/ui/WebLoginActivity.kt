@@ -2038,7 +2038,6 @@ class WebLoginActivity : android.app.Activity() {
                 "managed-agent.qwenwork.cn",
                 "www.aliyun.com", "account.aliyun.com", "aliyun.com",
             ),
-            "xfyun.cn" to listOf("sso.xfyun.cn", "agent.xfyun.cn", "xfyun.cn"),
             // 讯飞账号体系：登录在 xfyun.cn，业务在 xunfei.cn / xf-yun.com / xfinfr.com
             "xunfei.cn" to listOf(
                 "loomyad.xunfei.cn", "www.xunfei.cn", "xunfei.cn",

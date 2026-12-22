@@ -481,8 +481,7 @@ private fun AccountWorkbench(
                 }
                 // API Key 明文全量显示，点击复制。禁止打码、禁止截断、禁止折叠隐藏。
                 run {
-                    val ak = acc.extra.optString("meoo_project_ak")
-                        .ifEmpty { acc.extra.optString("api_key") }
+                    val ak = acc.extra.optString("api_key")
                         .ifEmpty { acc.extra.optString("apiKey") }
                     if (ak.isNotEmpty()) {
                         Column(
@@ -512,13 +511,6 @@ private fun AccountWorkbench(
                             )
                         }
                         ChDivider()
-                    } else if (ch?.id == "meoo") {
-                        ChRow(
-                            title = "创建密钥",
-                            subtitle = "用当前登录态签发 API Key，之后对话不再依赖 Cookie",
-                            onClick = { dialog = DetailAction.CreateApiKey },
-                        )
-                        ChDivider()
                     }
                 }
 
@@ -545,15 +537,6 @@ private fun AccountWorkbench(
                 onDismiss = { dialog = null },
             )
 
-            DetailAction.CreateApiKey -> CreateApiKeyDialog(
-                account = acc,
-                onDone = {
-                    dialog = null
-                    refresh()
-                    onChanged()
-                },
-                onDismiss = { dialog = null },
-            )
         }
     }
 
@@ -562,63 +545,6 @@ private fun AccountWorkbench(
 
 private sealed class DetailAction {
     data object EditPriority : DetailAction()
-    data object CreateApiKey : DetailAction()
-}
-
-/** 用当前登录态签发 API Key：Cookie → 个人 AK → 建项目 → 开云服务 → 项目 AK。 */
-@Composable
-private fun CreateApiKeyDialog(
-    account: com.ribbon.gateway.store.Account,
-    onDone: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var busy by remember { mutableStateOf(false) }
-    var issued by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("将用当前登录态签发 API Key，签发后对话不再依赖 Cookie") }
-    var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    val scope = rememberCoroutineScope()
-    // 关闭即放弃：终止进行中的签发任务
-    val close: () -> Unit = {
-        job?.cancel()
-        onDismiss()
-    }
-    ChDialog(
-        title = "创建密钥",
-        message = status,
-        onDismiss = close,
-        confirmBusy = busy,
-        confirmText = when {
-            busy -> "签发中"
-            issued -> "完成"
-            else -> "开始签发"
-        },
-        onConfirm = {
-            when {
-                issued -> onDone()
-                !busy -> {
-                    busy = true
-                    status = "正在签发"
-                    job = scope.launch {
-                        val r = withContext(Dispatchers.IO) {
-                            runCatching {
-                                com.ribbon.gateway.channel.impl.MeooChannel.issueApiKey(account)
-                            }
-                        }
-                        busy = false
-                        r.onSuccess {
-                            issued = true
-                            status = "已签发 API Key，在账号详情可查看与复制"
-                        }.onFailure {
-                            if (it is kotlinx.coroutines.CancellationException) return@onFailure
-                            status = "签发失败：" + (it.message ?: "未知错误")
-                        }
-                    }
-                }
-            }
-        },
-        discardText = if (busy) "取消签发" else "取消",
-        onDiscard = close,
-    )
 }
 
 @Composable

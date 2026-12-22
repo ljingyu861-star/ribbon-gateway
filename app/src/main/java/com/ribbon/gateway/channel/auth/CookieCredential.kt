@@ -29,7 +29,7 @@ object CookieCredential {
 
     /** cookie 本身就是凭据的渠道（accessToken 与 refreshToken 都存整串）。 */
     private val COOKIE_IS_TOKEN = setOf(
-        "xfyun", "meoo", "dumate",
+        "dumate",
     )
 
     /** 优先当 accessToken 用的 cookie 键。 */
@@ -48,8 +48,6 @@ object CookieCredential {
         "qodercn" to "https://qoder.com.cn",
         "minimax" to "https://www.minimaxi.com",
         "dumate" to "https://console.bce.baidu.com",
-        "xfyun" to "https://agent.xfyun.cn",
-        "meoo" to "https://meoo.com",
         "qwen_office" to "https://qwenwork.cn",
     )
 
@@ -160,7 +158,6 @@ object CookieCredential {
         val seed = identity ?: if (token.contains('.')) token else cookie
         val prefix = when (channelId) {
             "qwen_office" -> "qwen"
-            "xfyun" -> "xfyun"
             "dumate" -> "dumate"
             else -> channelId
         }
