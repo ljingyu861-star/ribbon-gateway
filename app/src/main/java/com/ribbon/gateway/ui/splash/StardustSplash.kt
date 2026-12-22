@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -87,12 +88,25 @@ fun StardustSplash(
                 detectTapGestures { if (skipAtMs < 0L) skipAtMs = elapsedMs }
             },
     ) {
-        // 暗幕：盖住下面的壁纸，随时间淡出
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = timeline.veilAlpha(elapsedMs))),
-        )
+        // 背景：开屏层自己画，不靠下面主界面的壁纸透出来。
+        // 主界面的壁纸是异步解码的，启动头一两秒还是空的，靠它就会看到黑底。
+        // 先铺一张同步解码的内置图保证第一帧有画面，再叠同一套壁纸组件——
+        // 用户自己的壁纸解码完成后自然替换，退场时上下一致不跳变。
+        Box(Modifier.fillMaxSize()) {
+            Image(
+                painter = painterResource(R.drawable.bg_hero),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+            com.ribbon.gateway.ui.core.WbDefaultWallpaper(Modifier.fillMaxSize())
+            // 轻微暗幕，让星尘和图标更清楚；随时间淡出
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = timeline.veilAlpha(elapsedMs))),
+            )
+        }
 
         // 星尘
         if (particles.isNotEmpty()) {

@@ -51,9 +51,12 @@ class SplashTimeline(
         return Particle(angle, radius, delay)
     }
 
-    /** 暗幕不透明度：近黑 → 0，壁纸随之渐显。 */
+    /**
+     * 暗幕不透明度：轻微压暗 → 0。只用来让星尘和图标更清楚，**不能太重**——
+     * 开屏的背景图要一开始就看得见，压到近黑用户会以为没有背景。
+     */
     fun veilAlpha(elapsedMs: Long): Float =
-        0.9f * (1f - easeOutCubic(frac(elapsedMs, veilDurMs)))
+        VEIL_START * (1f - easeOutCubic(frac(elapsedMs, veilDurMs)))
 
     /** 星尘到中心的进度：0 = 还没出发，1 = 已到位（随后消散）。 */
     fun dustProgress(elapsedMs: Long, p: Particle): Float {
@@ -113,6 +116,8 @@ class SplashTimeline(
         const val NAME_AT = 1500L
         const val NAME_DUR = 1000L
         const val VEIL_DUR = 1600L
+        /** 起始暗幕：0.55 够压暗，又能看清背景。 */
+        const val VEIL_START = 0.55f
         const val MIN_SHOW = 1600L
         const val MAX_SHOW = 3200L
         const val EXIT_DUR = 350L

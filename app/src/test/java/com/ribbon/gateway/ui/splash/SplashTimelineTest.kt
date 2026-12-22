@@ -22,8 +22,8 @@ class SplashTimelineTest {
     }
 
     @Test
-    fun `暗幕从近黑淡到透明`() {
-        assertTrue(SplashTimeline.veilAlpha(0L) >= 0.85f)
+    fun `暗幕只轻微压暗且淡到透明，背景一开始就要看得见`() {
+        assertTrue("起始太重会像没有背景：${SplashTimeline.veilAlpha(0L)}", SplashTimeline.veilAlpha(0L) in 0.45f..0.6f)
         assertEquals(0f, SplashTimeline.veilAlpha(SplashTimeline.VEIL_DUR), 0.001f)
         assertTrue(SplashTimeline.veilAlpha(SplashTimeline.VEIL_DUR / 2) < SplashTimeline.veilAlpha(0L))
     }
