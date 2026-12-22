@@ -133,9 +133,6 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     /** 对话默认模型。 */
     private val FALLBACK_MODEL = "MiniMax-M3"
 
-    /** 强制开思考的模型前缀。 */
-    private const val ADAPTIVE_ONLY_PREFIX = "MiniMax-M3.1"
-
     /** 签到面板状态：3 = 已领。 */
     private const val SIGNIN_CLAIMED = 3
 
@@ -146,14 +143,6 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     /** 设备码轮询的等待上限与默认间隔。 */
     private const val LOGIN_DEADLINE_MS = 300_000L
     private const val LOGIN_DEFAULT_INTERVAL_SEC = 5
-
-    /** 各模型支持的 reasoning_effort 取值。 */
-    private val EFFORT_OPTIONS: Map<String, Set<String>> = mapOf(
-        "MiniMax-M3.1-Flash-Preview" to setOf("default", "low", "medium", "high", "xhigh", "max"),
-        "MiniMax-M3" to setOf("on", "none"),
-        "MiniMax-M2.7-highspeed" to emptySet<String>(),
-        "MiniMax-M2.7" to emptySet<String>(),
-    )
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val FORM_MEDIA = "application/x-www-form-urlencoded".toMediaType()
@@ -435,14 +424,13 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     /** 按模型把 reasoning_effort 翻成 thinking / output_config。 */
     private fun applyThinking(out: JSONObject, model: String, req: JSONObject) {
-        val requested = req.optString("reasoning_effort")
-        val declared = EFFORT_OPTIONS[model]
-        val effort = requested.takeIf { it.isNotEmpty() && declared != null && declared.contains(it) }
+        // 档位表与上游 model list 的 effort_options 对齐，见 MiniMaxEffort。
+        val effort = MiniMaxEffort.resolve(model, req.optString("reasoning_effort"))
 
         when {
             effort == "none" -> out.put("thinking", JSONObject().put("type", "disabled"))
             effort == "on" -> out.put("thinking", JSONObject().put("type", "adaptive"))
-            model.startsWith(ADAPTIVE_ONLY_PREFIX) -> {
+            model.startsWith(MiniMaxEffort.ADAPTIVE_ONLY_PREFIX) -> {
                 out.put("thinking", JSONObject().put("type", "adaptive"))
                 if (effort != null) out.put("output_config", JSONObject().put("effort", effort))
             }

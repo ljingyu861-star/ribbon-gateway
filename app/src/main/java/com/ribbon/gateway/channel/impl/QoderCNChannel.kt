@@ -850,78 +850,47 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
     }
 
-    private fun campaignArray(root: JSONObject): JSONArray? {
-        root.optJSONArray("campaigns")?.let { return it }
-        root.optJSONArray("data")?.let { return it }
-        return root.optJSONObject("data")?.optJSONArray("campaigns")
-    }
-
-    private fun claimableCampaign(root: JSONObject?): JSONObject? {
-        val arr = root?.let { campaignArray(it) } ?: return null
-        val nowSec = TimeSource.millis() / 1000
-        for (i in 0 until arr.length()) {
-            val c = arr.optJSONObject(i) ?: continue
-            if (c.optString("actionType") != "CLAIM_BENEFIT") continue
-            if (c.optString("claimStatus") != "CLAIMABLE") continue
-            val endAt = c.optLong("endAt", 0L)
-            if (endAt > 0L && endAt <= nowSec) continue
-            return c
-        }
-        return null
-    }
-
-    /** 只读签到状态：GET campaigns 判 CLAIMED/BLOCKED，不 POST claim。 */
+    /**
+     * 只读签到状态：GET campaigns 判积分活动是否已领，不 POST claim。
+     *
+     * 只认「窗口内 + benefit.kind == CREDITS」的活动：兑换码/展示位领没领都与积分签到无关，
+     * 把它们算成「今日已签」会让批量签到跳过还没领积分的账号。判定见 [QoderCampaign]。
+     */
     override suspend fun checkinStatus(account: Account): com.ribbon.gateway.store.CheckinStatus? =
         withContext(Dispatchers.IO) {
             val root = fetchCampaigns(account) ?: return@withContext null
-            val arr = campaignArray(root) ?: return@withContext null
             val now = TimeSource.millis()
-            var claimed = false
-            var hasActivity = false
-            for (i in 0 until arr.length()) {
-                val c = arr.optJSONObject(i) ?: continue
-                if (c.optString("actionType") != "CLAIM_BENEFIT") continue
-                hasActivity = true
-                when (c.optString("claimStatus")) {
-                    "CLAIMED" -> claimed = true
-                    "BLOCKED" -> if (c.optString("failureCode") == "SAME_PERSON_ALREADY_CLAIMED") claimed = true
-                }
-            }
-            if (!hasActivity && claimableCampaign(root) == null) {
+            val nowSec = now / 1000
+            if (!QoderCampaign.hasCreditsCampaign(root, nowSec)) {
                 return@withContext com.ribbon.gateway.store.CheckinStatus(
                     active = false, todayCheckedIn = false, atMs = now)
             }
             com.ribbon.gateway.store.CheckinStatus(
-                active = true, todayCheckedIn = claimed, atMs = now)
+                active = true,
+                todayCheckedIn = QoderCampaign.claimedCredits(root, nowSec),
+                atMs = now)
         }
 
     override suspend fun checkin(account: Account): CheckinResult = withContext(Dispatchers.IO) {
         val root = fetchCampaigns(account)
             ?: return@withContext CheckinResult.Failed(
                 "签到状态获取失败：" + (ChannelErrors.lastFor(id, account.uid, ChannelErrors.CHECKIN) ?: "网络错误"))
-        val arr = campaignArray(root)
-            ?: return@withContext CheckinResult.Failed("签到状态获取失败：响应缺少 campaigns 数组")
-        var claimed = false
-        var samePersonClaimed = false
-        var blockedReason = ""
-        for (i in 0 until arr.length()) {
-            val c = arr.optJSONObject(i) ?: continue
-            if (c.optString("actionType") != "CLAIM_BENEFIT") continue
-            when (c.optString("claimStatus")) {
-                "CLAIMED" -> claimed = true
-                "BLOCKED" -> {
-                    val reason = c.optString("failureCode")
-                    if (reason == "SAME_PERSON_ALREADY_CLAIMED") samePersonClaimed = true
-                    else if (reason.isNotEmpty()) blockedReason = reason
-                }
-            }
+        if (QoderCampaign.arrayOf(root) == null) {
+            return@withContext CheckinResult.Failed("签到状态获取失败：响应缺少 campaigns 数组")
         }
-        val campaign = claimableCampaign(root)
+        val nowSec = TimeSource.millis() / 1000
+        // 只领积分活动：展示位/兑换码领取后上游不发积分，界面却会报「领到 0 积分」。
+        val campaign = QoderCampaign.claimableCredits(root, nowSec).firstOrNull()
         if (campaign == null) {
             return@withContext when {
-                claimed || samePersonClaimed -> CheckinResult.AlreadyClaimed
-                blockedReason.isNotEmpty() -> CheckinResult.NotEligible("当前签到不可领取（$blockedReason）")
-                else -> CheckinResult.NotEligible("本期无进行中的签到活动")
+                QoderCampaign.claimedCredits(root, nowSec) -> CheckinResult.AlreadyClaimed
+                !QoderCampaign.hasCreditsCampaign(root, nowSec) ->
+                    CheckinResult.NotEligible("当前没有可领取的积分活动")
+                else -> {
+                    val reason = QoderCampaign.blockedReason(root, nowSec)
+                    if (reason.isNotEmpty()) CheckinResult.NotEligible("当前签到不可领取（$reason）")
+                    else CheckinResult.NotEligible("本期积分活动不可领取")
+                }
             }
         }
         val cid = campaign.optString("campaignId").ifEmpty { campaign.optString("id") }
@@ -938,15 +907,17 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
                 val d = JSONObject(text)
                 val status = d.optString("status")
-                val reward = d.optJSONObject("benefit")?.let { b ->
-                    val kind = b.optString("kind")
-                    if (kind.isEmpty() || kind == "CREDITS") looseAmount(b.opt("amount")) else null
-                } ?: d.optDouble("credit", d.optDouble("rewardCredits", 0.0))
+                // 只有 CREDITS 权益才给数；上游没回积分数时不去读 credit / rewardCredits 之类
+                // 不存在的字段兜底出一个假的「0 积分」。
+                val reward = QoderCampaign.rewardOf(d)
                 val result = when {
                     d.optBoolean("replayed", false) -> CheckinResult.AlreadyClaimed
-                    status == "BLOCKED" && d.optString("failureCode") == "SAME_PERSON_ALREADY_CLAIMED" -> CheckinResult.AlreadyClaimed
+                    status == "BLOCKED" && d.optString("failureCode") == QoderCampaign.FAILURE_SAME_PERSON ->
+                        CheckinResult.AlreadyClaimed
                     status == "BLOCKED" -> CheckinResult.Failed("领取被拒（${d.optString("failureCode", "BLOCKED")}）")
-                    else -> CheckinResult.Claimed(reward ?: 0.0, "积分")
+                    reward != null -> CheckinResult.Claimed(reward, "积分")
+                    // 0 = 上游没告知具体数值（CheckinResult.Claimed 的约定），单位留空不写「积分」。
+                    else -> CheckinResult.Claimed(0.0, "")
                 }
                 ChannelErrors.clearFor(id, account.uid, ChannelErrors.CHECKIN)
                 result
