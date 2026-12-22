@@ -313,11 +313,15 @@ open class WorkBuddyBase(
     /** 错误分类：CodeBuddy 业务码优先，裸 403/429 判限流不判凭据失效。 */
     private fun classifyBuddy(httpCode: Int, text: String): ErrorKind {
         val o = runCatching { JSONObject(text) }.getOrNull()
-        val biz = when (val c = o?.opt("code")) {
-            is Number -> c.toInt()
-            is String -> c.trim().toIntOrNull() ?: -1
+        fun intOf(v: Any?): Int = when (v) {
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull() ?: -1
             else -> -1
         }
+        // 国际站把业务码放在 error.data.code 里（顶层没有 code），
+        // 不读这一层的话额度耗尽 14018 会先被 httpCode==429 判成限流。
+        val biz = intOf(o?.opt("code")).takeIf { it != -1 }
+            ?: intOf(o?.optJSONObject("error")?.optJSONObject("data")?.opt("code"))
         return when {
             biz == 14018 -> ErrorKind.Quota
             biz == 11140 -> ErrorKind.PolicyBlocked
@@ -774,14 +778,25 @@ open class WorkBuddyBase(
             val claimText = claimResp.body?.string().orEmpty()
             val claimCode = claimResp.code
             claimResp.close()
+            val claimO = runCatching { JSONObject(claimText) }.getOrNull()
+            // 上游「今天已签到」走的是 HTTP 400 + 业务码 10001（两站实测一致），
+            // 不是 2xx；先认业务码再判 HTTP，否则已签到会被误报成领取失败。
+            val earlyBiz = claimO?.optInt("code", -1) ?: -1
+            if (earlyBiz == CODE_ALREADY_CLAIMED || earlyBiz == CODE_ALREADY_CLAIMED_ALT) {
+                return@withContext CheckinResult.AlreadyClaimed
+            }
             // 签到是写操作：非 2xx 直接失败
             if (claimCode !in 200..299) {
-                return@withContext CheckinResult.Failed("领取失败 HTTP $claimCode")
+                val errMsg = claimO?.optString("msg").orEmpty()
+                return@withContext CheckinResult.Failed(
+                    if (errMsg.isEmpty()) "领取失败 HTTP $claimCode"
+                    else "领取失败 HTTP $claimCode：$errMsg",
+                )
             }
-            val claimO = runCatching { JSONObject(claimText) }.getOrNull()
+            val claimJson = claimO
                 ?: return@withContext CheckinResult.Failed("响应非 JSON")
-            val bizCode = claimO.optInt("code")
-            val bizMsg = claimO.optString("msg")
+            val bizCode = claimJson.optInt("code")
+            val bizMsg = claimJson.optString("msg")
             when (bizCode) {
                 0 -> Unit
                 CODE_ALREADY_CLAIMED, CODE_ALREADY_CLAIMED_ALT ->
@@ -791,7 +806,7 @@ open class WorkBuddyBase(
                 else -> return@withContext CheckinResult.Failed(
                     bizMsg.ifEmpty { "业务码 $bizCode" })
             }
-            val gained = claimO.optJSONObject("data")
+            val gained = claimJson.optJSONObject("data")
                 ?.optDouble("credit", 0.0)
                 ?: 0.0
             CheckinResult.Claimed(credit = gained, unit = "积分")

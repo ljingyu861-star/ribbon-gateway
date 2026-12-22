@@ -142,6 +142,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             "Cookie" to cookieOf(account),
             "Accept" to "application/json, text/plain, */*",
             "User-Agent" to UA,
+            // 上游按客户端类型做版本门禁：缺这个头，签到领取一律回
+            // 业务码 410105「您当前版本无法参加此活动，请更新成最新版本」。
+            "X-Dumate-Client-Type" to "web",
         )
 
     /** 对话网关头：Bearer + cookie。 */
@@ -678,6 +681,15 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
 
     // ── 签到 ────────────────────────────────────────────────────────
 
+    /**
+     * 领取请求体。上游对领取做风控：body 里没有 riskContext 字段时同样按版本门禁拦
+     * （410105）；带上了但内容不合法（缺风控 SDK 票据的指纹字段）则回 410207
+     * 「您的账号异常，暂时无法参与活动」。网页端 riskContext 由风控 SDK 现算，
+     * 空对象实测可正常领取，且不带任何指纹字段时风控不拦。
+     */
+    private fun checkinBody(): JSONObject =
+        JSONObject().put("riskContext", JSONObject())
+
     /** 签到：先查状态，再领取，最后回查确认。 */
     override suspend fun checkin(account: Account): CheckinResult? =
         withContext(Dispatchers.IO) {
@@ -690,7 +702,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             }
             val beforePoints = numOf(before, "totalPoints")
 
-            webPost(account, WEB + EP_CHECKIN_CLAIM, JSONObject(), ChannelErrors.CHECKIN)
+            webPost(account, WEB + EP_CHECKIN_CLAIM, checkinBody(), ChannelErrors.CHECKIN)
                 ?: return@withContext CheckinResult.Failed(
                     lastCallError.ifEmpty { "签到请求失败" },
                 )
