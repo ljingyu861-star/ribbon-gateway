@@ -24,8 +24,8 @@ import com.ribbon.gateway.server.CandidateState
 import com.ribbon.gateway.server.CandidateStates
 import com.ribbon.gateway.server.CandidateStatus
 import com.ribbon.gateway.store.AccountStore
-import com.ribbon.gateway.ui.core.WbCard
-import com.ribbon.gateway.ui.core.WbCardMaterial
+import com.ribbon.gateway.ui.core.components.WbCard
+import com.ribbon.gateway.ui.core.components.WbCardMaterial
 import com.ribbon.gateway.ui.screen.logs.FlowRow
 import com.ribbon.gateway.ui.screen.logs.InFlightFlowView
 
