@@ -267,6 +267,20 @@ internal fun isCredentialExpired(acc: Account, now: Long): Boolean {
     return !canRefresh
 }
 
+/**
+ * 需要人工处理的问题账号 —— **全项目唯一的过滤入口**。
+ *
+ * 只有三类算：凭据失效、风控中、凭据已过期且无法续期。
+ * 冷却、限流、无额度是暂时状态，不算问题账号，不移走。
+ *
+ * 不新增持久字段，纯读时判定；所有页面（渠道页、控制台、路由组、模型页、导出、
+ * 批量签到/刷新）都调用这一个函数，不各写一套判断。
+ */
+internal fun isProblemAccount(
+    acc: Account,
+    now: Long = com.ribbon.gateway.core.TimeSource.millis(),
+): Boolean = isCredentialDead(acc, now) || acc.riskActive(now) || isCredentialExpired(acc, now)
+
 internal fun statusOf(acc: Account, now: Long): StatusView = when {
     acc.riskActive(now) -> StatusView(
         "风控 " + chRemain(acc.riskClearAtMs() - now),

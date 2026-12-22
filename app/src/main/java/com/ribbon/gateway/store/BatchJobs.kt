@@ -58,6 +58,9 @@ object BatchJobs {
         val targets = store.snapshot().filter { acc ->
             if (provider != null && acc.provider != provider) return@filter false
             if (!acc.enabled || acc.authInvalid) return@filter false
+            // 问题账号（凭据失效 / 风控中 / 凭据已过期且无法续期）不参与批量任务，
+            // 它们在新页面里等人工处理
+            if (com.ribbon.gateway.ui.screen.channels.isProblemAccount(acc)) return@filter false
             val ch = ChannelRegistry.byId(acc.provider) ?: return@filter false
             if (!com.ribbon.gateway.channel.capabilitiesOf(ch).supportsCheckin) return@filter false
             if (skipCheckedInToday) {
@@ -97,7 +100,9 @@ object BatchJobs {
         val targets = store.snapshot()
             .filter { a ->
                 (provider == null || a.provider == provider) && a.enabled &&
-                    ChannelRegistry.of(a)?.supportsCredits != false
+                    ChannelRegistry.of(a)?.supportsCredits != false &&
+                    // 问题账号不参与批量刷新（统一走 isProblemAccount）
+                    !com.ribbon.gateway.ui.screen.channels.isProblemAccount(a)
             }
             .sortedByDescending { creditsSortKey(it) }
         return targets.groupBy { it.provider }.mapNotNull { (prov, list) ->
