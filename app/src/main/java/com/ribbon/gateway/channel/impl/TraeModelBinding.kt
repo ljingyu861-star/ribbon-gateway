@@ -32,6 +32,19 @@ object TraeModelBinding {
     /** uid/config_name（小写） → 上游模型列表里的原始写法。发给上游的 config_name 必须用它。 */
     private val canonicalNames = ConcurrentHashMap<String, String>()
 
+    /**
+     * 全局兜底表（config_name 小写 → …）：由任意账号拉过的模型表汇总而来。
+     *
+     * 模型表按账号缓存，但 TRAE 的表对所有账号基本是同一份。新账号冷启动时后台拉表
+     * 要几秒、请求最多等 3 秒，等不到就会退回默认分组——而像 `deepseek-v4.1-flash-1214`
+     * 这种只在 chat_v3 里的模型就会回 4001。账号自己的表查不到时借这份全局表。
+     */
+    private val globalPrimaryFunction = ConcurrentHashMap<String, String>()
+    private val globalConfigFunctions =
+        ConcurrentHashMap<String, CopyOnWriteArraySet<String>>()
+    private val globalNameCache = ConcurrentHashMap<String, String>()
+    private val globalCanonicalNames = ConcurrentHashMap<String, String>()
+
     /** 一次对话请求的绑定结果。 */
     data class Binding(val configName: String, val function: String, val modelName: String)
 
@@ -52,6 +65,13 @@ object TraeModelBinding {
         canonicalNames.putIfAbsent(key, configName)
         if (!modelName.isNullOrBlank()) {
             nameCache.putIfAbsent("$uid/$function/$lower", modelName)
+        }
+        // 全局兜底表：任意账号拉过就记一份，供冷启动账号借用
+        globalPrimaryFunction.putIfAbsent(lower, function)
+        globalConfigFunctions.computeIfAbsent(lower) { CopyOnWriteArraySet() }.add(function)
+        globalCanonicalNames.putIfAbsent(lower, configName)
+        if (!modelName.isNullOrBlank()) {
+            globalNameCache.putIfAbsent("$function/$lower", modelName)
         }
     }
 
@@ -90,6 +110,19 @@ object TraeModelBinding {
             nameCache["$uid/$fn/$lower"]?.takeIf { it.isNotBlank() }
                 ?.let { return Binding(canonical, fn, it) }
         }
+        // 这个账号还没拉过表：借别的账号拉过的全局表，别退回默认分组
+        if (primaryFunction.containsKey(key).not() && globalPrimaryFunction.containsKey(lower)) {
+            val gPrimary = globalPrimaryFunction[lower] ?: DEFAULT_FUNCTION
+            val gOrder = buildList {
+                add(requestedFunction?.takeIf { it.isNotBlank() } ?: gPrimary)
+                add(gPrimary)
+                addAll(globalConfigFunctions[lower].orEmpty())
+            }
+            for (fn in gOrder.distinct()) {
+                globalNameCache["$fn/$lower"]?.takeIf { it.isNotBlank() }
+                    ?.let { return Binding(globalCanonicalNames[lower] ?: canonical, fn, it) }
+            }
+        }
         return Binding(canonical, preferred, "${canonical}__dev")
     }
 
@@ -97,6 +130,10 @@ object TraeModelBinding {
     fun clear() {
         nameCache.clear()
         canonicalNames.clear()
+        globalPrimaryFunction.clear()
+        globalConfigFunctions.clear()
+        globalNameCache.clear()
+        globalCanonicalNames.clear()
         configFunctions.clear()
         primaryFunction.clear()
     }

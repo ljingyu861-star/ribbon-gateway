@@ -119,4 +119,34 @@ class TraeModelBindingTest {
             mixed.modelName == "minimax-m4-highspeed__dev",
         )
     }
+
+    /**
+     * 别的账号拉过模型表后，冷启动的账号也要能解析。
+     *
+     * 模型表按账号缓存，但 TRAE 的表对所有账号基本是同一份。新账号冷启动时
+     * 后台拉表要几秒、请求最多等 3 秒，等不到就退回默认分组——而像
+     * `deepseek-v4.1-flash-1214` 这种只在 chat_v3 里的模型就会回 4001。
+     */
+    @Test
+    fun `冷启动账号借用其它账号拉过的模型表`() {
+        TraeModelBinding.clear()
+        // 账号 A 已经拉过表
+        TraeModelBinding.record("accA", "chat_v3", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214__dev")
+        // 账号 B 从没拉过，客户端用显示名大小写请求
+        val b = TraeModelBinding.resolve("accB", "DeepSeek-V4.1-Flash-1214", null)
+        assertTrue("要借到 A 的分组 — 实际 ${b.function}", b.function == "chat_v3")
+        assertTrue("真名要用上游的 — 实际 ${b.modelName}", b.modelName == "deepseek-v4.1-flash-1214__dev")
+        assertTrue("config_name 要用上游写法 — 实际 ${b.configName}", b.configName == "deepseek-v4.1-flash-1214")
+    }
+
+    @Test
+    fun `账号自己的表优先于全局表`() {
+        TraeModelBinding.clear()
+        TraeModelBinding.record("accA", "chat_v3", "m-x", "m-x__dev")
+        TraeModelBinding.record("accB", "solo_coder", "m-x", "m-x__max")
+        val a = TraeModelBinding.resolve("accA", "m-x", null)
+        val b = TraeModelBinding.resolve("accB", "m-x", null)
+        assertTrue("A 用自己的", a.function == "chat_v3" && a.modelName == "m-x__dev")
+        assertTrue("B 用自己的", b.function == "solo_coder" && b.modelName == "m-x__max")
+    }
 }

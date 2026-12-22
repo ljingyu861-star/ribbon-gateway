@@ -370,7 +370,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val cached = binding.resolve(account.uid, configName, requested)
         if (cached.modelName != "${configName}__dev") return cached
         refreshing[id + "/" + account.uid]?.let { latch ->
-            runCatching { latch.await(3, java.util.concurrent.TimeUnit.SECONDS) }
+            runCatching { latch.await(6, java.util.concurrent.TimeUnit.SECONDS) }
             return binding.resolve(account.uid, configName, requested)
         }
         return cached
@@ -546,7 +546,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val url = "$BASE$EP_CHAT"
         val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
         // 缓存冷启动时**不阻塞首帧**：模型列表端点实测返回 3.4MB，放在对话热路径上
-        // 会拖慢每一次请求。改成后台补拉，resolveBinding 最多等它 3 秒。
+        // 会拖慢每一次请求。改成后台补拉，resolveBinding 最多等它 6 秒（只影响第一个账号的第一次请求，之后有全局表兜底）。
         if (body.optString("function").isEmpty() &&
             binding.primary(account.uid, model0) == null) {
             refreshModelsInBackground(account)
