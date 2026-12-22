@@ -120,6 +120,33 @@ jobs:
             grep -B2 -A8 -E 'FAILED|tests completed|error:|^e:|What went wrong' test.log | tail -80
             exit 1
           }
+          # 光看 BUILD SUCCESSFUL 不够：一个测试都没跑时 Gradle 同样是成功。
+          # 按 JUnit 报告里实际执行的用例数卡下限，防止测试被删光或任务被跳过。
+          REPORT_DIR=app/build/test-results/testDebugUnitTest
+          if [ ! -d "$REPORT_DIR" ]; then
+            echo "=== 没有测试报告：$REPORT_DIR 不存在，单测可能没执行 ==="
+            tail -40 test.log
+            exit 1
+          fi
+          TOTAL=$(grep -ho 'tests="[0-9]*"' "$REPORT_DIR"/*.xml 2>/dev/null \
+            | grep -o '[0-9]*' | awk '{s+=$1} END {print s+0}')
+          FAILED=$(grep -ho 'failures="[0-9]*"' "$REPORT_DIR"/*.xml 2>/dev/null \
+            | grep -o '[0-9]*' | awk '{s+=$1} END {print s+0}')
+          ERRORS=$(grep -ho 'errors="[0-9]*"' "$REPORT_DIR"/*.xml 2>/dev/null \
+            | grep -o '[0-9]*' | awk '{s+=$1} END {print s+0}')
+          echo "=== 单测结果：执行 $TOTAL 个，失败 $FAILED 个，错误 $ERRORS 个 ==="
+          if [ "$FAILED" != "0" ] || [ "$ERRORS" != "0" ]; then
+            echo "=== 有失败用例 ==="
+            grep -B2 -A8 -E 'FAILED|tests completed' test.log | tail -60
+            exit 1
+          fi
+          if [ "$TOTAL" -lt 50 ]; then
+            echo "=== 单测数量异常：只执行了 $TOTAL 个，低于下限 50 ==="
+            echo "=== 现有报告文件： ==="
+            ls -1 "$REPORT_DIR"/*.xml 2>/dev/null | head -20
+            tail -40 test.log
+            exit 1
+          fi
           grep -E 'tests completed|BUILD SUCCESSFUL' test.log | tail -3
 
       - name: Upload Build Log
