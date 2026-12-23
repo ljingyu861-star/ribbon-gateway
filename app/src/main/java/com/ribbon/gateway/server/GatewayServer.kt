@@ -433,7 +433,6 @@ class GatewayServer(
                 // 还没试过的候选（provider/uid）。主路单线程串行，普通集合足够。
                 val untried = ordered.map { it.provider + "/" + it.uid }.toMutableSet()
                 var stickyChanged = false
-                var stickyExpectedOnRollback = prevSticky
 
                 while (attempts < attemptLimit) {
                     if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) {
@@ -446,6 +445,9 @@ class GatewayServer(
                     while (candidateCursor < ordered.size) {
                         val next = ordered[candidateCursor++]
                         val nextKey = next.provider + "/" + next.uid
+                        // 已经试过的号（含 alt 换号时消费的）不再选：游标重置后重新扫到它时
+                        // 没有这道检查就会重复发请求，白白消耗重试预算
+                        if (nextKey !in untried) continue
                         val picked = router.pick(
                             candidates = listOf(next),
                             sessionKey = pickSession,
@@ -454,7 +456,6 @@ class GatewayServer(
                             group = resolution.group,
                             requestedModel = resolution.model,
                         )
-                        stickyExpectedOnRollback = router.stickyOf(pickSession)
                         if (picked != null) {
                             untried.remove(nextKey)
                             pickedAccount = picked
@@ -945,10 +946,12 @@ class GatewayServer(
                     }
                 }
 
-                // 本请求没主动改粘性时才回滚；CAS 防止覆盖并发会话的新映射
+                // 本请求没主动改粘性时才回滚；CAS 防止覆盖并发会话的新映射。
+                // pick 不再写粘性，所以从请求开始到现在映射只可能被并发会话改过——
+                // 期望值就是请求开始时读到的 prevSticky。
                 fun rollbackStickyIfNeeded() {
                     if (!stickyChanged) {
-                        router.rollbackSticky(pickSession, prevSticky, stickyExpectedOnRollback)
+                        router.rollbackSticky(pickSession, prevSticky, prevSticky)
                     }
                 }
                 val finalOutcome = lastOutcome

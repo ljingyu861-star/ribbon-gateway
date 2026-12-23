@@ -279,8 +279,9 @@ class Router(
                 ) {
                     return hit
                 }
-                // 原号不可用或熔断中：清掉映射，下面按策略重选
-                sticky.remove(sessionKey)
+                // 原号不可用或熔断中：按策略重选。**不在这里清映射**——
+                // 映射的写入与回滚统一由调用方在请求成功/失败时处理，
+                // 这里动它会让调用方的回滚 CAS 对不上，会话永久丢失粘性。
             }
         }
 
@@ -290,10 +291,8 @@ class Router(
             breakers.breakerFor(it.provider, it.uid).allowRequest()
         }
 
-        // ④ 记住这次选择，供下次粘性使用
-        if (picked != null && sessionKey.isNotEmpty() && stickyOn) {
-            sticky!!.put(sessionKey, keyOf(picked))
-        }
+        // 不在这里写粘性：请求还没发出去，写了就会让调用方的回滚失效（一旦这次
+        // 尝试失败，会话会粘在一个从没成功过的号上）。粘性由调用方在成功时写。
         return picked
     }
 
