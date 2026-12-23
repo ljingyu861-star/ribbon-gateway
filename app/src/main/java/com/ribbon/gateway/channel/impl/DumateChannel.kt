@@ -189,36 +189,19 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
 
     /** 最近一次换 token 失败的原因。成功时为空串。 */
     @Volatile
-    var lastTokenError: String = ""
-        private set
 
-    /**
-     * 最近一次取 token 失败是不是「网络/解析类」（没拿到上游的明确答复）。
-     * true = 断网、超时、非 JSON——Cookie 可能是好的，调用方不该标凭据失效。
-     */
-    @Volatile
-    var lastTokenFailureTransient: Boolean = false
-        private set
-
-    /** 最近一次网页接口失败的原因。成功时为空串。 */
-    @Volatile
-    private var lastCallError: String = ""
-    /** 最近一次 web 请求的 HTTP 码（0 = 还没请求 / 非 HTTP 失败）。 */
-    private var lastCallHttpCode: Int = 0
 
     /** Cookie 换 Bearer：GET /api/dumate/app/token/get。 */
-    private fun fetchToken(account: Account): Pair<String, Long>? {
+    private fun fetchToken(account: Account): DumateToken {
         // 登录探测用的临时账号不往错误面板写，避免留下假账号条目
         val reportUid = if (account.uid == "dumate-probe") null else account.uid
         fun report(msg: String) {
             if (reportUid != null) ChannelErrors.reportFor(id, reportUid, ChannelErrors.REFRESH, msg)
         }
+        fun rejected(error: String): DumateToken.Rejected { report(error); return DumateToken.Rejected(error) }
+        fun transient(error: String): DumateToken.Transient { report(error); return DumateToken.Transient(error) }
         val cookie = cookieOf(account)
-        if (cookie.isEmpty()) {
-            lastTokenError = "Cookie 为空"
-            lastTokenFailureTransient = false
-            return null
-        }
+        if (cookie.isEmpty()) return rejected("Cookie 为空")
         val req = Request.Builder()
             .url(WEB + EP_TOKEN)
             .headers(webHeaders(account).toHeaders())
@@ -230,88 +213,49 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             val code = resp.code
             resp.close()
             if (code !in 200..299) {
-                lastTokenError = "取 token 失败 HTTP " + code + " " + text.take(120)
                 // 5xx 是上游临时故障；4xx 是上游明确拒绝（cookie 失效等）
-                lastTokenFailureTransient = code >= 500
-                report(lastTokenError)
-                return null
+                val e = "取 token 失败 HTTP " + code + " " + text.take(120)
+                return if (code >= 500) transient(e) else rejected(e)
             }
             val root = runCatching { JSONObject(text) }.getOrNull()
-            if (root == null) {
-                lastTokenError = "取 token 返回非 JSON：" + text.take(120)
-                lastTokenFailureTransient = true
-                report(lastTokenError)
-                return null
-            }
+                ?: return transient("取 token 返回非 JSON：" + text.take(120))
             if (root.has("code") && !root.isNull("code") &&
                 root.optInt("code", OK_CODE) != OK_CODE
             ) {
-                // 业务码非 0 是上游明确答复，不算瞬时
-                lastTokenFailureTransient = false
-                lastTokenError = "取 token 业务码 " + root.optInt("code") + "：" +
-                    root.optString("message").take(80)
-                report(lastTokenError)
-                return null
+                return rejected("取 token 业务码 " + root.optInt("code") + "：" +
+                    root.optString("message").take(80))
             }
             val r = root.optJSONObject("result")
             val token = r?.optString("token").orEmpty()
-            if (token.isEmpty()) {
-                lastTokenError = "取 token 响应里没有 result.token：" + text.take(120)
-                lastTokenFailureTransient = true
-                report(lastTokenError)
-                return null
-            }
-            lastTokenError = ""
-            lastTokenFailureTransient = false
-            token to isoEpochMs(r?.optString("expired_at").orEmpty())
+            if (token.isEmpty()) return transient("取 token 响应里没有 result.token：" + text.take(120))
+            DumateToken.Ok(token, isoEpochMs(r?.optString("expired_at").orEmpty()))
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
-            lastTokenError = "取 token 异常：" + (e.message ?: e.javaClass.simpleName)
-            lastTokenFailureTransient = true
-            report(lastTokenError)
             RLog.e("Dumate", "取 token 异常", e)
-            null
+            transient("取 token 异常：" + (e.message ?: e.javaClass.simpleName))
         }
     }
-
-    /** ISO 时间串转毫秒；解析不了返回 0。 */
-    private fun isoEpochMs(raw: String): Long {
-        val t = raw.trim()
-        if (t.isEmpty()) return 0L
-        runCatching {
-            return java.time.OffsetDateTime.parse(t).toInstant().toEpochMilli()
-        }
-        runCatching {
-            return java.time.Instant.parse(t).toEpochMilli()
-        }
-        runCatching {
-            return java.time.LocalDateTime.parse(t.substringBefore('.').removeSuffix("Z"))
-                .toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
-        }
-        return 0L
-    }
-
-    /** 账号级换票锁对象：同账号并发只发一次换票请求。 */
-    private val tokenLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
     /** 取可用的 Bearer：缓存未过期用缓存；换新票后原子写回账号池。 */
-    private fun ensureToken(account: Account, force: Boolean): String? {
+    private fun ensureToken(account: Account, force: Boolean): DumateToken {
         val skew = 5 * 60_000L
         fun fresh(a: Account): Boolean =
             a.accessToken.isNotEmpty() && a.expiresAtMs - skew > TimeSource.millis()
-        if (!force && fresh(account)) return account.accessToken
+        if (!force && fresh(account)) return DumateToken.Ok(account.accessToken, account.expiresAtMs)
         val lock = tokenLocks.computeIfAbsent(account.uid) { Any() }
         return synchronized(lock) {
             // 双重检查：等锁期间并发请求可能已换好票
             val pool = com.ribbon.gateway.ui.adapter.UiBridge.pool
             val latest = pool.get(id, account.uid) ?: account
-            if (!force && fresh(latest)) return@synchronized latest.accessToken
-            val (token, expiresAt) = fetchToken(latest) ?: return@synchronized null
+            if (!force && fresh(latest)) return@synchronized DumateToken.Ok(latest.accessToken, latest.expiresAtMs)
+            val got = fetchToken(latest)
+            if (got !is DumateToken.Ok) return@synchronized got
             // 原子读-改-写：只更新 token 与有效期，同值不落盘
+            val (token, expiresAt) = got
             pool.update(id, account.uid) { acc ->
                 if (acc.accessToken == token && acc.expiresAtMs == expiresAt) acc
                 else acc.copy(accessToken = token, expiresAtMs = expiresAt)
             }
-            token
+            got
         }
     }
 
@@ -347,21 +291,13 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         applyDefaults(body)
         var attempt = 0
         while (true) {
-            val token = ensureToken(account, force = attempt > 0)
-            if (token == null) {
+            val token = when (val t = ensureToken(account, force = attempt > 0)) {
+                is DumateToken.Ok -> t.token
                 // 网络/解析类失败：Cookie 可能是好的，不能标凭据失效（断网时尤其）
-                if (lastTokenFailureTransient) {
-                    return ChatResult.Failed(
-                        code = -1,
-                        kind = ErrorKind.Unknown,
-                        message = lastTokenError.ifEmpty { "取 token 失败" },
-                    )
-                }
-                return ChatResult.Failed(
-                    code = 401,
-                    kind = ErrorKind.AuthInvalid,
-                    message = lastTokenError.ifEmpty { "取 token 失败，Cookie 可能已失效" },
-                )
+                is DumateToken.Transient ->
+                    return ChatResult.Failed(-1, ErrorKind.Unknown, t.error)
+                is DumateToken.Rejected ->
+                    return ChatResult.Failed(401, ErrorKind.AuthInvalid, t.error)
             }
             val headers = gwHeaders(token, cookieOf(account)) +
                 mapOf("Accept" to "text/event-stream")
@@ -521,11 +457,12 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
 
     override suspend fun fetchModels(account: Account): List<String> =
         withContext(Dispatchers.IO) {
-            val token = ensureToken(account, force = false)
-            if (token == null) {
-                ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS,
-                    lastTokenError.ifEmpty { "取 token 失败" })
-                return@withContext emptyList()
+            val token = when (val t = ensureToken(account, force = false)) {
+                is DumateToken.Ok -> t.token
+                else -> {
+                    // fetchToken 内部已 reportFor(REFRESH)，这里不重复写
+                    return@withContext emptyList()
+                }
             }
             val headers = gwHeaders(token, cookieOf(account)) +
                 mapOf("Accept" to "application/json")
@@ -598,8 +535,8 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         }
     }
 
-    /** 网页接口 GET，返回 result 对象。 */
-    private fun webGet(account: Account, url: String, operation: String): JSONObject? {
+    /** 网页接口 GET。失败原因随返回值带回，不走共享变量（并发会串号）。 */
+    private fun webGet(account: Account, url: String, operation: String): DumateWeb {
         val req = Request.Builder()
             .url(url)
             .headers(webHeaders(account).toHeaders())
@@ -608,13 +545,13 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         return executeWeb(account, req, operation)
     }
 
-    /** 网页接口 POST，返回 result 对象。 */
+    /** 网页接口 POST。失败原因随返回值带回。 */
     private fun webPost(
         account: Account,
         url: String,
         body: JSONObject,
         operation: String,
-    ): JSONObject? {
+    ): DumateWeb {
         val headers = webHeaders(account) + mapOf("Content-Type" to "application/json")
         val req = Request.Builder()
             .url(url)
@@ -629,46 +566,43 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         account: Account,
         req: Request,
         operation: String,
-    ): JSONObject? {
+    ): DumateWeb {
+        fun fail(http: Int, error: String): DumateWeb.Failed {
+            ChannelErrors.reportFor(id, account.uid, operation, error)
+            return DumateWeb.Failed(http, error)
+        }
         return try {
             val resp = Http.client.newCall(req).execute()
             val text = resp.body?.string().orEmpty()
             val code = resp.code
             resp.close()
-            lastCallHttpCode = code
-            if (code !in 200..299) {
-                lastCallError = "HTTP " + code + " " + text.take(120)
-                ChannelErrors.reportFor(id, account.uid, operation, lastCallError)
-                return null
-            }
+            if (code !in 200..299) return fail(code, "HTTP " + code + " " + text.take(120))
             val root = runCatching { JSONObject(text) }.getOrNull()
-            if (root == null) {
-                lastCallError = "响应不是 JSON：" + text.take(120)
-                ChannelErrors.reportFor(id, account.uid, operation, lastCallError)
-                return null
-            }
+                ?: return fail(0, "响应不是 JSON：" + text.take(120))
             if (root.optInt("code", OK_CODE) != OK_CODE ||
                 !root.optBoolean("success", true)
             ) {
                 val msg = root.optString("message").ifEmpty { root.optString("msg") }
-                lastCallError = "业务码 " + root.optInt("code") + "：" + msg.take(80)
-                ChannelErrors.reportFor(id, account.uid, operation, lastCallError)
-                return null
+                // 业务码非 0：上游明确答复，但不是 HTTP 层的鉴权问题，按 0 归类
+                return fail(0, "业务码 " + root.optInt("code") + "：" + msg.take(80))
             }
-            lastCallError = ""
-            root.optJSONObject("result") ?: root
+            DumateWeb.Ok(root.optJSONObject("result") ?: root)
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
-            lastCallError = e.message ?: e.javaClass.simpleName
-            ChannelErrors.reportFor(id, account.uid, operation, lastCallError)
             RLog.e("Dumate", operation + " 失败", e)
-            null
+            DumateWeb.Failed.network(e.message ?: e.javaClass.simpleName)
         }
     }
 
     /** 额度：金额是字符串，剩余 = totalPoints - usedPoints。 */
     override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
-        val r = webGet(account, WEB + EP_CREDITS, ChannelErrors.CREDITS)
-            ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+        val r = when (val w = webGet(account, WEB + EP_CREDITS, ChannelErrors.CREDITS)) {
+            is DumateWeb.Ok -> w.json
+            is DumateWeb.Failed -> return@withContext if (w.isAuthInvalid) {
+                CreditsResult.Failed(ErrorKind.AuthInvalid, w.error)
+            } else {
+                CreditsResult.Failed(ErrorKind.Unknown, w.error)
+            }
+        }
         val total = numOf(r, "totalPoints")
         val used = numOf(r, "usedPoints")
         val remain = when {
@@ -677,13 +611,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             else -> null
         }
         if (remain == null) {
-            // 401 = 凭据失效（搭子的额度接口对失效 cookie 回 401）；其它按「查不到」
-            val http = lastCallHttpCode
-            return@withContext if (http == 401) {
-                CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $http")
-            } else {
-                CreditsResult.Failed(ErrorKind.Unknown, if (http > 0) "HTTP $http" else "额度查询未返回数据")
-            }
+            return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         }
 
         val packages = mutableListOf<CreditPackage>()
@@ -730,22 +658,24 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     /** 签到：先查状态，再领取，最后回查确认。 */
     override suspend fun checkin(account: Account): CheckinResult? =
         withContext(Dispatchers.IO) {
-            val before = webGet(account, WEB + EP_CHECKIN_INFO, ChannelErrors.CHECKIN)
-                ?: return@withContext CheckinResult.Failed(
-                    lastCallError.ifEmpty { "查签到状态失败" },
-                )
+            val before = when (val w = webGet(account, WEB + EP_CHECKIN_INFO, ChannelErrors.CHECKIN)) {
+                is DumateWeb.Ok -> w.json
+                is DumateWeb.Failed -> return@withContext CheckinResult.Failed(w.error)
+            }
             if (before.optBoolean("hasIssued", false)) {
                 return@withContext CheckinResult.AlreadyClaimed
             }
             val beforePoints = numOf(before, "totalPoints")
 
-            webPost(account, WEB + EP_CHECKIN_CLAIM, checkinBody(), ChannelErrors.CHECKIN)
-                ?: return@withContext CheckinResult.Failed(
-                    lastCallError.ifEmpty { "签到请求失败" },
-                )
+            when (webPost(account, WEB + EP_CHECKIN_CLAIM, checkinBody(), ChannelErrors.CHECKIN)) {
+                is DumateWeb.Ok -> Unit
+                is DumateWeb.Failed -> return@withContext CheckinResult.Failed(it.error)
+            }
 
-            val after = webGet(account, WEB + EP_CHECKIN_INFO, ChannelErrors.CHECKIN)
-                ?: return@withContext CheckinResult.Failed("签到已提交，但状态回查失败")
+            val after = when (val w = webGet(account, WEB + EP_CHECKIN_INFO, ChannelErrors.CHECKIN)) {
+                is DumateWeb.Ok -> w.json
+                is DumateWeb.Failed -> return@withContext CheckinResult.Failed("签到已提交，但状态回查失败：" + w.error)
+            }
             if (!after.optBoolean("hasIssued", false)) {
                 return@withContext CheckinResult.Failed("签到已提交，但上游状态未变更")
             }
@@ -764,12 +694,15 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         val cookie = cookieOf(account)
         if (cookie.isEmpty()) return@withContext null
-        val got = fetchToken(account)
-            ?: throw RefreshFailure.Other(lastTokenError.ifEmpty { "续期失败" })
+        val got = when (val t = fetchToken(account)) {
+            is DumateToken.Ok -> t
+            is DumateToken.Transient -> throw RefreshFailure.Network(t.error)
+            is DumateToken.Rejected -> throw RefreshFailure.TokenExpired(t.error)
+        }
         account.copy(
             refreshToken = cookie,
-            accessToken = got.first,
-            expiresAtMs = got.second,
+            accessToken = got.token,
+            expiresAtMs = got.expiresAtMs,
             issuedAtMs = TimeSource.millis(),
             authInvalid = false,
         )
