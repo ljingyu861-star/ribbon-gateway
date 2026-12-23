@@ -9,7 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 调试接口（`/v1/debug/*`）：把网关内部状态摊开，并允许做运维操作。
+ * 调试接口（`/v1/debug/` 下）：把网关内部状态摊开，并允许做运维操作。
  *
  * **只在调试模式开着、且请求来自本机回环地址时可用**，否则一律 404
  * （见 [GatewayServer] 的入口校验）。账号输出走 [Account.toJson]，不含凭据。
