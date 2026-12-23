@@ -44,8 +44,7 @@ open class WorkBuddyBase(
     override val vendor: String,
     private val base: String,
     private val modelPaths: List<String>,
-    private val extraModelIds: List<String> = emptyList(),
-    /** 国际站没有模型清单接口，用实测可用 id 与已知倍率补齐。 */
+    /** 已知倍率表（模型 id → 倍率）；上游返回倍率时优先用上游的。 */
     private val modelRates: Map<String, String> = emptyMap(),
     private val requireSystemFirst: Boolean,
     refreshLifespanMs: Long,
@@ -496,10 +495,6 @@ open class WorkBuddyBase(
             }
             ids.addAll(metaIds)
         }
-        // 配置清单只列 IDE 默认展示项，实际可对话的模型更多；补上已知可用 id
-        for (extra in extraModelIds) {
-            if (!hiddenModel(extra, null)) ids.add(extra)
-        }
         for ((mid, rate) in modelRates) {
             if (hiddenModel(mid, null)) continue
             ids.add(mid)
@@ -862,25 +857,19 @@ object WorkBuddyChannel : WorkBuddyBase(
     refreshMode = RefreshCapability.RefreshMode.TOKEN,
 )
 
-/** 国际站：www.workbuddy.ai，无企业模型端点，首条必须 system，续期寿命 365 天 FIXED。 */
+/**
+ * 国际站：www.workbuddy.ai，首条必须 system，续期寿命 365 天 FIXED。
+ *
+ * 模型表走 `/console/enterprises/personal/models`（与国内站同一个端点，实测返回 36 个，
+ * 比 /v3/config 给的 0 个多）。不再写死列表——上游加减模型时自动跟进。
+ */
 object WorkBuddyIntlChannel : WorkBuddyBase(
     id = "buddy_intl",
     displayName = "WorkBuddy",
     vendor = "腾讯 · 国际",
     base = "https://www.workbuddy.ai",
-    modelPaths = listOf("/v3/config"),
-    extraModelIds = listOf(
-        "glm-5.2", "glm-5.3", "glm-5.3-flash", "glm-5.4",
-        "hy4-preview", "hy4-preview-f", "hy4-preview-x",
-        "hy4flash", "hy4flash-free", "hy4std",
-        "deepseek-v4.1-flash", "kimi-k2.5", "kimi-k2.8-preview",
-        "minimax-m3.1-flash", "space-bunny",
-        // 用真实国际版账号逐个实测确认存在（含免费号无权限的 GPT 系列）
-        "auto", "default-model", "fast-model", "balanced-model",
-        "hy4", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro",
-        "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra",
-    ),
-    // 国际站没有模型清单与倍率接口，倍率不臆造，只由上游返回时展示。
+    modelPaths = listOf("/console/enterprises/personal/models", "/v3/config"),
+    // 倍率不臆造，只由上游返回时展示。
     requireSystemFirst = true,
     refreshLifespanMs = 31_536_000_000L,
     refreshMode = RefreshCapability.RefreshMode.FIXED,
