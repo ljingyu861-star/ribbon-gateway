@@ -679,13 +679,18 @@ internal fun checkinStateOf(
     if (!ch.supportsCheckin || ch.autoDailyGrant) return null
     val ci = acc.checkinInfo
     if (ch.checkinActivityScoped && ci?.active != true && ci?.checkedInToday != true) return null
-    return when {
-        ci?.checkedInToday == true ->
-            com.ribbon.gateway.ui.core.components.WbRefreshState.Success
-        com.ribbon.gateway.channel.ChannelErrors.lastFor(
-            acc.provider, acc.uid, com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
-        ) != null -> com.ribbon.gateway.ui.core.components.WbRefreshState.Failed
-        else -> com.ribbon.gateway.ui.core.components.WbRefreshState.Waiting
+    // 只把今天的失败显示为「签到失败」；昨天的失败隔天自动变回「未签」
+    val failedAtDay = com.ribbon.gateway.channel.ChannelErrors.snapshotFor(
+        acc.provider, acc.uid, com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
+    )?.let { com.ribbon.gateway.data.DayKey.of(it.atMs) }
+    return when (CheckinBadge.decide(
+        checkedInToday = ci?.checkedInToday == true,
+        failedAtDay = failedAtDay,
+        today = com.ribbon.gateway.data.DayKey.today(),
+    )) {
+        CheckinBadge.SIGNED -> com.ribbon.gateway.ui.core.components.WbRefreshState.Success
+        CheckinBadge.FAILED -> com.ribbon.gateway.ui.core.components.WbRefreshState.Failed
+        CheckinBadge.WAITING -> com.ribbon.gateway.ui.core.components.WbRefreshState.Waiting
     }
 }
 
