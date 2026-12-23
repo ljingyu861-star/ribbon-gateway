@@ -781,7 +781,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     // ── 额度 ──────────────────────────────────────────────────────────
 
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val req = Request.Builder().url(OPENAPI + EP_QUOTA).headers(openApiHeaders(account)).get().build()
         try {
             Http.client.newCall(req).execute().use { resp ->

@@ -346,7 +346,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
      * 积分余额：GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw。
      * 总额取 total_balance；分项按 wallets 数组如实展示，上游没给就不造。
      */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val url = BASE + EP_WALLETS + "?biz_app_id=" + SOURCE_ID
         try {
             val req = Request.Builder()

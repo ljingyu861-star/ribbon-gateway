@@ -868,7 +868,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * 判据是 user_entitlement_pack_list：缺数组或空数组 = 查不到；
      * total_balance 缺失不判失败，按各包剩余量求和。
      */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val url = UG_HOST + EP_CREDITS
         val uid = account.uid.ifEmpty { account.extra.optString("uid") }
         if (uid.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")

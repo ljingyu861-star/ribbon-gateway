@@ -609,7 +609,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      *
      * v3 路径对全部账号 403 空体（恒查不到余额），v2 与 balance 2026-12-22 实测均 200。
      */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val headers = webHeaders(account).toMutableMap()
         headers["Referer"] = "$BASE/work/home"
         // 任一端点回 401/403 即凭据失效；两个端点都因其它原因失败才算「查不到」

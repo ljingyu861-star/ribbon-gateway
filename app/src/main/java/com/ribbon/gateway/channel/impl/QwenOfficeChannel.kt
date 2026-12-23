@@ -665,7 +665,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     // ── 额度 / 签到 / 续期 ──────────────────────────────────────────
 
     /** 额度：GET qwenwork.cn/user/balance，Bearer JWT。 */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val jwt = account.accessToken.trim()
         if (jwt.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         val req = Request.Builder()

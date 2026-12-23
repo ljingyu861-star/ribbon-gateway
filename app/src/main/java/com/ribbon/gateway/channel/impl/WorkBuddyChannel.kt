@@ -611,7 +611,7 @@ open class WorkBuddyBase(
      * 响应结构：data.Response.Data.Accounts[] → 每个 Account 是一个积分包。
      * 总积分 = 所有 active 包的剩余量之和。
      */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val url = BASE + EP_USER_RESOURCE
         val headers = billingHeaders(account)
         val req = Request.Builder()

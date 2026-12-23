@@ -737,7 +737,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      * 响应：`{"total_count":24,"base_resp":{"status_code":0},"details":[{...}]}`，
      * 金额字段是字符串。
      */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         try {
             val req = Request.Builder()
                 .url(BASE + EP_CREDITS)

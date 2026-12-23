@@ -638,7 +638,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** 额度：金额是字符串，剩余 = totalPoints - usedPoints。 */
-    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val r = webGet(account, WEB + EP_CREDITS, ChannelErrors.CREDITS)
             ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         val total = numOf(r, "totalPoints")
