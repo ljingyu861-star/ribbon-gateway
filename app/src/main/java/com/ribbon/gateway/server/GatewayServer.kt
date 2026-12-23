@@ -22,8 +22,6 @@ class GatewayServer(
     private val router: Router,
     private val forwarder: Forwarder,
     private val runtime: GatewayRuntime = GatewayRuntime(),
-    /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
-    private val modelGoneCache = ModelGoneCache(),
     /** 监听端口供应器，每次 start 读最新值（设置页改端口后重启即生效）。 */
     private val port: () -> Int = { 8790 },
     /** 绑定地址供应器，每次 start 读最新值。 */
@@ -33,6 +31,9 @@ class GatewayServer(
     /** 模型可见性供应器：/v1/models 只输出用户未关闭的模型。默认全可见。 */
     private val modelVisible: (String) -> Boolean = { true },
 ) {
+    /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
+    private val modelGoneCache = ModelGoneCache()
+
     companion object {
         /** 请求体上限 32MB。超出直接 413，不读进内存。 */
         const val MAX_BODY_BYTES = 32L * 1024 * 1024
