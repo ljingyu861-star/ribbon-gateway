@@ -292,7 +292,10 @@ fun GlassBottomBar(
             val inner = with(density) { (maxWidth - BarInnerPad * 2).toPx() }
             val target = (selectedIndex * tabWidthPx + tabWidthPx / 2 - inner / 2)
                 .roundToInt().coerceIn(0, scroll.maxValue)
-            if (target != scroll.value) scroll.animateScrollTo(target)
+            // 用 snap 而不是 animateScrollTo：光圈本身有弹簧动画，滚动再加一层缓动
+            // 的话，渲染时 lensLeft − scroll.value 是两条不同曲线相减，光圈会抖。
+            // 滚动瞬间到位，只留 motor 一个动画系统驱动光圈。
+            if (target != scroll.value) scroll.scrollTo(target)
         }
         val dockWidthPx = with(density) { (maxWidth - BarInnerPad * 2).toPx() }
         val blurPx = with(density) { 8.dp.toPx() }
