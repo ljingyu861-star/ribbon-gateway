@@ -297,6 +297,11 @@ class AccountStore(
         refreshCredits(acc, silent = background, onDone = onDone)
     }
 
+    /** 启用/停用单个账号。 */
+    fun setOneEnabled(provider: String, uid: String, enabled: Boolean) {
+        pool.update(provider, uid) { if (it.enabled == enabled) it else it.copy(enabled = enabled) }
+    }
+
     /** 启用/停用某渠道的所有账号。启用时补挂自动续期。 */
     fun setProviderEnabled(provider: String, enabled: Boolean) {
         val changed = pool.byProvider(provider)

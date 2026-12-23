@@ -62,8 +62,9 @@ class RibbonApp : Application() {
                     renew = { acc, force -> com.ribbon.gateway.store.AccountStore.get(this).renewOne(acc, force) },
                     refreshCredits = { acc -> com.ribbon.gateway.store.AccountStore.get(this).refreshCreditsSuspend(acc, silent = true) },
                     setPriority = { acc, v -> com.ribbon.gateway.store.AccountStore.get(this).setPriority(acc.provider, acc.uid, v) },
-                    setEnabled = { acc, on ->
-                        com.ribbon.gateway.ui.adapter.UiBridge.pool.update(acc.provider, acc.uid) { it.copy(enabled = on) }
+                    setEnabled = { acc: com.ribbon.gateway.store.Account, on: Boolean ->
+                        com.ribbon.gateway.store.AccountStore.get(this)
+                            .setOneEnabled(acc.provider, acc.uid, on)
                     },
                     remove = { acc -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
                 ),
