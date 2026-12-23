@@ -259,6 +259,10 @@ open class WorkBuddyBase(
 
     override suspend fun chat(account: Account, body: JSONObject): ChatResult {
         val url = "$BASE$EP_CHAT"
+        // 上游只支持流式（非流式请求回 400「Non-stream chat request is currently not
+        // supported」）。客户端要非流式时由 Forwarder 把 SSE 聚合成 JSON，所以这里
+        // 对上游一律发流式。
+        body.put("stream", true)
         val prepared = applyModelQuirks(body)
         if (requireSystemFirst) ensureSystemFirst(prepared)
         val raw = sanitizeBody(prepared.toString()).toByteArray(Charsets.UTF_8)
