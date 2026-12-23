@@ -707,10 +707,12 @@ class AccountStore(
                 as? com.ribbon.gateway.channel.CredentialChannel
                 ?: return CheckinResult.NotEligible("渠道不支持签到")
 
+            // 用池里最新的账号发请求：批次启动时的快照可能已过期（续期刚换过票）
+            val accNow = pool.get(acc.provider, acc.uid) ?: acc
             val now = TimeSource.millis()
             // 异常转 Failed 保留原因，避免静默吞掉后界面只显示失败数看不到缘由
             val result: CheckinResult? = try {
-                ch.checkin(acc)
+                ch.checkin(accNow)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -722,6 +724,16 @@ class AccountStore(
                     com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
                     result.message,
                 )
+                // 渠道的 checkin() 对 401 只回 Failed，分不出「凭据失效」和「上游抽风」。
+                // 失败后顺带查一次额度：额度路径有完整的 401→续期→标失效链路，
+                // 真失效的账号会被标 authInvalid 进问题账号页，不再每轮重试。
+                val probe = CheckinHealthRule.Outcome.FAILED
+                if (CheckinHealthRule.shouldProbe(
+                        probe, creditsCheckedAtMs = accNow.creditsCheckedAtMs, nowMs = now,
+                    )
+                ) {
+                    runCatching { refreshCreditsSuspend(accNow, silent = true) }
+                }
             } else {
                 com.ribbon.gateway.channel.ChannelErrors.clearFor(
                     acc.provider, acc.uid,
