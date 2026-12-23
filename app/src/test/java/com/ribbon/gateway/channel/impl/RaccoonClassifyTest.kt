@@ -72,10 +72,11 @@ fun main() {
         RaccoonErrorKind.classify(401, "{}") ==
             com.ribbon.gateway.channel.ErrorKind.AuthInvalid,
     )
+    // 403 空体/无风控语义 = 接入层限流（见第 10 组）；风控 403 要带业务码或风控关键词
     check(
-        "403 仍是策略拦截",
+        "403 无业务码按限流",
         RaccoonErrorKind.classify(403, "{}") ==
-            com.ribbon.gateway.channel.ErrorKind.PolicyBlocked,
+            com.ribbon.gateway.channel.ErrorKind.RateLimited,
     )
     check(
         "429 仍是限流",
@@ -87,6 +88,16 @@ fun main() {
     val realParam = """{"error":{"message":"model is invalid","type":"invalid_request_error"}}"""
     val k5 = RaccoonErrorKind.classify(400, realParam)
     check("无额度信号的 400 仍是 ParamError", k5 == com.ribbon.gateway.channel.ErrorKind.ParamError, "实际 $k5")
+
+    println("== 10. 裸 403 是接入层限流，不是风控 ==")
+    val k10 = RaccoonErrorKind.classify(403, "")
+    check("403 空体判限流", k10 == com.ribbon.gateway.channel.ErrorKind.RateLimited, "实际 $k10")
+    val k11 = RaccoonErrorKind.classify(403, """{"error":"forbidden"}""")
+    check("403 通用拒绝判限流", k11 == com.ribbon.gateway.channel.ErrorKind.RateLimited, "实际 $k11")
+    val k12 = RaccoonErrorKind.classify(403, """{"code":200109,"message":"risk blocked"}""")
+    check("403 带风控业务码判风控", k12 == com.ribbon.gateway.channel.ErrorKind.PolicyBlocked, "实际 $k12")
+    val k13 = RaccoonErrorKind.classify(200, """{"code":200109}""")
+    check("200 + 200109 判风控", k13 == com.ribbon.gateway.channel.ErrorKind.PolicyBlocked, "实际 $k13")
 
     println()
     println("全部通过：$checks 项断言")

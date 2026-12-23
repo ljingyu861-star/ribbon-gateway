@@ -610,6 +610,7 @@ internal fun AccountCard(
                 Spacer(Modifier.width(WbTheme.dimens.xs))
                 com.ribbon.gateway.ui.core.components.WbRefreshBadge(
                     state = checkinState,
+                    showDot = false,
                     label = when (checkinState) {
                         com.ribbon.gateway.ui.core.components.WbRefreshState.Success -> "已签"
                         com.ribbon.gateway.ui.core.components.WbRefreshState.Failed -> "签到失败"

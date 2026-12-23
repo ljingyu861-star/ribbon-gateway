@@ -1,0 +1,99 @@
+package com.ribbon.gateway.store
+
+import com.ribbon.gateway.data.BreakerState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 账号状态判定的检查用例。纯逻辑，CI 直接执行。
+ */
+class AccountStatusKindTest {
+
+    private val now = 1_700_000_000_000L
+
+    private fun acc(
+        authInvalid: Boolean = false,
+        lastErrorKind: String = "",
+        expiresAtMs: Long = 0L,
+        refreshToken: String = "",
+        refreshExpiresAtMs: Long = 0L,
+        riskFlagged: Boolean = false,
+        rateLimitedUntilMs: Long = 0L,
+        credits: Double = -1.0,
+        enabled: Boolean = true,
+    ) = Account(
+        uid = "u", provider = "p", accessToken = "t",
+        authInvalid = authInvalid, lastErrorKind = lastErrorKind, expiresAtMs = expiresAtMs,
+        refreshToken = refreshToken, refreshExpiresAtMs = refreshExpiresAtMs,
+        riskFlagged = riskFlagged, riskClearAt = if (riskFlagged) now + 60_000 else 0L,
+        rateLimitedUntilMs = rateLimitedUntilMs, credits = credits, enabled = enabled,
+    )
+
+    @Test
+    fun `凭据失效：需人工，排最前`() {
+        val s = AccountStatusKind.of(acc(authInvalid = true), now, breaker = null)
+        assertEquals(AccountStatusKind.Kind.DEAD, s.kind)
+        assertTrue(s.needsManual)
+        assertTrue(AccountStatusKind.shouldList(s))
+    }
+
+    @Test
+    fun `风控中：不需人工，到时自动解除`() {
+        val s = AccountStatusKind.of(acc(riskFlagged = true), now, breaker = null)
+        assertEquals(AccountStatusKind.Kind.RISK, s.kind)
+        assertFalse(s.needsManual)
+        assertTrue("要带剩余时间：${s.detail}", s.detail.contains("解除"))
+    }
+
+    @Test
+    fun `凭据过期无法续期：需人工；能续期则不算`() {
+        assertTrue(AccountStatusKind.of(acc(expiresAtMs = now - 1), now, null).needsManual)
+        assertEquals(AccountStatusKind.Kind.FINE, AccountStatusKind.of(acc(expiresAtMs = now - 1, refreshToken = "r", refreshExpiresAtMs = now + 1), now, null).kind)
+    }
+
+    @Test
+    fun `熔断中：列出，不需人工，带剩余时间`() {
+        val s = AccountStatusKind.of(acc(), now, breaker = BreakerState.OPEN, breakerRemainMs = 90_000)
+        assertEquals(AccountStatusKind.Kind.BREAKING, s.kind)
+        assertFalse(s.needsManual)
+        assertTrue("应显示分钟：${s.detail}", s.detail.contains("分钟"))
+    }
+
+    @Test
+    fun `半开试探中也算熔断`() {
+        assertEquals(AccountStatusKind.Kind.BREAKING, AccountStatusKind.of(acc(), now, BreakerState.HALF_OPEN).kind)
+    }
+
+    @Test
+    fun `冷却中：列出，不需人工`() {
+        val s = AccountStatusKind.of(acc(rateLimitedUntilMs = now + 30_000), now, null)
+        assertEquals(AccountStatusKind.Kind.COOLING, s.kind)
+        assertTrue(AccountStatusKind.shouldList(s))
+    }
+
+    @Test
+    fun `无额度：冷却类`() {
+        assertEquals(AccountStatusKind.Kind.COOLING, AccountStatusKind.of(acc(credits = 0.0), now, null).kind)
+    }
+
+    @Test
+    fun `正常账号和停用账号不列出`() {
+        assertFalse(AccountStatusKind.shouldList(AccountStatusKind.of(acc(), now, BreakerState.CLOSED)))
+        assertFalse(AccountStatusKind.shouldList(AccountStatusKind.of(acc(enabled = false), now, null)))
+    }
+
+    @Test
+    fun `严重度优先：失效压过风控，风控压过熔断`() {
+        assertEquals(AccountStatusKind.Kind.DEAD, AccountStatusKind.of(acc(authInvalid = true, riskFlagged = true), now, BreakerState.OPEN).kind)
+        assertEquals(AccountStatusKind.Kind.RISK, AccountStatusKind.of(acc(riskFlagged = true), now, BreakerState.OPEN).kind)
+    }
+
+    @Test
+    fun `需人工的排在自动恢复的前面`() {
+        val dead = AccountStatusKind.of(acc(authInvalid = true), now, null)
+        val breaking = AccountStatusKind.of(acc(), now, BreakerState.OPEN)
+        assertTrue(AccountStatusKind.order(dead) < AccountStatusKind.order(breaking))
+    }
+}

@@ -37,14 +37,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 「问题账号」页：只列需要人工处理的账号。
+ * 「账号状态」页：所有账号的异常状态在一个地方看。
  *
- * 判定口径统一走 [isProblemAccount]（凭据失效 / 风控中 / 凭据已过期且无法续期）。
- * 这些账号在其它所有页面都不显示，只有这里能看到并处理。
+ * 状态来源有 5 处（账号字段、熔断器、最近错误、签到、额度），由
+ * [com.ribbon.gateway.store.AccountStatusKind] 合并成一个主状态。
+ * 需人工处理的（凭据失效 / 已过期）排前面，自动恢复的（风控 / 熔断 / 冷却）排后面。
+ * 每张卡可以「恢复」（清标记 + 清熔断）、「对话测试」、「删除」。
  */
-class ProblemAccountsPage : WbPage {
+class AccountStatusPage : WbPage {
 
-    override val title: String = "问题账号"
+    override val title: String = "账号状态"
 
     private var visible by mutableStateOf(false)
 
@@ -72,10 +74,19 @@ class ProblemAccountsPage : WbPage {
             if (visible) accounts = store.snapshot()
         }
 
-        // 与其它页面同一入口：不各写一套判断。
+        // 熔断器状态与账号字段合并判定（AccountStatusKind），按「需人工优先」排序
         val problems = remember(accounts, now) {
-            accounts.filter { isProblemAccount(it, now) }
+            val breakers = com.ribbon.gateway.data.Breakers.default.snapshot()
+                .associate { it.first to (it.second to it.third) }
+            accounts.mapNotNull { acc ->
+                val (st, remain) = breakers[acc.provider + "/" + acc.uid]
+                    ?: (com.ribbon.gateway.data.BreakerState.CLOSED to 0L)
+                val status = com.ribbon.gateway.store.AccountStatusKind.of(acc, now, st, remain)
+                if (com.ribbon.gateway.store.AccountStatusKind.shouldList(status)) acc to status else null
+            }
+            .sortedBy { com.ribbon.gateway.store.AccountStatusKind.order(it.second) }
         }
+        val manual = problems.count { it.second.needsManual }
 
         // 对话测试结果：key = provider/uid。
         var testing by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
@@ -108,9 +119,9 @@ class ProblemAccountsPage : WbPage {
                         Spacer(Modifier.height(WbTheme.dimens.xxs))
                         ChText(
                             text = if (problems.isEmpty()) {
-                                "凭据失效、风控中、凭据已过期且无法续期的账号会出现在这里"
+                                "所有账号状态正常"
                             } else {
-                                problems.size.toString() + " 个账号需要人工处理"
+                                manual.toString() + " 个需要处理 · " + (problems.size - manual) + " 个将自动恢复"
                             },
                             style = WbTheme.type.caption,
                             color = WbTheme.colors.textTertiary,
@@ -123,19 +134,20 @@ class ProblemAccountsPage : WbPage {
                 if (problems.isEmpty()) {
                     item(key = "empty") {
                         EmptyBlock(
-                            text = "没有问题账号\n\n" +
-                                "冷却、限流、无额度属于暂时状态，不会被移到这里",
+                            text = "所有账号状态正常\n\n" +
+                                "凭据失效、风控、熔断、冷却中的账号会出现在这里",
                         )
                     }
                 } else {
                     items(
                         count = problems.size,
-                        key = { problems[it].provider + "/" + problems[it].uid },
+                        key = { problems[it].first.provider + "/" + problems[it].first.uid },
                     ) { index ->
-                        val acc = problems[index]
+                        val (acc, kind) = problems[index]
                         val key = acc.provider + "/" + acc.uid
-                        ProblemAccountCard(
+                        AccountStatusCard(
                             acc = acc,
+                            status = kind,
                             now = now,
                             busy = testing[key] == true,
                             outcome = results[key],
@@ -156,6 +168,11 @@ class ProblemAccountsPage : WbPage {
                                     testing = testing - key
                                 }
                                 }
+                            },
+                            onRecover = {
+                                store.unblockOne(acc)
+                                com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
+                                accounts = store.snapshot()
                             },
                             onDelete = { pendingDelete = acc },
                         )
@@ -184,20 +201,32 @@ class ProblemAccountsPage : WbPage {
     }
 }
 
+/** 主状态的标签文案。 */
+private fun kindLabel(kind: com.ribbon.gateway.store.AccountStatusKind.Kind): String = when (kind) {
+    com.ribbon.gateway.store.AccountStatusKind.Kind.DEAD -> "凭据失效"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.RISK -> "风控中"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.EXPIRED -> "已过期"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.BREAKING -> "熔断中"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.DISABLED -> "已停用"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.COOLING -> "冷却中"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.FINE -> "正常"
+}
+
 /** 一次对话测试的结论：文案 + 颜色。 */
 private data class TestOutcome(val text: String, val tone: ChTone)
 
 @Composable
-private fun ProblemAccountCard(
+private fun AccountStatusCard(
     acc: Account,
+    status: com.ribbon.gateway.store.AccountStatusKind.Status,
     now: Long,
     busy: Boolean,
     outcome: TestOutcome?,
     onTest: () -> Unit,
+    onRecover: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val status = statusOf(acc, now)
-    val reason = failureReason(acc, now)
+    val reason = status.detail
     val lastError = chBriefErr(acc.lastErrorMsg)
     val channelName = ChannelRegistry.labelOf(acc.provider).ifEmpty { acc.provider }
 
@@ -217,12 +246,21 @@ private fun ProblemAccountCard(
                     maxLines = 1,
                 )
             }
-            ChBadge(text = status.text, tone = status.tone)
+            ChBadge(
+                text = kindLabel(status.kind),
+                tone = when (status.kind) {
+                    com.ribbon.gateway.store.AccountStatusKind.Kind.DEAD,
+                    com.ribbon.gateway.store.AccountStatusKind.Kind.EXPIRED -> ChTone.BAD
+                    com.ribbon.gateway.store.AccountStatusKind.Kind.RISK -> ChTone.BAD
+                    com.ribbon.gateway.store.AccountStatusKind.Kind.BREAKING -> ChTone.WARN
+                    else -> ChTone.WARN
+                },
+            )
         }
 
         Spacer(Modifier.height(WbTheme.dimens.xs))
         ChText(
-            text = "原因：" + reason.ifEmpty { status.text },
+            text = reason,
             style = WbTheme.type.micro,
             color = WbTheme.colors.textSecondary,
             maxLines = 3,
@@ -261,6 +299,8 @@ private fun ProblemAccountCard(
                 bold = true,
                 onClick = onTest,
             )
+            Spacer(Modifier.width(WbTheme.dimens.xs))
+            ChTextButton(text = "恢复", tone = ChTone.OK, onClick = onRecover)
             Spacer(Modifier.width(WbTheme.dimens.xs))
             ChTextButton(text = "删除", tone = ChTone.BAD, onClick = onDelete)
             Spacer(Modifier.weight(1f))

@@ -40,7 +40,7 @@ import com.ribbon.gateway.ui.core.WbTheme
 import com.ribbon.gateway.ui.core.WbAppRoot
 import com.ribbon.gateway.ui.core.WbTabItem
 import com.ribbon.gateway.ui.screen.channels.ChannelsPage
-import com.ribbon.gateway.ui.screen.channels.ProblemAccountsPage
+import com.ribbon.gateway.ui.screen.channels.AccountStatusPage
 import com.ribbon.gateway.ui.screen.console.ConsolePage
 import com.ribbon.gateway.ui.screen.console.ModelsPage
 import com.ribbon.gateway.ui.screen.logs.LogsPage
@@ -93,7 +93,7 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.List, "模型", ModelsPage()),
                         WbTabItem(Icons.Filled.Info, "日志", LogsPage()),
                         WbTabItem(Icons.Filled.Settings, "设置", MorePage()),
-                        WbTabItem(Icons.Filled.Warning, "问题账号", ProblemAccountsPage()),
+                        WbTabItem(Icons.Filled.Warning, "账号状态", AccountStatusPage()),
                     )
                 }
                 // 开屏（星尘汇聚）盖在主界面之上：只播一次，退场后移除

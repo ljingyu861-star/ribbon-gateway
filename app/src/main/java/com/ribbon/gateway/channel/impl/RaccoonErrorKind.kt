@@ -23,6 +23,17 @@ internal object RaccoonErrorKind {
      * HTTP 400 → ParamError，而 `route()` 见到 ParamError 直接 break 不换号——
      * 用户挂 100 多个号，一个号没额度就把整个请求打断了。
      */
+    /**
+     * 响应体是否有明确的风控语义。只有业务码 200109 或带 risk / block / 风控 / 封禁
+     * 这类词才算；空体和通用拒绝不算。
+     */
+    fun looksLikeRiskControl(text: String): Boolean {
+        val t = text.lowercase()
+        if (t.isBlank()) return false
+        if ("200109" in t) return true
+        return listOf("risk", "block", "风控", "封禁", "ban").any { it in t }
+    }
+
     fun classify(httpCode: Int, text: String): ErrorKind {
         val o = runCatching { JSONObject(text) }.getOrNull()
         val biz = when (val c = o?.opt("code")) {
@@ -40,7 +51,11 @@ internal object RaccoonErrorKind {
             // 200109 风控封禁（非官方客户端/异常调用），不是普通限流
             biz == 200109 -> ErrorKind.PolicyBlocked
             httpCode == 401 -> ErrorKind.AuthInvalid
-            httpCode == 403 -> ErrorKind.PolicyBlocked
+            // 裸 403（空体 / 无业务码）是接入层限流，不是风控——小浣熊的限流有时候
+            // 回 403 空体，一律判风控会把限流的号标成「风控中」进问题账号页。
+            // 只有响应体里带明确风控语义时才算 PolicyBlocked。
+            httpCode == 403 -> if (looksLikeRiskControl(text)) ErrorKind.PolicyBlocked
+            else ErrorKind.RateLimited
             httpCode == 429 -> ErrorKind.RateLimited
             else -> ErrorClassifier.classify(httpCode, text)
         }

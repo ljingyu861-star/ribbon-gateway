@@ -1,0 +1,81 @@
+package com.ribbon.gateway.store
+
+import com.ribbon.gateway.data.BreakerState
+import com.ribbon.gateway.data.DayKey
+
+/**
+ * 账号状态页的「一个账号现在怎么了」的判定（纯逻辑，可单独检查）。
+ *
+ * 状态来源有 5 处：Account 字段、熔断器、各类操作的最近错误、签到、额度。
+ * 原来的问题账号页只看 Account 的 3 个字段，熔断中的账号在设置页另一处看。
+ * 这里把它们合成一个判定：每个账号给出一个**主状态**（最严重的那个）+ 是否需要人工处理。
+ */
+object AccountStatusKind {
+
+    /** 主状态，按严重度从高到低排。 */
+    enum class Kind {
+        /** 凭据失效，需重新登录。 */
+        DEAD,
+
+        /** 风控中，到时间自动解除。 */
+        RISK,
+
+        /** 凭据已过期且无法续期，需重新登录。 */
+        EXPIRED,
+
+        /** 熔断中（连续失败太多），到时间自动试探恢复。 */
+        BREAKING,
+
+        /** 账号被用户停用。 */
+        DISABLED,
+
+        /** 限流/额度用尽的冷却中，到时间自动恢复。 */
+        COOLING,
+
+        /** 没有任何异常。 */
+        FINE,
+    }
+
+    /** 一个账号的状态结论。 */
+    data class Status(val kind: Kind, val detail: String, val needsManual: Boolean)
+
+    /**
+     * @param breaker 该账号熔断器的状态；null = 没有熔断器（从未用过）
+     * @param breakerRemainMs 熔断剩余毫秒
+     */
+    fun of(
+        acc: Account,
+        now: Long,
+        breaker: BreakerState?,
+        breakerRemainMs: Long = 0L,
+    ): Status = when {
+        isCredentialDead(acc, now) -> Status(Kind.DEAD, acc.lastErrorMsg.ifEmpty { "凭据失效" }, true)
+        acc.riskActive(now) -> Status(Kind.RISK, "风控中，" + remain(now, acc.riskClearAtMs()), false)
+        isCredentialExpired(acc, now) -> Status(Kind.EXPIRED, "凭据已过期且无法续期", true)
+        breaker == BreakerState.OPEN -> Status(
+            Kind.BREAKING,
+            if (breakerRemainMs > 0) "熔断中，" + remain(now, now + breakerRemainMs) else "熔断中，等待试探",
+            false,
+        )
+        breaker == BreakerState.HALF_OPEN -> Status(Kind.BREAKING, "半开试探中", false)
+        !acc.enabled -> Status(Kind.DISABLED, "已停用", false)
+        now < acc.rateLimitedUntilMs -> Status(Kind.COOLING, "冷却中，" + remain(now, acc.rateLimitedUntilMs), false)
+        acc.credits == 0.0 -> Status(Kind.COOLING, "无额度", false)
+        else -> Status(Kind.FINE, "", false)
+    }
+
+    /** 页面上要不要列出这个账号：有异常的才列，正常的和停用的不列。 */
+    fun shouldList(status: Status): Boolean =
+        status.kind != Kind.FINE && status.kind != Kind.DISABLED
+
+    /** 排序：需要人工处理的排前面，其次按严重度。 */
+    fun order(status: Status): Int =
+        (if (status.needsManual) 0 else 100) + status.kind.ordinal
+
+    private fun remain(now: Long, until: Long): String {
+        val ms = until - now
+        if (ms <= 0) return "即将解除"
+        val s = ms / 1000
+        return if (s < 60) s.toString() + " 秒后解除" else (s / 60).toString() + " 分钟后解除"
+    }
+}

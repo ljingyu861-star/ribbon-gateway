@@ -66,7 +66,13 @@ fun WbStatusDot(
 
 @Composable
 /** 动态状态标志；[label] 为空时用状态自带的文案。 */
-fun WbRefreshBadge(state: WbRefreshState, label: String? = null, modifier: Modifier = Modifier) {
+fun WbRefreshBadge(
+    state: WbRefreshState,
+    label: String? = null,
+    modifier: Modifier = Modifier,
+    // 账号卡上它紧挨着「正常」徽标，圆点与徽标语义重复且视觉突兀，可以关掉
+    showDot: Boolean = true,
+) {
     val colors = WbTheme.colors
     val tone = when (state) {
         WbRefreshState.Success -> WbBadgeTone.Ok
@@ -86,7 +92,7 @@ fun WbRefreshBadge(state: WbRefreshState, label: String? = null, modifier: Modif
                 strokeWidth = 1.5.dp,
                 color = colors.accent,
             )
-        } else {
+        } else if (showDot) {
             WbStatusDot(toneColor(tone))
         }
         WbBadge(text = label ?: state.label, tone = tone)

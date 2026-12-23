@@ -47,10 +47,6 @@ internal fun ResiliencePage(onBack: () -> Unit) {
     val accountCapMs = remember(refresh) { StrategyPrefs.accountCooldownCapMs }
     val modelCooldownMs = remember(refresh) { StrategyPrefs.modelCooldownMs }
     val modelCapMs = remember(refresh) { StrategyPrefs.modelCooldownCapMs }
-    val tripped = remember(refresh) {
-        Breakers.default.snapshot().filter { it.second != BreakerState.CLOSED }
-    }
-    val inFlight = remember(refresh) { Gate.gate.inFlightGlobal() }
 
     val reserveMaxSec = if (requestTimeoutMs > 0L) {
         (requestTimeoutMs / 2000L).toInt().coerceIn(1, 60)
@@ -189,11 +185,6 @@ internal fun ResiliencePage(onBack: () -> Unit) {
             )
         }
 
-        StMetricRow(
-            "当前在途" to inFlight.toString() + " 个",
-            "全局上限" to StFormat.countOrUnlimited(maxGlobal),
-        )
-
         if (requestTimeoutMs > 0L && queueTimeoutMs > 0L) {
             val effectiveQueue = (requestTimeoutMs - queueReserveMs).coerceAtLeast(0L)
             if (queueTimeoutMs > effectiveQueue) {
@@ -267,46 +258,6 @@ internal fun ResiliencePage(onBack: () -> Unit) {
             )
         }
 
-        if (tripped.isNotEmpty()) {
-            StSection(title = "当前熔断中") {
-                tripped.forEachIndexed { index, (key, st, remainMs) ->
-                    if (index > 0) StRowGap()
-                    // key = provider/uid：渠道名 + 账号短标识
-                    val provider = key.substringBefore('/')
-                    val uid = key.substringAfter('/', "")
-                    val chName = com.ribbon.gateway.channel.ChannelRegistry.labelOf(provider)
-                    val label = if (uid.isEmpty()) chName
-                    else chName + " / " + if (uid.length <= 10) uid else "…" + uid.takeLast(8)
-                    StRow(
-                        title = label,
-                        hint = "账号级熔断",
-                        value = when (st) {
-                            BreakerState.OPEN ->
-                                if (remainMs > 0) "熔断中，剩余 " + (remainMs / 1000L) + " 秒"
-                                else "冷却已到，等待试探"
-                            BreakerState.HALF_OPEN -> "半开试探中"
-                            BreakerState.CLOSED -> "正常"
-                        },
-                    )
-                }
-            }
-            Spacer(Modifier.height(StSpace.sm))
-            StButton(text = "全部重置熔断", danger = true, onClick = {
-                dialog = StDialogSpec.confirm(
-                    title = "全部重置熔断",
-                    message = "把当前 " + tripped.size + " 个熔断器全部恢复成正常？\n\n" +
-                        "被熔断的账号会立刻重新接收请求。若上游其实还没恢复，" +
-                        "它们会很快再次被熔断。",
-                    confirmText = "重置",
-                    danger = true,
-                ) {
-                    Breakers.default.resetAll()
-                    GatewayService.log("用户手动重置了全部熔断器")
-                    version++
-                    stToast(context, "已重置 " + tripped.size + " 个熔断器")
-                }
-            })
-        }
 
         StSection(title = "账号冷却") {
             StNumRow(
