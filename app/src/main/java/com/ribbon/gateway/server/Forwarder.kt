@@ -338,6 +338,31 @@ class Forwarder {
                     idleMs, (idleMs / 2L).coerceAtLeast(1_000L),
                     java.util.concurrent.TimeUnit.MILLISECONDS,
                 )
+                // 给客户端的心跳：上游思考期给客户端的是空白，客户端/代理的空闲超时
+                // 会先断开（表现为「思考中突然中断」）。上游静默满 15 秒就写一行 SSE 注释。
+                // 与读上游并行：读线程阻塞在 read 上时也要能按时写心跳。
+                val lastClientWrite = java.util.concurrent.atomic.AtomicLong(TimeSource.millis())
+                val heartbeatStop = java.util.concurrent.atomic.AtomicBoolean(false)
+                val heartbeatThread = Thread({
+                    while (!heartbeatStop.get()) {
+                        runCatching { Thread.sleep(5_000) }
+                        if (heartbeatStop.get()) break
+                        val now = TimeSource.millis()
+                        if (!StreamHeartbeat.shouldSend(headWritten, lastActivity.get(), lastClientWrite.get(), now)) continue
+                        try {
+                            synchronized(out) {
+                                out.write(": keep-alive\n\n".toByteArray(Charsets.US_ASCII))
+                                out.flush()
+                            }
+                            lastClientWrite.set(TimeSource.millis())
+                        } catch (io: java.io.IOException) {
+                            // 客户端已断开：关上游流让读循环退出，由它按「客户端断开」收口
+                            RLog.w("Forwarder", "写心跳失败，客户端已断开")
+                            runCatching { result.stream.close() }
+                            break
+                        }
+                    }
+                }, "stream-heartbeat").apply { isDaemon = true; start() }
                 try {
                     val eventSequence = sequence {
                         if (firstEvent != null) yield(firstEvent)
@@ -349,12 +374,15 @@ class Forwarder {
                             doneSeen = true
                             // 写 [DONE] 时客户端可能已断开：归 clientGone，不能记成「转发中断」
                             try {
-                                if (!headWritten) {
-                                    out.write(head)
-                                    headWritten = true
+                                synchronized(out) {
+                                    if (!headWritten) {
+                                        out.write(head)
+                                        headWritten = true
+                                    }
+                                    out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                                    out.flush()
                                 }
-                                out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
-                                out.flush()
+                                lastClientWrite.set(TimeSource.millis())
                             } catch (io: java.io.IOException) {
                                 RLog.w("Forwarder", "客户端断开，[DONE] 未写出")
                                 clientGone = true
@@ -383,13 +411,16 @@ class Forwarder {
                             }
                             // 写客户端与读上游分开捕获：写失败 = 客户端断开（中止）
                             try {
-                                if (!headWritten) {
-                                    out.write(head)
+                                synchronized(out) {
+                                    if (!headWritten) {
+                                        out.write(head)
+                                        out.flush()
+                                        headWritten = true
+                                    }
+                                    out.write(toSseFrame(event.data))
                                     out.flush()
-                                    headWritten = true
                                 }
-                                out.write(toSseFrame(event.data))
-                                out.flush()
+                                lastClientWrite.set(TimeSource.millis())
                             } catch (io: java.io.IOException) {
                                 RLog.w("Forwarder", "客户端断开，停止转发")
                                 clientGone = true
@@ -403,6 +434,8 @@ class Forwarder {
                     RLog.e("Forwarder", "流式转发中断", e)
                     interrupted = true
                 } finally {
+                    heartbeatStop.set(true)
+                    heartbeatThread.interrupt()
                     idleWatchdog?.cancel(false)
                     runCatching { result.stream.close() }
                 }
