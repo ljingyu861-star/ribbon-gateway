@@ -183,7 +183,9 @@ class Forwarder {
         if (result == null) {
             return ForwardOutcome(
                 false, 504,
-                reason = "上游响应头超时（${headerMs / 1000} 秒无数据）",
+                // 剩余预算很少时「0 秒无数据」会让人以为网关没等，把原因说清楚
+                reason = if (headerMs < 5_000L) "单请求总时限将尽，上游未在剩余 ${headerMs / 1000.0} 秒内响应"
+                else "上游响应头超时（${headerMs / 1000} 秒无数据）",
                 upstreamSilent = true)
         }
         // 登记上游流：落败的那一路要靠它被真正取消（关流解除阻塞读）。
