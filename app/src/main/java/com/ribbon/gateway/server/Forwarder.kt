@@ -462,6 +462,23 @@ class Forwarder {
                     truncatedReason = "上游流截断（未收到 [DONE]）"
                     RLog.w("Forwarder", truncatedReason)
                 }
+                // 流没有正常结束（截断或中断）：关连接前给客户端写一个错误帧，
+                // 否则客户端收到的正文是半截的、却无从知道是被截断了。不加 [DONE]。
+                val abnormalEnd = truncatedReason.isNotEmpty() || interrupted
+                if (abnormalEnd && StreamTruncation.shouldWriteErrorFrame(headWritten, doneSeen, clientGone)) {
+                    val reason = when {
+                        truncatedReason.isNotEmpty() -> truncatedReason
+                        else -> "上游流中断"
+                    }
+                    try {
+                        synchronized(out) {
+                            out.write(StreamTruncation.errorFrame(reason).toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                    } catch (io: java.io.IOException) {
+                        RLog.w("Forwarder", "写截断错误帧失败，客户端已断开")
+                    }
+                }
                 // 中途错误但后续有正常内容并正常结束：视为恢复，不写账号健康
                 if (doneSeen && contentAfterError) {
                     failKind = null
