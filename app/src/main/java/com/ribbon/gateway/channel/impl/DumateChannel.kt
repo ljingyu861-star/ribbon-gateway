@@ -187,10 +187,6 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         return out.joinToString("; ")
     }
 
-    /** 最近一次换 token 失败的原因。成功时为空串。 */
-    @Volatile
-
-
     /** Cookie 换 Bearer：GET /api/dumate/app/token/get。 */
     private fun fetchToken(account: Account): DumateToken {
         // 登录探测用的临时账号不往错误面板写，避免留下假账号条目
@@ -233,6 +229,22 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             RLog.e("Dumate", "取 token 异常", e)
             transient("取 token 异常：" + (e.message ?: e.javaClass.simpleName))
         }
+    }
+
+    private fun isoEpochMs(raw: String): Long {
+        val t = raw.trim()
+        if (t.isEmpty()) return 0L
+        runCatching {
+            return java.time.OffsetDateTime.parse(t).toInstant().toEpochMilli()
+        }
+        runCatching {
+            return java.time.Instant.parse(t).toEpochMilli()
+        }
+        runCatching {
+            return java.time.LocalDateTime.parse(t.substringBefore('.').removeSuffix("Z"))
+                .toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        }
+        return 0L
     }
 
     /** 每账号换票互斥锁：同号并发请求只换一次票。 */
