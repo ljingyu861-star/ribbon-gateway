@@ -1157,7 +1157,9 @@ class GatewayServer(
                 lastErrorMsg = "",
             )
         } ?: return false
-        if (caps.refresh?.oneShot == true) pool.save()
+        // 一次性票渠道：新票落盘前进程被杀就丢了
+        val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(account.provider)
+        if (ch != null && ch.refreshPolicy().oneShot) pool.save()
         return true
     }
 

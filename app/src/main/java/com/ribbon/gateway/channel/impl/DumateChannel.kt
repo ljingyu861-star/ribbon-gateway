@@ -667,9 +667,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             }
             val beforePoints = numOf(before, "totalPoints")
 
-            when (webPost(account, WEB + EP_CHECKIN_CLAIM, checkinBody(), ChannelErrors.CHECKIN)) {
+            when (val w = webPost(account, WEB + EP_CHECKIN_CLAIM, checkinBody(), ChannelErrors.CHECKIN)) {
                 is DumateWeb.Ok -> Unit
-                is DumateWeb.Failed -> return@withContext CheckinResult.Failed(it.error)
+                is DumateWeb.Failed -> return@withContext CheckinResult.Failed(w.error)
             }
 
             val after = when (val w = webGet(account, WEB + EP_CHECKIN_INFO, ChannelErrors.CHECKIN)) {
@@ -737,7 +737,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 accessToken = "",
                 refreshToken = clean,
             )
-            val got = fetchToken(probe) ?: return@withContext null
+            val got = fetchToken(probe) as? DumateToken.Ok ?: return@withContext null
             // cookie 里自带展示名（实测 bce-login-display-name=A201172350），
             // 优先用它；没有再退到调用方给的昵称，最后才是哈希指纹。
             val displayName = cookieValueOf(clean, "bce-login-display-name")
