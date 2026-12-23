@@ -235,6 +235,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         }
     }
 
+    /** 每账号换票互斥锁：同号并发请求只换一次票。 */
+    private val tokenLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
     /** 取可用的 Bearer：缓存未过期用缓存；换新票后原子写回账号池。 */
     private fun ensureToken(account: Account, force: Boolean): DumateToken {
         val skew = 5 * 60_000L
@@ -746,9 +749,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 provider = id,
                 nickname = nickname.ifEmpty { displayName }
                     .ifEmpty { "搭子 " + sha256Prefix(clean).take(6) },
-                accessToken = got.first,
+                accessToken = got.token,
                 refreshToken = clean,
-                expiresAtMs = got.second,
+                expiresAtMs = got.expiresAtMs,
                 issuedAtMs = TimeSource.millis(),
                 extra = JSONObject()
                     .put("login_via", "cookie")
