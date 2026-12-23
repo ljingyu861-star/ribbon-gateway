@@ -278,12 +278,15 @@ fun GlassBottomBar(
         val density = LocalDensity.current
         val tabWidthPx = with(density) { tabWidth.toPx() }
         // 切页后让当前 tab 滚进可视区：目标 = 当前 tab 中心 − 底栏内宽的一半
-        androidx.compose.runtime.LaunchedEffect(selectedIndex, tabWidthPx) {
-            if (tabWidthPx <= 0f) return@LaunchedEffect
+        // maxValue 必须进 key：首次组合时内容还没测量，maxValue = 0，
+        // coerceIn(0, 0) 会把目标夹成 0（底栏不动，停在「设置」）。
+        // maxValue 就绪后 key 变化，这里重跑才滚得动。
+        androidx.compose.runtime.LaunchedEffect(selectedIndex, tabWidthPx, scroll.maxValue) {
+            if (tabWidthPx <= 0f || scroll.maxValue <= 0) return@LaunchedEffect
             val inner = with(density) { (maxWidth - BarInnerPad * 2).toPx() }
             val target = (selectedIndex * tabWidthPx + tabWidthPx / 2 - inner / 2)
                 .roundToInt().coerceIn(0, scroll.maxValue)
-            scroll.animateScrollTo(target)
+            if (target != scroll.value) scroll.animateScrollTo(target)
         }
         val dockWidthPx = with(density) { (maxWidth - BarInnerPad * 2).toPx() }
         val blurPx = with(density) { 8.dp.toPx() }
