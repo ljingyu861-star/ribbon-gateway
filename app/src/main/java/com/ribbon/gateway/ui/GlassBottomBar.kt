@@ -8,6 +8,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.input.pointer.pointerInput
@@ -27,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
@@ -220,16 +223,14 @@ fun GlassBottomBar(
     accent: Color,
     inactiveTint: Color,
     modifier: Modifier = Modifier,
-    /**
-     * 底栏窗口从第几个 tab 开始显示。底栏固定 5 个槽位，页面多于 5 个时，
-     * 滑到后面的页面窗口跟着往后挪，最后一个页面靠滑动到达。
-     */
-    windowStart: Int = 0,
 ) {
-    // 只显示窗口内的 tab；selectedIndex / pageOffset 都换算成窗口内的下标
-    val winItems = items.drop(windowStart).take(com.ribbon.gateway.ui.BottomBarWindow.SLOTS)
-    val winSelected = selectedIndex - windowStart
-    val winOffset = { pageOffset() - windowStart }
+    // 底栏整体可横向拖动（像渠道栏）：tab 总宽超出底栏时，后面的靠拖动露出。
+    // 滑块与按压定位都用「页面下标 × 单 tab 宽 − 滚动偏移」，不再做窗口裁剪。
+    val winItems = items
+    val winSelected = selectedIndex
+    val winOffset = { pageOffset() }
+    val scroll = rememberScrollState()
+    val density = LocalDensity.current
     val glassColor = remember(isDark) {
         if (isDark) Color(0xFF121212).copy(alpha = 0.42f)
         else Color(0xFFE9E9ED).copy(alpha = 0.55f)
@@ -247,6 +248,7 @@ fun GlassBottomBar(
     val barShape = remember { Capsule(RoundedCornerStyle.Continuous) }
     val indicatorShape = remember { Capsule(RoundedCornerStyle.Continuous) }
     val n = winItems.size.coerceAtLeast(1)
+    // 每个 tab 的宽度按「底栏能放下 5 个」算：tab 多于 5 个时总宽超出底栏，靠拖动露出
 
     val pressedIdx = remember { mutableStateOf<Int?>(null) }
     val pressing = remember { mutableStateOf(false) }
@@ -272,9 +274,17 @@ fun GlassBottomBar(
     )
 
     BoxWithConstraints(modifier.fillMaxWidth().height(BarHeight)) {
-        val tabWidth = (maxWidth - BarInnerPad * 2) / n
+        val tabWidth = (maxWidth - BarInnerPad * 2) / com.ribbon.gateway.ui.BottomBarWindow.SLOTS
         val density = LocalDensity.current
         val tabWidthPx = with(density) { tabWidth.toPx() }
+        // 切页后让当前 tab 滚进可视区：目标 = 当前 tab 中心 − 底栏内宽的一半
+        androidx.compose.runtime.LaunchedEffect(selectedIndex, tabWidthPx) {
+            if (tabWidthPx <= 0f) return@LaunchedEffect
+            val inner = with(density) { (maxWidth - BarInnerPad * 2).toPx() }
+            val target = (selectedIndex * tabWidthPx + tabWidthPx / 2 - inner / 2)
+                .roundToInt().coerceIn(0, scroll.maxValue)
+            scroll.animateScrollTo(target)
+        }
         val dockWidthPx = with(density) { (maxWidth - BarInnerPad * 2).toPx() }
         val blurPx = with(density) { 8.dp.toPx() }
         val lensHeightPx = with(density) { 18.dp.toPx() }
@@ -295,7 +305,7 @@ fun GlassBottomBar(
                 motor.arriveSpeedPx = LensArriveSpeed.toPx()
             }
             motor.dockWidthPx = dockWidthPx
-            motor.settle((winOffset() + 0.5f) * tabWidthPx)
+            motor.settle((winOffset() + 0.5f) * tabWidthPx - scroll.value)
 
             launch {
                 snapshotFlow {
@@ -401,12 +411,14 @@ fun GlassBottomBar(
             Row(
                 Modifier
                     .fillMaxSize()
+                    .horizontalScroll(scroll, enabled = true)
                     .pointerInput(n, tabWidthPx) {
                         awaitEachGesture {
                             var dragging = false
                             try {
                                 val down = awaitFirstDown(requireUnconsumed = false)
-                                down.consume()
+                                // 不 consume down：底栏拖动交给 horizontalScroll（像渠道栏），
+                                // 点击仍由各 tab 的 selectable 处理
 
                                 fun idxAt(x: Float): Int =
                                     if (tabWidthPx <= 0f) 0 else (x / tabWidthPx).toInt().coerceIn(0, n - 1)
@@ -415,7 +427,7 @@ fun GlassBottomBar(
                                     else x.coerceIn(tabWidthPx * 0.5f, tabWidthPx * (n - 0.5f))
 
                                 val slop = with(density) { LensDragSlop.toPx() }
-                                var targetIdx = idxAt(down.position.x)
+                                var targetIdx = idxAt(down.position.x + scroll.value)
 
                                 motor.tapTravel = false
                                 motor.lowerOnArrival = false
@@ -434,8 +446,8 @@ fun GlassBottomBar(
                                         if (dx < slop || dx <= dy) continue
                                         dragging = true
                                     }
-                                    dragPos.value = centerAt(change.position.x)
-                                    val i = idxAt(change.position.x)
+                                    dragPos.value = centerAt(change.position.x + scroll.value)
+                                    val i = idxAt(change.position.x + scroll.value)
                                     if (i != targetIdx) {
                                         targetIdx = i
                                         pressedIdx.value = i
@@ -444,12 +456,9 @@ fun GlassBottomBar(
                                 // 点击已由各个 tab 的 selectable onClick 触发，这里只处理拖动。
                                 // 拖到最右槽位且后面还有页面：切到下一页（底栏窗口会跟着后移），
                                 // 这样第 6 个页面不用去页面上滑，直接在底栏上拖就能到。
-                                if (dragging) {
-                                    onTap(com.ribbon.gateway.ui.BottomBarWindow.dropTarget(
-                                        slot = targetIdx,
-                                        pageCount = items.size, windowStart = windowStart,
-                                    ))
-                                }
+                                // 点击已由各 tab 的 selectable 处理；底栏拖动交给 horizontalScroll，
+                                // 这里不再做「拖到哪切到哪」
+
                             } finally {
                                 pressing.value = false
                                 dragPos.value = null
@@ -475,11 +484,11 @@ fun GlassBottomBar(
                     )
                     Column(
                         Modifier
-                            .weight(1f)
+                            .width(tabWidth)
                             .fillMaxHeight()
                             .selectable(
                                 selected = winSelected == i,
-                                onClick = { onTap(i + windowStart) },
+                                onClick = { onTap(i) },
                                 role = androidx.compose.ui.semantics.Role.Tab,
                             ),
                         horizontalAlignment = Alignment.CenterHorizontally,

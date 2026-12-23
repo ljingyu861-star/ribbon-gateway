@@ -196,10 +196,6 @@ private fun WbAppScaffold(
                 isDark = colors.isDark,
                 accent = colors.accent,
                 inactiveTint = colors.textTertiary,
-                // 底栏固定 5 槽；页面多于 5 个时窗口随当前页后移，最后一页靠滑动到达
-                windowStart = com.ribbon.gateway.ui.BottomBarWindow.startOf(
-                    pagerState.currentPage, tabs.size,
-                ),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = dimens.navFloatInset)
