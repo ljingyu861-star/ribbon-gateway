@@ -796,13 +796,11 @@ class AccountStore(
                 if (ch == null ||
                     !com.ribbon.gateway.channel.capabilitiesOf(ch).supportsCheckin
                 ) return@filter false
-                if (skipCheckedInToday) {
-                    val ci = acc.checkinInfo
-                    // stale = 上次结果未确认，不能当已签跳过，否则漏号
-                    if (ci != null && ci.todayCheckedIn && !ci.stale &&
-                        com.ribbon.gateway.data.DayKey.of(ci.atMs) == today
-                    ) return@filter false
-                }
+                // 自动签到（skipCheckedInToday）：今天已签 / 已确认未开通 / 已失败过的都跳过，
+                // 明天重新尝试。原来只跳过「已签」，未开通和失败的账号一天被重查 96 轮。
+                if (skipCheckedInToday &&
+                    AutoCheckinSkip.shouldSkipAuto(acc.checkinInfo, today)
+                ) return@filter false
                 true
             }
         val claimed = java.util.concurrent.atomic.AtomicInteger(0)

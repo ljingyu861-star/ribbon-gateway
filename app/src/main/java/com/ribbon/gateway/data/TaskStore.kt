@@ -113,7 +113,7 @@ object TaskStore {
                 records[key] = result
                 changed = true
             }
-            if (changed) persistLocked()
+            if (changed) schedulePersistLocked()
         }
     }
 
@@ -159,6 +159,25 @@ object TaskStore {
             if (!backedUp) writeBlocked = true
             RLog.e("TaskStore", "任务结果读取失败，损坏内容留档=$backedUp: ${it.message}")
         }
+    }
+
+    /**
+     * 去抖落盘：批量期间每个账号两次状态变更（running + 终态），1200 账号 ≈ 2400 次
+     * 全量序列化 + 整文件重写；apply() 在页面 onStop 时还会同步等待。合并 500ms 内的
+     * 多次写入。进程被杀时窗口内的最后几个状态丢失，重启标 interrupted，可接受。
+     */
+    private val persistTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "taskstore-persist").apply { isDaemon = true }
+    }
+    @Volatile private var persistPending: java.util.concurrent.ScheduledFuture<*>? = null
+
+    /** 调用方已持锁。 */
+    private fun schedulePersistLocked() {
+        persistPending?.cancel(false)
+        persistPending = persistTimer.schedule(
+            { synchronized(lock) { persistLocked() } },
+            500, java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
     }
 
     private fun persistLocked() {
