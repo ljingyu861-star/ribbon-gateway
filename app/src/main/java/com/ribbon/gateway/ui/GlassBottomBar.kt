@@ -446,7 +446,7 @@ fun GlassBottomBar(
                                 // 这样第 6 个页面不用去页面上滑，直接在底栏上拖就能到。
                                 if (dragging) {
                                     onTap(com.ribbon.gateway.ui.BottomBarWindow.dropTarget(
-                                        slot = targetIdx, currentPage = selectedIndex,
+                                        slot = targetIdx,
                                         pageCount = items.size, windowStart = windowStart,
                                     ))
                                 }

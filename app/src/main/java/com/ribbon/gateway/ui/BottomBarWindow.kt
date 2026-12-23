@@ -26,12 +26,14 @@ object BottomBarWindow {
 
     /**
      * 底栏拖动松手时该切到哪一页。
-     * 拖到最右槽位且后面还有页面 → 切到当前页的下一页（窗口跟着后移，第 6 页不用去页面上滑）；
-     * 否则切到槽位对应的页面。
+     *
+     * 拖到最右槽位且后面还有页面 → 切到**窗口外的下一页**（窗口跟着后移，那个页面的
+     * tab 就显示出来了）。注意不是「当前页的下一页」：从第 1 页拖到最右应该到第 6 页，
+     * 不是第 2 页。
      */
-    fun dropTarget(slot: Int, currentPage: Int, pageCount: Int, windowStart: Int): Int {
+    fun dropTarget(slot: Int, pageCount: Int, windowStart: Int): Int {
         if (slot == SLOTS - 1 && hasMore(pageCount, windowStart)) {
-            return (currentPage + 1).coerceAtMost(pageCount - 1)
+            return (windowStart + SLOTS).coerceAtMost(pageCount - 1)
         }
         return (slot + windowStart).coerceIn(0, pageCount - 1)
     }
