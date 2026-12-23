@@ -51,6 +51,8 @@ class RibbonApp : Application() {
         // 鉴权与网络参数从偏好注入：key 每次鉴权读最新值；端口/绑定地址重启网关时读最新值
         gateway = com.ribbon.gateway.server.GatewayServer(
             pool, router, forwarder, runtime,
+            // 对话路径 401 续期走 AccountStore.renewOne(force=true)，与手动/自动续期同一把锁
+            renew = { acc -> com.ribbon.gateway.store.AccountStore.get(this).renewOne(acc, force = true) },
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },
             bindAddress = {
                 if (com.ribbon.gateway.data.NetworkPrefs.allowLan(this)) "0.0.0.0" else "127.0.0.1"

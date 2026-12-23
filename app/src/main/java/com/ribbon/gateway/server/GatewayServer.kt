@@ -26,6 +26,11 @@ class GatewayServer(
     private val port: () -> Int = { 8790 },
     /** 绑定地址供应器，每次 start 读最新值。 */
     private val bindAddress: () -> String = { "127.0.0.1" },
+    /**
+     * 账号续期入口（对话路径 401 时用）。由 RibbonApp 绑定到 AccountStore.renewOne(force=true)，
+     * 与手动/自动续期走同一把账号锁、同一段写回逻辑。默认 null = 不续期。
+     */
+    private val renew: (suspend (Account) -> Account?)? = null,
     /** API Key 供应器，每次鉴权读最新值。空串 = 不鉴权。 */
     private val apiKey: () -> String = { "" },
     /** 模型可见性供应器：/v1/models 只输出用户未关闭的模型。默认全可见。 */
@@ -1133,14 +1138,11 @@ class GatewayServer(
 
     /** 401 后当场续期一次；续期成功返回 true，账号已恢复、不再标凭据失效。 */
     private fun renewAfterAuthInvalid(account: Account): Boolean {
-        val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(account.provider)
-            as? com.ribbon.gateway.channel.CredentialChannel ?: return false
-        val caps = com.ribbon.gateway.channel.capabilitiesOf(ch)
-        if (!caps.supportsRefresh) return false
+        val renew = renew ?: return false
         val latest = pool.get(account.provider, account.uid) ?: return false
-        if (latest.refreshToken.isEmpty()) return false
+        // 走 AccountStore.renewOne：同号续期锁、锁内重读池、NonCancellable 写回都在那里
         val renewed = runCatching {
-            kotlinx.coroutines.runBlocking { ch.refresh(latest) }
+            kotlinx.coroutines.runBlocking { renew(latest) }
         }.getOrNull() ?: return false
         pool.update(account.provider, account.uid) { cur ->
             cur.copy(
@@ -1177,6 +1179,18 @@ class GatewayServer(
     ) {
         // 401 先当场续期一次：续期成功说明只是票据过期，不标凭据失效
         if (kind == ErrorKind.AuthInvalid && renewAfterAuthInvalid(account)) return
+        // 401 写回前校验快照：这个请求用旧 token 发出，期间若已被别的路径续期换新，
+        // 这个 401 反映的是旧 token 的失效、已经处理过了，不能再把账号标死
+        if (kind == ErrorKind.AuthInvalid) {
+            val cur = pool.get(account.provider, account.uid)
+            if (!com.ribbon.gateway.store.CredentialSnapshot.isStillCurrent(
+                    snapshotTok = account.accessToken, snapshotExp = account.expiresAtMs,
+                    currentTok = cur?.accessToken, currentExp = cur?.expiresAtMs,
+            )) {
+                RLog.w("GatewayServer", "401 写回跳过：${account.uid.take(8)} 的凭据已被续期换新")
+                return
+            }
+        }
         val now = com.ribbon.gateway.core.TimeSource.millis()
         val prefs = com.ribbon.gateway.data.StrategyPrefs
         // 上游给了重置时间就按它冷却（不超过本地上限），没给用本地默认

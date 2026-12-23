@@ -137,7 +137,9 @@ class AccountStore(
             // 凭据失效的判定与对话路径同一套规则（CreditsHealth）：
             // 401 能续期就先续期（走 renewOne，与手动/自动续期同一个实现），续期成功不标；
             // 不能续期或续期失败才标失效。403 等一律不标。
-            when (val d = CreditsHealth.decide(result, canRenew = renewEligible(acc))) {
+            // 用池内最新状态判 canRenew：传入的 acc 是快照，期间用户可能已解除失效
+            val accNow = pool.get(acc.provider, acc.uid) ?: acc
+            when (val d = CreditsHealth.decide(result, canRenew = renewEligible(accNow))) {
                 CreditsHealth.Decision.None -> Unit
                 CreditsHealth.Decision.TryRenew -> {
                     val renewed = runCatching { renewOne(acc) }.getOrNull()
@@ -378,36 +380,44 @@ class AccountStore(
     private fun renewTargets(provider: String): List<Account> =
         pool.byProvider(provider).filter { renewEligible(it) }
 
-    /** 每账号续期互斥锁：手动批量与自动调度同号不并发换票。 */
-    private val renewLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
-
     /**
      * 单账号续期（手动与自动的唯一实现）：成功写回池子并返回；
      * 失败抛 [com.ribbon.gateway.channel.RefreshFailure] 供调用方定重试策略。
      * 成功与失败都落续期日志（AutoTaskPrefs.recordRenew）。
      */
-    suspend fun renewOne(acc: Account): Account? {
-        val lock = renewLocks.computeIfAbsent(acc.provider + "/" + acc.uid) {
-            kotlinx.coroutines.sync.Mutex()
-        }
+    /**
+     * 单账号续期（手动、自动调度、对话路径 401 的唯一实现）。
+     *
+     * @param force 跳过「凭据已失效就不续期」的检查。对话路径遇到 401 时传 true：
+     *   账号可能刚被并发请求标成 authInvalid，但 refresh_token 其实还能换新票。
+     *   返回 null 的情况：账号已移除、渠道不支持续期、没有可用凭据、**上游表示不需要续期**。
+     */
+    suspend fun renewOne(acc: Account, force: Boolean = false): Account? {
+        val lock = RenewLocks.of(acc.provider, acc.uid)
         lock.lock()
         try {
             // 等锁期间可能已有另一轮换票；以池内最新账号为准
             val latest = pool.get(acc.provider, acc.uid) ?: return null
-            return renewOneLocked(latest)
+            return renewOneLocked(latest, force)
         } finally {
             lock.unlock()
         }
     }
 
     /** 续期本体；调用方已持有该账号互斥锁。 */
-    private suspend fun renewOneLocked(acc: Account): Account? {
-        if (!renewEligible(acc)) return null
+    private suspend fun renewOneLocked(acc: Account, force: Boolean = false): Account? {
+        if (!renewEligible(acc)) {
+            // force：跳过「已标失效」检查，但停用的账号仍然不续
+            val forced = force && acc.enabled &&
+                (acc.refreshToken.isNotEmpty() || acc.accessToken.isNotEmpty()) && supportsRefresh(acc)
+            if (!forced) return null
+        }
         val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
             as? com.ribbon.gateway.channel.CredentialChannel ?: return null
         val renewed = try {
-            ch.refresh(acc)
-        } catch (e: Exception) {
+            // 一次性票在上游已消费、本地还没写回时被取消会丢票；这段不可取消
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { ch.refresh(acc) }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             // 一次性票渠道仅 TokenExpired 才标死；Other（含 5xx）票未必已消费，交调度器重试
             if (ch.refreshPolicy().oneShot &&
                 e is com.ribbon.gateway.channel.RefreshFailure.TokenExpired
@@ -429,12 +439,8 @@ class AccountStore(
             throw e
         }
         if (renewed == null) {
-            com.ribbon.gateway.channel.ChannelErrors.reportFor(
-                acc.provider, acc.uid,
-                com.ribbon.gateway.channel.ChannelErrors.REFRESH,
-                "续期未成功",
-            )
-            logRenew(acc, ok = false, reason = "上游未返回新凭据")
+            // 渠道返回 null = 不需要续期（不是失败）：不记错误、不写续期日志，
+            // 否则「只有 access_token 没 refresh_token」的账号会被调度器无限重试并刷爆日志
             return null
         }
         com.ribbon.gateway.channel.ChannelErrors.clearFor(
