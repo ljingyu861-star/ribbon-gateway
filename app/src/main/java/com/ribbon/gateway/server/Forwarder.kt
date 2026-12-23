@@ -158,9 +158,6 @@ class Forwarder {
      * [headerTimeoutMs] 只限制「拿到响应头」这一段；传 0 时沿用 [firstFrameTimeoutMs]。
      * 非流式请求用它给响应头阶段单独设上限，响应体读取仍走 [firstFrameTimeoutMs]，
      * 这样单次尝试的上游无响应能被快速判死并换号，长响应体却不会被误杀。
-     *
-     * [onUpstreamStream] 在拿到上游响应流的那一刻回调，调用方据此登记流，
-     * 以便对冲仲裁出结果后**真正取消**落败路（关流解除阻塞读）。默认空实现。
      */
     suspend fun forward(
         channel: ChatChannel,
@@ -169,7 +166,6 @@ class Forwarder {
         out: BufferedOutputStream,
         firstFrameTimeoutMs: Long = 0L,
         headerTimeoutMs: Long = 0L,
-        onUpstreamStream: (java.io.InputStream) -> Unit = {},
     ): ForwardOutcome {
         val wantStream = body.optBoolean("stream", false)
         val startedAt = TimeSource.millis()
@@ -192,7 +188,6 @@ class Forwarder {
         }
         // 登记上游流：落败的那一路要靠它被真正取消（关流解除阻塞读）。
         // 登记必须在任何读取之前——对冲仲裁可能在响应头刚到时就已判出胜负。
-        (result as? ChatResult.Streaming)?.let { runCatching { onUpstreamStream(it.stream) } }
         // 非流式读取受外层总时限控制：Job 结束时关闭上游流，读完后解绑
         val nonStreamBinding = (result as? ChatResult.Streaming)
             ?.takeIf { !wantStream }

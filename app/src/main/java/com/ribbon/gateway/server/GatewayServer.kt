@@ -41,8 +41,6 @@ class GatewayServer(
         /** 默认请求超时（毫秒）。 */
         const val DEFAULT_REQUEST_TIMEOUT_MS = 120_000L
 
-        /** 对冲路被取消后，等它自己收口（释放闸门槽 / 串行锁 / 在途记录）的上限。 */
-        private const val HEDGE_JOIN_MS = 5_000L
 
         /** 串行发车锁，按渠道+模型分桶，只对 serializeUpstream 渠道生效。 */
         private val serialLocks =
@@ -418,221 +416,11 @@ class GatewayServer(
                     if (idx > 0) ordered.add(0, ordered.removeAt(idx))
                 }
                 // 主路与对冲路共用一本候选账本：同一个号不会被两路同时取走
-                val ledger = CandidateLedger(ordered.map { it.provider + "/" + it.uid })
                 var candidateCursor = 0
+                // 还没试过的候选（provider/uid）。主路单线程串行，普通集合足够。
+                val untried = ordered.map { it.provider + "/" + it.uid }.toMutableSet()
                 var stickyChanged = false
                 var stickyExpectedOnRollback = prevSticky
-
-                // ── 对冲选号：从没试过的候选里挑一个，只做「不发请求」的本地过滤 ──
-                // 这里**不**认领：闸门/熔断没放行时对冲发不出去，认领了就会把这个号
-                // 从主路的故障转移候选里白白扣掉（实测踩过：闸门占不到槽 → 主路
-                // 换号时已无候选可试）。认领放到对冲线程真正发请求之前。
-                fun pickHedgeAccount(): Account? {
-                    val untried = ledger.untried().toSet()
-                    for (cand in ordered) {
-                        val key = cand.provider + "/" + cand.uid
-                        if (key !in untried) continue
-                        if (!cand.isAvailable) continue
-                        if (cand.modelCooling(router.modelFor(cand, resolution))) continue
-                        return cand
-                    }
-                    return null
-                }
-
-                // ── 对冲路：一条完整的「占槽 → 发请求 → 记账 → 释放」独立腿 ──
-                // 资源全部在本线程内获取并在本线程 finally 里恰好释放一次；
-                // 被取消时（主路先到）由这里的 finally 兜底，不依赖请求线程收尾。
-                fun runHedgeLeg(
-                    hedgeAccount: Account,
-                    legOut: BufferedOutputStream,
-                    coordinator: HedgeCoordinator,
-                    outcomeRef: java.util.concurrent.atomic.AtomicReference<Forwarder.ForwardOutcome?>,
-                    accountRef: java.util.concurrent.atomic.AtomicReference<Account?>,
-                    attemptNo: Int,
-                ) {
-                    val breaker = com.ribbon.gateway.data.Breakers.default
-                        .breakerFor(hedgeAccount.provider, hedgeAccount.uid)
-                    val breakerOk = breaker.allowRequest()
-                    var probeSettled = false
-                    fun settleProbe() {
-                        if (!probeSettled) {
-                            probeSettled = true
-                            runCatching { breaker.releaseProbe() }
-                        }
-                    }
-                    val gate = com.ribbon.gateway.data.Gate.gate
-                    val gateKey = com.ribbon.gateway.data.Gate.key(
-                        hedgeAccount.provider, hedgeAccount.uid)
-                    // 占不到槽位就不对冲：绝不把 maxPerAccount / maxGlobal 打爆
-                    val gateOk = gate.tryAcquire(gateKey)
-                    val channel = com.ribbon.gateway.channel.ChannelRegistry
-                        .byId(hedgeAccount.provider) as? com.ribbon.gateway.channel.ChatChannel
-                    val hedgeModel = router.modelFor(hedgeAccount, resolution)
-                    var serialLock: java.util.concurrent.locks.ReentrantLock? = null
-                    if (channel != null && channel.serializeUpstream && breakerOk && gateOk) {
-                        val l = serializeLockOf(hedgeAccount.provider, hedgeModel)
-                        if (l.tryLock()) serialLock = l
-                    }
-                    val permit = HedgePolicy.Permit(
-                        gateAcquired = gateOk,
-                        breakerAllows = breakerOk,
-                        modelCooling = hedgeAccount.modelCooling(hedgeModel),
-                        serializeLockFree = channel == null || !channel.serializeUpstream ||
-                            serialLock != null,
-                        accountAvailable = hedgeAccount.isAvailable,
-                    )
-                    if (channel == null || !HedgePolicy.allowedToSend(permit)) {
-                        // 任何一关没过：把已经拿到的东西原样还回去，不发对冲
-                        serialLock?.unlock()
-                        if (gateOk) gate.release(gateKey)
-                        settleProbe()
-                        return
-                    }
-                    // 真正要发对冲了才认领这个号：闸门/熔断/冷却没放行时不能扣掉主路的候选
-                    if (!ledger.claim(hedgeAccount.provider + "/" + hedgeAccount.uid)) {
-                        serialLock?.unlock()
-                        if (gateOk) gate.release(gateKey)
-                        settleProbe()
-                        return
-                    }
-                    val flightId = runtime.beginInFlight(
-                        providerId = hedgeAccount.provider,
-                        model = hedgeModel,
-                        accountUid = hedgeAccount.uid,
-                        streaming = streaming,
-                        requestedModel = modelRaw,
-                        groupId = resolution.group?.id.orEmpty(),
-                        candidateKeys = ordered.map { it.provider + "/" + it.uid },
-                    )
-                    var flightEnded = false
-                    fun endFlight(outcome: InFlightOutcome, reason: String) {
-                        if (!flightEnded) {
-                            flightEnded = true
-                            runtime.endInFlight(flightId, outcome, reason)
-                        }
-                    }
-                    try {
-                        runtime.updateInFlightPhase(flightId, InFlightPhase.REQUESTING)
-                        accountRef.set(hedgeAccount)
-                        val legJob = kotlinx.coroutines.Job()
-                        coordinator.registerHedgeCancel { legJob.cancel() }
-                        val started = com.ribbon.gateway.core.TimeSource.millis()
-                        val firstMs = attemptFirstFrameMs(started)
-                        // 两路共用一个 JSONObject 会互相改写（渠道会 applyDefaults），各自拷一份
-                        val bodyCopy = JSONObject(json.toString()).put("model", hedgeModel)
-                        val r = try {
-                            runBlocking(legJob) {
-                                forwarder.forward(
-                                    channel, hedgeAccount, bodyCopy, legOut,
-                                    firstFrameTimeoutMs = if (streaming) firstMs else 0L,
-                                    headerTimeoutMs = firstMs,
-                                    onUpstreamStream = { s -> coordinator.registerHedgeStream(s) },
-                                )
-                            }
-                        } catch (c: kotlinx.coroutines.CancellationException) {
-                            // 主路先到，对冲路被取消：本地中止，不是上游故障
-                            Forwarder.ForwardOutcome(
-                                false, 504, reason = "对冲路已取消（主路先到）", aborted = true)
-                        }
-                        outcomeRef.set(r)
-                        val lost = coordinator.primaryWon()
-                        val kind = r.errorKind
-                        if (!lost) {
-                            if (r.ok) {
-                                router.reportResult(hedgeAccount, true)
-                                probeSettled = true
-                                clearAccountError(hedgeAccount)
-                                runtime.hitAccount(hedgeAccount.uid, hedgeAccount.provider)
-                            } else if (!r.aborted && kind != null &&
-                                kind != ErrorKind.ParamError && kind != ErrorKind.ModelGone &&
-                                kind != ErrorKind.Unknown && kind != ErrorKind.Queued
-                            ) {
-                                router.reportResult(hedgeAccount, false)
-                                probeSettled = true
-                            }
-                            if (!r.ok && !r.aborted && kind != null) {
-                                writeBackHealth(hedgeAccount, kind, r.reason, hedgeModel,
-                                    r.retryAfterSec)
-                            }
-                        }
-                        val elapsed = com.ribbon.gateway.core.TimeSource.millis() - started
-                        endFlight(
-                            when {
-                                r.ok -> InFlightOutcome.SUCCEEDED
-                                r.aborted || lost -> InFlightOutcome.INCOMPLETE
-                                r.committed && r.errorKind != null -> InFlightOutcome.FAILED
-                                r.committed -> InFlightOutcome.INCOMPLETE
-                                else -> InFlightOutcome.FAILED
-                            },
-                            r.reason,
-                        )
-                        runtime.recordRequest(
-                            RequestRecord(
-                                provider = hedgeAccount.provider,
-                                model = hedgeModel,
-                                ok = r.ok,
-                                promptTokens = r.promptTokens,
-                                completionTokens = r.completionTokens,
-                                cachedTokens = r.cachedTokens,
-                                totalTokens = r.totalTokens,
-                                elapsedMs = elapsed,
-                                atMs = started,
-                                error = if (r.ok) "" else r.reason,
-                                accountKey = hedgeAccount.provider + "/" + hedgeAccount.uid,
-                                groupName = resolution.group?.name.orEmpty(),
-                                detail = if (lost) "对冲落败（主路先到）" else r.reason,
-                                account = hedgeAccount.nickname.ifEmpty { hedgeAccount.uid },
-                                attempts = attemptNo,
-                                streaming = streaming,
-                                aborted = lost || r.aborted,
-                                rateLimited = r.errorKind == ErrorKind.RateLimited ||
-                                    r.errorKind == ErrorKind.ModelRateLimited,
-                                localIncomplete = !r.ok && !r.aborted && !lost &&
-                                    r.errorKind == null &&
-                                    (r.committed || r.httpCode == 504),
-                            )
-                        )
-                        com.ribbon.gateway.data.DailyLogStore.record(
-                            provider = hedgeAccount.provider,
-                            model = hedgeModel,
-                            ok = r.ok,
-                            elapsedMs = elapsed,
-                            reason = if (lost) "对冲落败（主路先到）" else r.reason,
-                            errorKind = r.errorKind?.name ?: "",
-                            tokens = r.totalTokens,
-                            cachedTokens = r.cachedTokens,
-                            counted = !lost && !r.aborted &&
-                                r.errorKind != ErrorKind.RateLimited &&
-                                r.errorKind != ErrorKind.ModelRateLimited && !(
-                                !r.ok && r.errorKind == null &&
-                                    (r.committed || r.httpCode == 504)),
-                            warn = lost || r.aborted ||
-                                r.errorKind == ErrorKind.RateLimited ||
-                                r.errorKind == ErrorKind.ModelRateLimited ||
-                                (!r.ok && r.errorKind == null &&
-                                    (r.committed || r.httpCode == 504)),
-                        )
-                        runtime.addLog(
-                            (if (r.ok) "OK" else if (lost) "HEDGE-LOST" else "FAIL") + " " +
-                                hedgeAccount.provider + "/" + hedgeModel +
-                                " uid=" + hedgeAccount.uid.take(8) +
-                                " " + elapsed + "ms 对冲" +
-                                if (r.reason.isEmpty()) "" else " " + r.reason
-                        )
-                        if (!lost && !r.ok && !r.aborted && r.reason.isNotEmpty()) {
-                            com.ribbon.gateway.channel.ChannelErrors.reportFor(
-                                hedgeAccount.provider, hedgeAccount.uid,
-                                com.ribbon.gateway.channel.ChannelErrors.CHAT,
-                                r.reason,
-                            )
-                        }
-                    } finally {
-                        endFlight(InFlightOutcome.INCOMPLETE, "对冲路收口")
-                        settleProbe()
-                        gate.release(gateKey)
-                        serialLock?.unlock()
-                    }
-                }
 
                 while (attempts < attemptLimit) {
                     if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) {
@@ -645,10 +433,6 @@ class GatewayServer(
                     while (candidateCursor < ordered.size) {
                         val next = ordered[candidateCursor++]
                         val nextKey = next.provider + "/" + next.uid
-                        // 账本与对冲路共用：对冲路已取走的号不再重复尝试。
-                        // 注意「是否已试过」仍按原来的语义——pick 拒绝（冷却/熔断）的号不算试过，
-                        // 睡醒后还能再选，所以认领放在 pick 成功之后。
-                        if (nextKey !in ledger.untried()) continue
                         val picked = router.pick(
                             candidates = listOf(next),
                             sessionKey = pickSession,
@@ -658,14 +442,14 @@ class GatewayServer(
                             requestedModel = resolution.model,
                         )
                         stickyExpectedOnRollback = router.stickyOf(pickSession)
-                        // 认领失败 = 对冲路刚把这个号取走：让给对冲路，换下一个候选
-                        if (picked != null && ledger.claim(nextKey)) {
+                        if (picked != null) {
+                            untried.remove(nextKey)
                             pickedAccount = picked
                             break
                         }
                     }
                     if (pickedAccount == null) {
-                        if (!ledger.hasUntried()) break
+                        if (untried.isEmpty()) break
                         // 睡到最近冷却/熔断到期再选；无事件且永久不可用才收口
                         val now = com.ribbon.gateway.core.TimeSource.millis()
                         val readyIn = router.nextReadyDelayMs(
@@ -746,7 +530,7 @@ class GatewayServer(
                     if (!acquired) {
                         // alt 按在途负载升序，先试最空闲的号
                         val altCandidates = ordered.filter {
-                            (it.provider + "/" + it.uid) in ledger.untried()
+                            (it.provider + "/" + it.uid) in untried
                         }.sortedBy { gate.inFlightOf(com.ribbon.gateway.data.Gate.key(it.provider, it.uid)) }
                         for (alt in altCandidates) {
                             if (!alt.isAvailable) continue
@@ -758,7 +542,7 @@ class GatewayServer(
                             if (!breaker.allowRequest()) continue
                             val altKey = com.ribbon.gateway.data.Gate.key(alt.provider, alt.uid)
                             val altGateOk = gate.tryAcquire(altKey)
-                            if (altGateOk && ledger.claim(alt.provider + "/" + alt.uid)) {
+                            if (altGateOk && untried.remove(alt.provider + "/" + alt.uid)) {
                                 // 原 picked 号的试探请求未发出，释放其半开槽
                                 com.ribbon.gateway.data.Breakers.default
                                     .breakerFor(account.provider, account.uid).releaseProbe()
@@ -959,125 +743,32 @@ class GatewayServer(
                         // 单次尝试的上游首帧上限 = min(剩余总时限, 单次上限)：
                         // 一个静默的号最多耗掉一个单次上限，剩下的预算留给后面的号。
                         val attemptFirstMs = attemptFirstFrameMs(startedAt)
-                        // ── 对冲：主路首帧超过触发延迟还没回，就并发再发一个号 ──
-                        // 对冲路不占 maxAttempts（attempts 不变），同样要过闸门 / 熔断 / 冷却；
-                        // 谁先写出首帧谁占住客户端响应流，另一路被真正取消。
-                        val hedgeDelayMs = HedgePolicy.effectiveDelayMs(
-                            com.ribbon.gateway.data.StrategyPrefs.hedgeDelayMs, attemptFirstMs)
-                        val coordinator = if (hedgeDelayMs > 0L && ledger.hasUntried())
-                            HedgeCoordinator(out, hedgeDelayMs) else null
-                        val primaryOut = coordinator?.primaryOutput() ?: out
-                        val hedgeOutcomeRef =
-                            java.util.concurrent.atomic.AtomicReference<Forwarder.ForwardOutcome?>(null)
-                        val hedgeAccountRef =
-                            java.util.concurrent.atomic.AtomicReference<Account?>(null)
-                        val primaryJob = kotlinx.coroutines.Job()
-                        val attemptNo = attempts
-                        // 对冲路是否胜出 / 它的最终结果（主路落败时由它收口）
-                        var hedgeWon = false
-                        var hedgeFinal: Forwarder.ForwardOutcome? = null
-                        if (coordinator != null) {
-                            coordinator.registerPrimaryCancel { primaryJob.cancel() }
-                            coordinator.start {
-                                val trig = HedgePolicy.Trigger(
-                                    delayMs = hedgeDelayMs,
-                                    elapsedMs =
-                                        com.ribbon.gateway.core.TimeSource.millis() - startedAt,
-                                    firstFrameClaimed = coordinator.arbiter.claimed,
-                                    primarySettled = false,
-                                    alreadyLaunched = coordinator.hedgeLaunched(),
-                                    hasCandidate = ledger.hasUntried(),
-                                    clientGone = socket.isClosed || socket.isInputShutdown ||
-                                        socket.isOutputShutdown,
-                                )
-                                if (!HedgePolicy.shouldConsider(trig)) return@start false
-                                val cand = pickHedgeAccount() ?: return@start false
-                                coordinator.launchHedgeIfActive { legOut ->
-                                    runHedgeLeg(cand, legOut, coordinator, hedgeOutcomeRef,
-                                        hedgeAccountRef, attemptNo)
+                        val outcome = if (streaming) {
+                            runBlocking {
+                                forwarder.forward(channel, account, json, out,
+                                    firstFrameTimeoutMs = attemptFirstMs)
+                            }
+                        } else if (budgetMs > 0L) {
+                            val left = (deadlineAt - startedAt).coerceAtLeast(1L)
+                            val r = runBlocking {
+                                kotlinx.coroutines.withTimeoutOrNull(left) {
+                                    forwarder.forward(channel, account, json, out,
+                                        headerTimeoutMs = attemptFirstMs)
                                 }
                             }
-                        }
-                        val outcome = try {
-                            if (streaming) {
-                                runBlocking(primaryJob) {
-                                    forwarder.forward(channel, account, json, primaryOut,
-                                        firstFrameTimeoutMs = attemptFirstMs,
-                                        onUpstreamStream = { s ->
-                                            coordinator?.registerPrimaryStream(s)
-                                        })
-                                }
-                            } else if (budgetMs > 0L) {
-                                val left = (deadlineAt - startedAt).coerceAtLeast(1L)
-                                val r = runBlocking(primaryJob) {
-                                    kotlinx.coroutines.withTimeoutOrNull(left) {
-                                        forwarder.forward(channel, account, json, primaryOut,
-                                            headerTimeoutMs = attemptFirstMs,
-                                            onUpstreamStream = { s ->
-                                                coordinator?.registerPrimaryStream(s)
-                                            })
-                                    }
-                                }
-                                r ?: Forwarder.ForwardOutcome(
-                                    false, 504,
-                                    reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
-                            } else {
-                                runBlocking(primaryJob) {
-                                    forwarder.forward(channel, account, json, primaryOut,
-                                        headerTimeoutMs = attemptFirstMs,
-                                        onUpstreamStream = { s ->
-                                            coordinator?.registerPrimaryStream(s)
-                                        })
-                                }
-                            }
-                        } catch (lost: HedgeLostException) {
-                            // 对冲路先写出首帧：主路落败，客户端已由对冲路应答
-                            Forwarder.ForwardOutcome(
-                                false, 200, reason = "对冲落败（对冲路先到）", aborted = true)
-                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                            Forwarder.ForwardOutcome(
-                                false, 504, reason = "主路已取消（对冲路先到）", aborted = true)
-                        }
-                        // 主路收尾：定时器作废；对冲路按主路结果决定「等它」还是「取消它」
-                        if (coordinator != null) {
-                            coordinator.markPrimarySettled()
-                            if (coordinator.hedgeLaunched()) {
-                                if (outcome.ok || outcome.committed) {
-                                    // 主路已应答：对冲路必须真正取消，不留连接与闸门槽
-                                    coordinator.cancelHedge()
-                                    coordinator.joinHedge(HEDGE_JOIN_MS)
-                                } else if (!coordinator.joinHedge(
-                                        if (budgetMs > 0L)
-                                            (deadlineAt -
-                                                com.ribbon.gateway.core.TimeSource.millis())
-                                                .coerceAtLeast(0L)
-                                        else attemptFirstFrameCapMs)) {
-                                    // 对冲路没在预算内收口：强制取消，资源由它自己的 finally 释放
-                                    coordinator.cancelHedge()
-                                    coordinator.joinHedge(HEDGE_JOIN_MS)
-                                }
-                                hedgeWon =
-                                    coordinator.arbiter.owner() == HedgeCoordinator.HEDGE
-                                val ho = hedgeOutcomeRef.get()
-                                if (hedgeWon) {
-                                    // 对冲路胜出：它已经写了客户端，主路只能收口（记账后 break）
-                                    val ha = hedgeAccountRef.get()
-                                    if (ho != null && ho.ok && ha != null) {
-                                        router.writeSticky(pickSession,
-                                            ha.provider + "/" + ha.uid)
-                                        stickyChanged = true
-                                    }
-                                    hedgeFinal = ho ?: Forwarder.ForwardOutcome(
-                                        false, 200, reason = "对冲路已应答", committed = true)
-                                }
+                            r ?: Forwarder.ForwardOutcome(
+                                false, 504,
+                                reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
+                        } else {
+                            runBlocking {
+                                forwarder.forward(channel, account, json, out,
+                                    headerTimeoutMs = attemptFirstMs)
                             }
                         }
                         val elapsed = com.ribbon.gateway.core.TimeSource.millis() - startedAt
                         endFlight(
                             when {
                                 outcome.ok -> InFlightOutcome.SUCCEEDED
-                                // 对冲路先到：主路是本地中止，不算上游故障
-                                hedgeWon -> InFlightOutcome.INCOMPLETE
                                 // 客户端断开与无分类中断都是本地未完成
                                 outcome.aborted -> InFlightOutcome.INCOMPLETE
                                 // 已写客户端且带错误分类：上游故障
@@ -1088,13 +779,11 @@ class GatewayServer(
                             },
                             outcome.reason,
                         )
-                        lastOutcome = if (hedgeWon) hedgeFinal!! else outcome
+                        lastOutcome = outcome
 
                         // 熔断与账号健康：本地失败（无 errorKind）、客户端中止与参数/模型类错误不计账号
                         val kind = outcome.errorKind
-                        if (hedgeWon) {
-                            // 对冲路先到：主路落败，不写账号健康、不推熔断（它不是上游故障）
-                        } else if (outcome.ok) {
+                        if (outcome.ok) {
                             router.reportResult(account, true)
                             probeSettled = true
                             clearAccountError(account)
@@ -1110,7 +799,7 @@ class GatewayServer(
                             router.reportResult(account, false)
                             probeSettled = true
                         }
-                        if (!hedgeWon && !outcome.ok && !outcome.aborted && kind != null) {
+                        if (!outcome.ok && !outcome.aborted && kind != null) {
                             writeBackHealth(account, kind, outcome.reason, model,
                                 outcome.retryAfterSec)
                         }
@@ -1185,7 +874,7 @@ class GatewayServer(
                         }
 
                         // 成功或响应头已写给客户端：不能再重试
-                        if (hedgeWon || outcome.ok || outcome.committed) break
+                        if (outcome.ok || outcome.committed) break
                         if (outcome.httpCode == 504) {
                             // 上游连响应头都没回（静默黑洞）：按账号故障记一次失败，
                             // 让熔断计数推进——否则这个号下一轮还会被选中，每次都白等

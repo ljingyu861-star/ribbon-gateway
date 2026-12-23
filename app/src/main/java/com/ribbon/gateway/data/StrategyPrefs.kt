@@ -31,7 +31,6 @@ object StrategyPrefs {
     private const val K_STREAM_IDLE_S = "stream_idle_s"
     private const val K_RETRY_WAIT_S = "retry_wait_s"
     private const val K_ATTEMPT_FIRST_FRAME_S = "attempt_first_frame_s"
-    private const val K_HEDGE_DELAY_MS = "hedge_delay_ms"
     private const val K_BATCH_GAP_DEFAULT_MS = "batch_gap_default_ms"
 
     @Volatile private var cached: SharedPreferences? = null
@@ -104,15 +103,6 @@ object StrategyPrefs {
     val retryWaitBudgetMs: Long
         get() = (sp(null)?.getLong(K_RETRY_WAIT_S, 5L) ?: 5L).coerceAtLeast(0L) * 1000
 
-    /**
-     * 对冲请求的触发延迟（毫秒）：主路发出后首帧这么久还没回，就并发再发一个号。
-     *
-     * 默认 5000ms（与 [com.ribbon.gateway.server.HedgePolicy.DEFAULT_DELAY_MS] 一致）。
-     * 0 = 关闭对冲，退回单路串行故障转移。实际生效值还会被
-     * [com.ribbon.gateway.server.HedgePolicy.effectiveDelayMs] 按单次首帧上限收窄——
-     * 触发太晚的话对冲路还没发出去主路就被判死了。
-     */
-    val hedgeDelayMs: Long get() = sp(null)?.getLong(K_HEDGE_DELAY_MS, 5_000L) ?: 5_000L
 
     // ── 批量任务节流（按渠道的最小请求间隔） ──────────────────────────
 
@@ -219,11 +209,6 @@ object StrategyPrefs {
 
     fun setRequestTimeoutSec(ctx: Context, seconds: Long) {
         sp(ctx)?.edit()?.putLong(K_REQUEST_TIMEOUT_S, seconds)?.apply()
-    }
-
-    /** 设置对冲触发延迟（毫秒）；0 = 关闭对冲。 */
-    fun setHedgeDelayMs(ctx: Context, ms: Long) {
-        sp(ctx)?.edit()?.putLong(K_HEDGE_DELAY_MS, ms.coerceAtLeast(0L))?.apply()
     }
 }
 

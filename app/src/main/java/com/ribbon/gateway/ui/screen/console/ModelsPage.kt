@@ -343,28 +343,20 @@ private suspend fun fetchModels(ctx: android.content.Context, store: AccountStor
         }.thenByDescending { it.credits })
     if (candidates.isEmpty()) return LoadResult.NoAccount
 
-    // 只用一个账号拉取渠道模型表：账号多时全并行会打出几十路请求拖死进程。
-    val probeSet = candidates.take(MODELS_FETCH_ACCOUNTS)
-    val results = coroutineScope {
-        probeSet.map { acc ->
-            async(Dispatchers.IO) {
-                var thrown: Throwable? = null
-                val got = runCatching { store.fetchAndCacheModels(acc) }
-                    .onFailure { thrown = it }
-                    .getOrDefault(emptyList())
-                val detail = thrown?.let { it.message ?: it.javaClass.simpleName }
-                    ?: if (got.isEmpty()) {
-                        ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS)
-                            ?: "上游返回空列表"
-                    } else null
-                if (detail != null &&
-                    ChannelErrors.lastFor(pid, acc.uid, ChannelErrors.MODELS) == null
-                ) {
-                    ChannelErrors.reportFor(pid, acc.uid, ChannelErrors.MODELS, detail)
-                }
-                AccountFetch(acc, got, detail)
-            }
-        }.awaitAll()
+    // 从最可能的账号开始依次试，最多 3 个：原来只问 1 个，它一失败（读超时/限流）
+    // 整个渠道的模型标签就空着，其余账号根本没被问过。
+    val attempts = com.ribbon.gateway.store.ModelProbePlan.probeInOrder(
+        candidates = candidates,
+        label = { it.nickname.ifEmpty { it.uid } },
+    ) { acc ->
+        store.fetchAndCacheModels(acc)
+    }
+    val results = attempts.map { a ->
+        // AccountFetch.error 只放原因本身；「谁：」由下面 failures 拼一次
+        a.error?.let {
+            ChannelErrors.reportFor(pid, a.candidate.uid, ChannelErrors.MODELS, it)
+        }
+        AccountFetch(a.candidate, a.models, a.error)
     }
     val failures = results.filterNot { it.succeeded }.map { result ->
         val who = result.account.nickname.ifEmpty { result.account.uid }
