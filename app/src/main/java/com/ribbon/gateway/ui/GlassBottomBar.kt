@@ -305,7 +305,7 @@ fun GlassBottomBar(
                 motor.arriveSpeedPx = LensArriveSpeed.toPx()
             }
             motor.dockWidthPx = dockWidthPx
-            motor.settle((winOffset() + 0.5f) * tabWidthPx - scroll.value)
+            motor.settle((winOffset() + 0.5f) * tabWidthPx)
 
             launch {
                 snapshotFlow {
@@ -372,7 +372,7 @@ fun GlassBottomBar(
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
-                    .offset { IntOffset(motor.lensLeft.roundToInt(), 0) }
+                    .offset { IntOffset((motor.lensLeft - scroll.value).roundToInt(), 0) }
                     .layout { measurable, _ ->
                         val w = (if (motor.lensWidth > 0f) motor.lensWidth else tabWidthPx).roundToInt().coerceAtLeast(1)
                         val h = (if (motor.lensHeight > 0f) motor.lensHeight else indicatorBasePx).roundToInt().coerceAtLeast(1)
