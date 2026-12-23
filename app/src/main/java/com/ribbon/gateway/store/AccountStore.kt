@@ -803,10 +803,17 @@ class AccountStore(
 
         // 单个账号的签到：请求节奏交给共用节流器，结果只做计数
         fun checkinOne(acc: Account) {
-            val result = kotlinx.coroutines.runBlocking {
-                com.ribbon.gateway.core.BatchThrottle.run(acc.provider) {
-                    checkinOneSuspend(acc, today)
+            // 闸门被上一个号的孤儿请求占用：这个号没发请求，记失败继续下一个，
+            // 不能让异常穿出去中断整个渠道的循环
+            val result = try {
+                kotlinx.coroutines.runBlocking {
+                    com.ribbon.gateway.core.BatchThrottle.run(acc.provider) {
+                        checkinOneSuspend(acc, today)
+                    }
                 }
+            } catch (e: com.ribbon.gateway.core.BatchThrottle.GateBusy) {
+                RLog.w("AutoCheckin", "${acc.provider} 闸门占用，跳过 ${acc.uid.take(8)}")
+                null
             }
             when (result) {
                 is CheckinResult.Claimed -> {

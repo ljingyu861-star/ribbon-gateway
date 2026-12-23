@@ -293,6 +293,9 @@ object TaskRunner {
                     TaskStatus.invalid to realMessage(e, "凭据已失效，请重新登录")
                 } catch (e: IOException) {
                     TaskStatus.failed to realMessage(e, "网络错误")
+                } catch (e: BatchThrottle.GateBusy) {
+                    // 上一个号的孤儿请求还占着闸门：这个号没发请求，不是它的失败
+                    TaskStatus.failed to "渠道闸门被上一个请求占用，本轮跳过"
                 } catch (e: Throwable) {
                     RLog.e("TaskRunner", "${run.provider}/${run.kind} 账号任务失败", e)
                     TaskStatus.failed to realMessage(e, e.javaClass.simpleName)
