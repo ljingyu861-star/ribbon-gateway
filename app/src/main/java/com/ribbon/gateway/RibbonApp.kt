@@ -58,15 +58,15 @@ class RibbonApp : Application() {
             debugApi = com.ribbon.gateway.server.DebugApi(
                 pool, router,
                 com.ribbon.gateway.server.DebugApi.Ops(
-                    unblock = { acc -> com.ribbon.gateway.store.AccountStore.get(this).unblockOne(acc) },
-                    renew = { acc, force -> com.ribbon.gateway.store.AccountStore.get(this).renewOne(acc, force) },
-                    refreshCredits = { acc -> com.ribbon.gateway.store.AccountStore.get(this).refreshCreditsSuspend(acc, silent = true) },
-                    setPriority = { acc, v -> com.ribbon.gateway.store.AccountStore.get(this).setPriority(acc.provider, acc.uid, v) },
+                    unblock = { acc: com.ribbon.gateway.store.Account -> com.ribbon.gateway.store.AccountStore.get(this).unblockOne(acc) },
+                    renew = { acc: com.ribbon.gateway.store.Account, force: Boolean -> com.ribbon.gateway.store.AccountStore.get(this).renewOne(acc, force) },
+                    refreshCredits = { acc: com.ribbon.gateway.store.Account -> com.ribbon.gateway.store.AccountStore.get(this).refreshCreditsSuspend(acc, silent = true) },
+                    setPriority = { acc: com.ribbon.gateway.store.Account, v: Int -> com.ribbon.gateway.store.AccountStore.get(this).setPriority(acc.provider, acc.uid, v) },
                     setEnabled = { acc: com.ribbon.gateway.store.Account, on: Boolean ->
                         com.ribbon.gateway.store.AccountStore.get(this)
                             .setOneEnabled(acc.provider, acc.uid, on)
                     },
-                    remove = { acc -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
+                    remove = { acc: com.ribbon.gateway.store.Account -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
                 ),
             ),
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },
