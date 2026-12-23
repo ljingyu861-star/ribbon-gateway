@@ -22,6 +22,8 @@ class GatewayServer(
     private val router: Router,
     private val forwarder: Forwarder,
     private val runtime: GatewayRuntime = GatewayRuntime(),
+    /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
+    private val modelGoneCache = ModelGoneCache(),
     /** 监听端口供应器，每次 start 读最新值（设置页改端口后重启即生效）。 */
     private val port: () -> Int = { 8790 },
     /** 绑定地址供应器，每次 start 读最新值。 */
@@ -357,6 +359,17 @@ class GatewayServer(
                         writeJson(out, 503, errorJson("no_available_account",
                             "渠道「${resolution.provider}」没有可用账号"))
                     }
+                    return
+                }
+
+                // 该模型在这个渠道最近被确认「上游不提供」（连续两个号都不可用）：
+                // 5 分钟内直接收口，不再白试号。上游恢复后最多 5 分钟自动放开。
+                if (resolution.group == null && resolution.provider != null &&
+                    modelGoneCache.isGone(resolution.provider, resolution.model, com.ribbon.gateway.core.TimeSource.millis())
+                ) {
+                    val label = com.ribbon.gateway.channel.ChannelRegistry.labelOf(resolution.provider)
+                    writeJson(out, 502, errorJson("model_unavailable",
+                        "模型「" + resolution.model + "」在 " + label + " 上游暂不可用，稍后再试"))
                     return
                 }
 
@@ -785,6 +798,10 @@ class GatewayServer(
                         val kind = outcome.errorKind
                         if (outcome.ok) {
                             router.reportResult(account, true)
+                            // 这个模型在这个渠道能用了：清掉「不可用」记录
+                            if (resolution.group == null && resolution.provider != null) {
+                                modelGoneCache.clear(resolution.provider, resolution.model)
+                            }
                             probeSettled = true
                             clearAccountError(account)
                             runtime.hitAccount(account.uid, account.provider)
@@ -902,7 +919,14 @@ class GatewayServer(
                         consecutiveParamErrors = 0
                         if (kind == ErrorKind.ModelGone) {
                             consecutiveModelGone++
-                            if (consecutiveModelGone >= 2) break
+                            if (consecutiveModelGone >= 2) {
+                                // 两个号都不可用 = 模型级的，记缓存，后续请求直接收口
+                                if (resolution.group == null && resolution.provider != null) {
+                                    modelGoneCache.markGone(
+                                        resolution.provider, resolution.model, com.ribbon.gateway.core.TimeSource.millis())
+                                }
+                                break
+                            }
                         } else {
                             consecutiveModelGone = 0
                         }
