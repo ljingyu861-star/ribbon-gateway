@@ -12,6 +12,7 @@ import com.ribbon.gateway.channel.CreditPackage
 import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
 import com.ribbon.gateway.channel.auth.DeviceCodeProtocol
@@ -736,7 +737,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      * 响应：`{"total_count":24,"base_resp":{"status_code":0},"details":[{...}]}`，
      * 金额字段是字符串。
      */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         try {
             val req = Request.Builder()
                 .url(BASE + EP_CREDITS)
@@ -747,13 +748,20 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             val text = resp.body?.string().orEmpty()
             val code = resp.code
             resp.close()
-            if (code !in 200..299) return@withContext null
-            val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
+            if (code !in 200..299) {
+                // 401/403 = 凭据失效，账号需要重新登录；其它状态码（5xx/429）不算
+                return@withContext if (code == 401 || code == 403) {
+                    CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                } else {
+                    CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                }
+            }
+            val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             // base_resp.status_code != 0 表示业务失败；没有 base_resp 时不拦
             val bizCode = root.optJSONObject("base_resp")?.optInt("status_code", 0)
-            if (bizCode != null && bizCode != 0) return@withContext null
+            if (bizCode != null && bizCode != 0) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             val data = root.optJSONObject("data") ?: root
-            val details = data.optJSONArray("details") ?: return@withContext null
+            val details = data.optJSONArray("details") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             val now = TimeSource.millis()
 
             var totalRemain = 0.0
@@ -775,15 +783,15 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     unit = "积分",
                 ))
             }
-            if (packages.isEmpty()) return@withContext null
-            Credits(
+            if (packages.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            CreditsResult.Ok(Credits(
                 total = Math.round(totalRemain * 100) / 100.0,
                 unit = "积分",
                 packages = packages,
-            )
+            ))
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("MiniMax", "查询积分失败", e)
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
     }
 

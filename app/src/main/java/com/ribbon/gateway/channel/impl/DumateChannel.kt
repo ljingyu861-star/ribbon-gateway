@@ -13,6 +13,7 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CredentialChannel
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
 import com.ribbon.gateway.channel.auth.CookieLoginChannel
@@ -637,9 +638,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** 额度：金额是字符串，剩余 = totalPoints - usedPoints。 */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val r = webGet(account, WEB + EP_CREDITS, ChannelErrors.CREDITS)
-            ?: return@withContext null
+            ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         val total = numOf(r, "totalPoints")
         val used = numOf(r, "usedPoints")
         val remain = when {
@@ -647,7 +648,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             total != null -> total
             else -> null
         }
-        if (remain == null) return@withContext null
+        if (remain == null) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
 
         val packages = mutableListOf<CreditPackage>()
         r.optJSONArray("incremental")?.let { arr ->
@@ -676,7 +677,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         if (packages.isEmpty()) {
             packages.add(CreditPackage("可用积分", remain, total ?: remain, used ?: 0.0, "积分"))
         }
-        Credits(total = remain, unit = "积分", packages = packages)
+        CreditsResult.Ok(Credits(total = remain, unit = "积分", packages = packages))
     }
 
     // ── 签到 ────────────────────────────────────────────────────────

@@ -10,6 +10,7 @@ import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.CheckinCapability
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.RefreshCapability
@@ -215,8 +216,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
      * ```
      * 注意业务码是**字符串** `"000000"`，不是数字。
      */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
-        if (account.accessToken.isEmpty()) return@withContext null
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
+        if (account.accessToken.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         try {
             val req = Request.Builder()
                 .url(BASE + EP_BALANCE)
@@ -227,34 +228,41 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             val text = resp.body?.string().orEmpty()
             val code = resp.code
             resp.close()
-            if (code !in 200..299) return@withContext null
+            if (code !in 200..299) {
+                // 401/403 = 凭据失效，账号需要重新登录；其它状态码（5xx/429）不算
+                return@withContext if (code == 401 || code == 403) {
+                    CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                } else {
+                    CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                }
+            }
 
-            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             // 业务码是字符串 "000000"，不是数字
-            if (o.optString("code") != OK_CODE) return@withContext null
-            val data = o.optJSONObject("data") ?: return@withContext null
+            if (o.optString("code") != OK_CODE) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            val data = o.optJSONObject("data") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
 
             // 三个余额字段全缺判失败，不落 0（0 的语义是已用光）
             if (!data.has("balance") && !data.has("dailyBalance") &&
                 !data.has("availableBalance")
             ) {
-                return@withContext null
+                return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             }
             val permanent = data.optDouble("balance", 0.0)
             val daily = data.optDouble("dailyBalance", 0.0)
             val available = data.optDouble("availableBalance", permanent + daily)
 
-            Credits(
+            CreditsResult.Ok(Credits(
                 total = available,
                 unit = "积分",
                 packages = buildList {
                     if (permanent > 0) add(CreditPackage("永久积分", permanent, permanent, 0.0, "积分"))
                     if (daily > 0) add(CreditPackage("每日积分", daily, daily, 0.0, "积分"))
                 },
-            )
+            ))
         } catch (e: Exception) {
             RLog.e("Loomy", "查询积分失败", e)
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
     }
 

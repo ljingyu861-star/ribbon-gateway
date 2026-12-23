@@ -9,6 +9,7 @@ import com.ribbon.gateway.channel.CreditPackage
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.CheckinCapability
@@ -780,17 +781,17 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     // ── 额度 ──────────────────────────────────────────────────────────
 
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(OPENAPI + EP_QUOTA).headers(openApiHeaders(account)).get().build()
         try {
             Http.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, "HTTP ${resp.code}")
-                    return@withContext null
+                    return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
                 }
                 val root = JSONObject(resp.body?.string().orEmpty())
                 val data = root.optJSONObject("data") ?: root
-                if (data.optString("displayMode") == "enterprise") return@withContext null
+                if (data.optString("displayMode") == "enterprise") return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
                 var cycle = 0.0
                 val pkgs = mutableListOf<CreditPackage>()
                 for ((key, label) in listOf("userQuota" to "基础额度", "addOnQuota" to "赠送额度")) {
@@ -811,13 +812,13 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                             looseAmount(p.opt("used")) ?: 0.0, "积分"))
                     }
                 }
-                if (pkgs.isEmpty()) return@withContext null
+                if (pkgs.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
                 ChannelErrors.clearFor(id, account.uid, ChannelErrors.CREDITS)
-                Credits(total = cycle, unit = "积分", packages = pkgs)
+                CreditsResult.Ok(Credits(total = cycle, unit = "积分", packages = pkgs))
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, e.message ?: "额度查询失败")
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
     }
 

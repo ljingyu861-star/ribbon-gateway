@@ -9,6 +9,7 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.RefreshCapability
@@ -608,9 +609,11 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      *
      * v3 路径对全部账号 403 空体（恒查不到余额），v2 与 balance 2026-12-22 实测均 200。
      */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val headers = webHeaders(account).toMutableMap()
         headers["Referer"] = "$BASE/work/home"
+        // 任一端点回 401/403 即凭据失效；两个端点都因其它原因失败才算「查不到」
+        var sawAuthInvalid = false
         for (path in listOf(EP_SETTING_INFO_V2, EP_BALANCE)) {
             try {
                 val req = Request.Builder()
@@ -623,17 +626,19 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 val code = resp.code
                 resp.close()
                 if (code !in 200..299) {
+                    if (code == 401 || code == 403) sawAuthInvalid = true
                     warnCredits("HTTP $code")
                     continue
                 }
                 val parsed = parsePoints(text)
-                if (parsed != null) return@withContext parsed
+                if (parsed != null) return@withContext CreditsResult.Ok(parsed)
                 warnCredits("响应里没有可用积分")
             } catch (e: Exception) {
                 warnCredits(e.javaClass.simpleName)
             }
         }
-        null
+        if (sawAuthInvalid) CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP 401")
+        else CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
     }
 
     /** 两个端点响应同构：`code:0` + `data.available_points`；成功判据看业务码，不看 HTTP 200。 */

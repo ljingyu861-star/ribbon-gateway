@@ -9,6 +9,7 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.CheckinCapability
@@ -610,7 +611,7 @@ open class WorkBuddyBase(
      * 响应结构：data.Response.Data.Accounts[] → 每个 Account 是一个积分包。
      * 总积分 = 所有 active 包的剩余量之和。
      */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val url = BASE + EP_USER_RESOURCE
         val headers = billingHeaders(account)
         val req = Request.Builder()
@@ -623,13 +624,20 @@ open class WorkBuddyBase(
             val text = resp.body?.string().orEmpty()
             val code = resp.code
             resp.close()
-            if (code !in 200..299) return@withContext null
-            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-            if (o.optInt("code") != 0) return@withContext null
-            val data = o.optJSONObject("data") ?: return@withContext null
-            val response = data.optJSONObject("Response") ?: return@withContext null
-            val inner = response.optJSONObject("Data") ?: return@withContext null
-            val accounts = inner.optJSONArray("Accounts") ?: return@withContext null
+            if (code !in 200..299) {
+                // 401/403 = 凭据失效，账号需要重新登录；其它状态码（5xx/429）不算
+                return@withContext if (code == 401 || code == 403) {
+                    CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                } else {
+                    CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                }
+            }
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            if (o.optInt("code") != 0) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            val data = o.optJSONObject("data") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            val response = data.optJSONObject("Response") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            val inner = response.optJSONObject("Data") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            val accounts = inner.optJSONArray("Accounts") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             var total = 0.0
             val packages = mutableListOf<CreditPackage>()
             var sawRemaining = false
@@ -682,10 +690,10 @@ open class WorkBuddyBase(
             }
             // 一项余额都没取到时返回 null（未知），不能当成「已用光」
             if (!sawRemaining) null
-            else Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages)
+            else CreditsResult.Ok(Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages))
         } catch (e: Exception) {
             RLog.e("WorkBuddy", "查询积分失败", e)
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
     }
 

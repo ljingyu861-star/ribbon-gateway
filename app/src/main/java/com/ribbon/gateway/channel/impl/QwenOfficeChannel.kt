@@ -12,6 +12,7 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
 import com.ribbon.gateway.channel.auth.QwenworkCosy
@@ -664,9 +665,9 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     // ── 额度 / 签到 / 续期 ──────────────────────────────────────────
 
     /** 额度：GET qwenwork.cn/user/balance，Bearer JWT。 */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val jwt = account.accessToken.trim()
-        if (jwt.isEmpty()) return@withContext null
+        if (jwt.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         val req = Request.Builder()
             .url("$WEB_HOST/user/balance")
             .header("Authorization", "Bearer $jwt")
@@ -676,13 +677,20 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             .get().build()
         try {
             Http.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
+                if (!resp.isSuccessful) {
+                    val code = resp.code
+                    return@withContext if (code == 401 || code == 403) {
+                        CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                    } else {
+                        CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                    }
+                }
                 val root = runCatching {
                     JSONObject(resp.body?.string().orEmpty())
-                }.getOrNull() ?: return@withContext null
+                }.getOrNull() ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
                 val d = root.optJSONObject("data") ?: root
                 val gross = firstNum(d, "balance", "total", "credits", "remaining")
-                    ?: return@withContext null
+                    ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
                 val frozen = firstNum(d, "freeze_credit", "frozen_credits", "frozen") ?: 0.0
                 val total = (gross - frozen).coerceAtLeast(0.0)
                 val sub = firstNum(d, "subscription_credits", "subscriptionCredits")
@@ -698,11 +706,11 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     name = "活动积分", remaining = activity, total = activity, used = 0.0, unit = "积分")
                 if (pkgs.isEmpty()) pkgs += CreditPackage(
                     name = "可用积分", remaining = total, total = total, used = 0.0, unit = "积分")
-                Credits(total = total, unit = "积分", packages = pkgs)
+                CreditsResult.Ok(Credits(total = total, unit = "积分", packages = pkgs))
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.w("QwenOffice", "查积分失败: ${e.message}")
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         }
     }
 

@@ -8,6 +8,7 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.RefreshCapability
@@ -345,7 +346,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
      * 积分余额：GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw。
      * 总额取 total_balance；分项按 wallets 数组如实展示，上游没给就不造。
      */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val url = BASE + EP_WALLETS + "?biz_app_id=" + SOURCE_ID
         try {
             val req = Request.Builder()
@@ -357,12 +358,19 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             val text = resp.body?.string().orEmpty()
             val code = resp.code
             resp.close()
-            if (code !in 200..299) return@withContext null
-            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-            if (o.optInt("code") != 0) return@withContext null
-            val data = o.optJSONObject("data") ?: return@withContext null
+            if (code !in 200..299) {
+                // 401/403 = 凭据失效，账号需要重新登录；其它状态码（5xx/429）不算
+                return@withContext if (code == 401 || code == 403) {
+                    CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                } else {
+                    CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                }
+            }
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            if (o.optInt("code") != 0) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            val data = o.optJSONObject("data") ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             val balance = data.optDouble("total_balance", -1.0)
-            if (balance < 0) return@withContext null
+            if (balance < 0) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
 
             // wallets.v2 结构：wallets[] 按 public_wallet_type 分
             // reward / daily / subscription / fuel_pack / other
@@ -382,10 +390,10 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             if (packages.isEmpty()) {
                 packages.add(CreditPackage("AutoClaw 积分", balance, balance, 0.0, "积分"))
             }
-            Credits(total = balance, unit = "积分", packages = packages)
+            CreditsResult.Ok(Credits(total = balance, unit = "积分", packages = packages))
         } catch (e: Exception) {
             RLog.e("AutoClawCN", "查询积分失败", e)
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
     }
 

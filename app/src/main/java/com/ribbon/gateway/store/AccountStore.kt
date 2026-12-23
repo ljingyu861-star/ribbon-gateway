@@ -123,13 +123,31 @@ class AccountStore(
                 }
                 return null
             }
-            val info = try {
+            val result = try {
                 ch.credits(acc)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                null
+                // 渠道实现抛异常：网络/解析问题，不能当凭据失效
+                com.ribbon.gateway.channel.CreditsResult.Failed(
+                    com.ribbon.gateway.channel.ErrorKind.Unknown,
+                    e.message ?: e.javaClass.simpleName,
+                )
             }
+            // 凭据失效：明确标记，让账号进「问题账号」页等人工重新登录。
+            // 这是「上游已 401 但界面显示正常」的根治点。
+            if (result.isCredentialDead) {
+                pool.update(acc.provider, acc.uid) {
+                    it.copy(
+                        authInvalid = true,
+                        lastErrorKind = "AuthInvalid",
+                        lastErrorMsg = "额度查询返回 " +
+                            ((result as com.ribbon.gateway.channel.CreditsResult.Failed).message) +
+                            "，请重新登录",
+                    )
+                }
+            }
+            val info = result.creditsOrNull()
             writeCreditResult(acc, info, reportError = !silent)
             refreshCheckinStatusIfSupported(acc)
             return info

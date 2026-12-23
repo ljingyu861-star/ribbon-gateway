@@ -9,6 +9,7 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.CheckinCapability
@@ -867,10 +868,10 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * 判据是 user_entitlement_pack_list：缺数组或空数组 = 查不到；
      * total_balance 缺失不判失败，按各包剩余量求和。
      */
-    override suspend fun credits(account: Account): Credits? = withContext(Dispatchers.IO) {
+    override suspend fun credits(account: Account): CreditsResult = withContext(Dispatchers.IO) {
         val url = UG_HOST + EP_CREDITS
         val uid = account.uid.ifEmpty { account.extra.optString("uid") }
-        if (uid.isEmpty()) return@withContext null
+        if (uid.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
         val headers = checkinHeaders(uid, account.accessToken)
         // POST 且必须带 body，GET 回 404
         val body = JSONObject()
@@ -889,9 +890,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             resp.close()
             if (code !in 200..299) {
                 RLog.w("TRAE", "额度查询 HTTP $code ${text.take(120)}")
-                return@withContext null
+                return@withContext if (code == 401 || code == 403) {
+                    CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                } else {
+                    CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                }
             }
-            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             // 业务码在顶层 code，0 = 成功；数字与字符串形态都认
             val bizRaw = o.opt("code")
             val biz = when (bizRaw) {
@@ -902,13 +907,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             }
             if (biz != 0) {
                 RLog.w("TRAE", "额度查询业务码 $biz ${o.optString("message").take(80)}")
-                return@withContext null
+                return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             }
 
             val arr = o.optJSONArray("user_entitlement_pack_list")
             if (arr == null || arr.length() == 0) {
                 RLog.w("TRAE", "额度响应缺少 user_entitlement_pack_list")
-                return@withContext null
+                return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             }
             val now = TimeSource.millis()
             val packages = mutableListOf<CreditPackage>()
@@ -939,15 +944,15 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             }
             if (packages.isEmpty()) {
                 RLog.w("TRAE", "额度响应里没有可用的额度包")
-                return@withContext null
+                return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             }
             // total_balance 有就用，没有按各包剩余求和
             val total = o.optDouble("total_balance", -1.0)
                 .takeIf { it >= 0 } ?: remainSum
-            Credits(total = total, unit = "积分", packages = packages)
+            CreditsResult.Ok(Credits(total = total, unit = "积分", packages = packages))
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("TRAE", "查询积分失败", e)
-            null
+            CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
     }
 

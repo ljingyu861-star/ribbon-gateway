@@ -157,8 +157,11 @@ interface CredentialChannel : Channel {
      */
     suspend fun refresh(account: Account): Account? = null
 
-    /** 查询额度。null = 渠道不提供或查不到，界面显示「上游不告知」。 */
-    suspend fun credits(account: Account): Credits? = null
+    /**
+     * 查询额度。用 [CreditsResult] 明确区分「凭据失效」和「网络/上游问题」——
+     * 原来返回 `Credits?`，null 同时表示两种情况，账号会一直显示「正常」而上游早已 401。
+     */
+    suspend fun credits(account: Account): CreditsResult = CreditsResult.NotSupported
 
     /** 每日签到。null = 没有签到；写操作，不做自动重试。 */
     suspend fun checkin(account: Account): CheckinResult? = null
@@ -180,6 +183,7 @@ data class Credits(
 
 /** 渠道返回的分项包类型，与存储/UI 侧共用 CreditSummary.Package。 */
 typealias CreditPackage = com.ribbon.gateway.store.CreditSummary.Package
+
 
 /** 签到结果。 */
 sealed interface CheckinResult {
