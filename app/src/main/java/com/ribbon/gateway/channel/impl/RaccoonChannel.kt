@@ -612,7 +612,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     override suspend fun credits(account: Account): CreditsResult = withContext<CreditsResult>(Dispatchers.IO) {
         val headers = webHeaders(account).toMutableMap()
         headers["Referer"] = "$BASE/work/home"
-        // 任一端点回 401/403 即凭据失效；两个端点都因其它原因失败才算「查不到」
+        // 任一端点回 401 即凭据失效（403 不算，与对话路径一致）；两个端点都因其它原因失败才算「查不到」
         var sawAuthInvalid = false
         for (path in listOf(EP_SETTING_INFO_V2, EP_BALANCE)) {
             try {
@@ -626,7 +626,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 val code = resp.code
                 resp.close()
                 if (code !in 200..299) {
-                    if (code == 401 || code == 403) sawAuthInvalid = true
+                    if (code == 401) sawAuthInvalid = true
                     warnCredits("HTTP $code")
                     continue
                 }

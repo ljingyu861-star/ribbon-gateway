@@ -786,8 +786,14 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         try {
             Http.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, "HTTP ${resp.code}")
-                    return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+                    val code = resp.code
+                    ChannelErrors.reportFor(id, account.uid, ChannelErrors.CREDITS, "HTTP $code")
+                    // 401 = 凭据失效；403 在对话路径是策略拦截，这里同样不标失效
+                    return@withContext if (code == 401) {
+                        CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
+                    } else {
+                        CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
+                    }
                 }
                 val root = JSONObject(resp.body?.string().orEmpty())
                 val data = root.optJSONObject("data") ?: root

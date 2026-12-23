@@ -134,16 +134,34 @@ class AccountStore(
                     e.message ?: e.javaClass.simpleName,
                 )
             }
-            // 凭据失效：明确标记，让账号进「问题账号」页等人工重新登录。
-            // 这是「上游已 401 但界面显示正常」的根治点。
-            if (result.isCredentialDead) {
-                pool.update(acc.provider, acc.uid) {
+            // 凭据失效的判定与对话路径同一套规则（CreditsHealth）：
+            // 401 能续期就先续期（走 renewOne，与手动/自动续期同一个实现），续期成功不标；
+            // 不能续期或续期失败才标失效。403 等一律不标。
+            when (val d = CreditsHealth.decide(result, canRenew = renewEligible(acc))) {
+                CreditsHealth.Decision.None -> Unit
+                CreditsHealth.Decision.TryRenew -> {
+                    val renewed = runCatching { renewOne(acc) }.getOrNull()
+                    if (renewed == null) {
+                        pool.update(acc.provider, acc.uid) {
+                            it.copy(
+                                authInvalid = true,
+                                lastErrorKind = "AuthInvalid",
+                                lastErrorMsg = CreditsHealth.reasonOf(result) + "（续期未成功）",
+                            )
+                        }
+                    }
+                    // 续期成功：用新凭据再查一次，这次的结果才可信
+                    val retry = renewed?.let { ch.credits(it) } ?: result
+                    val info2 = retry.creditsOrNull()
+                    writeCreditResult(acc, info2, reportError = !silent)
+                    refreshCheckinStatusIfSupported(acc)
+                    return info2
+                }
+                is CreditsHealth.Decision.MarkDead -> pool.update(acc.provider, acc.uid) {
                     it.copy(
                         authInvalid = true,
                         lastErrorKind = "AuthInvalid",
-                        lastErrorMsg = "额度查询返回 " +
-                            ((result as com.ribbon.gateway.channel.CreditsResult.Failed).message) +
-                            "，请重新登录",
+                        lastErrorMsg = d.reason,
                     )
                 }
             }

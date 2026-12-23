@@ -192,9 +192,19 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     var lastTokenError: String = ""
         private set
 
+    /**
+     * 最近一次取 token 失败是不是「网络/解析类」（没拿到上游的明确答复）。
+     * true = 断网、超时、非 JSON——Cookie 可能是好的，调用方不该标凭据失效。
+     */
+    @Volatile
+    var lastTokenFailureTransient: Boolean = false
+        private set
+
     /** 最近一次网页接口失败的原因。成功时为空串。 */
     @Volatile
     private var lastCallError: String = ""
+    /** 最近一次 web 请求的 HTTP 码（0 = 还没请求 / 非 HTTP 失败）。 */
+    private var lastCallHttpCode: Int = 0
 
     /** Cookie 换 Bearer：GET /api/dumate/app/token/get。 */
     private fun fetchToken(account: Account): Pair<String, Long>? {
@@ -206,6 +216,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         val cookie = cookieOf(account)
         if (cookie.isEmpty()) {
             lastTokenError = "Cookie 为空"
+            lastTokenFailureTransient = false
             return null
         }
         val req = Request.Builder()
@@ -220,18 +231,23 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             resp.close()
             if (code !in 200..299) {
                 lastTokenError = "取 token 失败 HTTP " + code + " " + text.take(120)
+                // 5xx 是上游临时故障；4xx 是上游明确拒绝（cookie 失效等）
+                lastTokenFailureTransient = code >= 500
                 report(lastTokenError)
                 return null
             }
             val root = runCatching { JSONObject(text) }.getOrNull()
             if (root == null) {
                 lastTokenError = "取 token 返回非 JSON：" + text.take(120)
+                lastTokenFailureTransient = true
                 report(lastTokenError)
                 return null
             }
             if (root.has("code") && !root.isNull("code") &&
                 root.optInt("code", OK_CODE) != OK_CODE
             ) {
+                // 业务码非 0 是上游明确答复，不算瞬时
+                lastTokenFailureTransient = false
                 lastTokenError = "取 token 业务码 " + root.optInt("code") + "：" +
                     root.optString("message").take(80)
                 report(lastTokenError)
@@ -241,13 +257,16 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             val token = r?.optString("token").orEmpty()
             if (token.isEmpty()) {
                 lastTokenError = "取 token 响应里没有 result.token：" + text.take(120)
+                lastTokenFailureTransient = true
                 report(lastTokenError)
                 return null
             }
             lastTokenError = ""
+            lastTokenFailureTransient = false
             token to isoEpochMs(r?.optString("expired_at").orEmpty())
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             lastTokenError = "取 token 异常：" + (e.message ?: e.javaClass.simpleName)
+            lastTokenFailureTransient = true
             report(lastTokenError)
             RLog.e("Dumate", "取 token 异常", e)
             null
@@ -330,6 +349,14 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         while (true) {
             val token = ensureToken(account, force = attempt > 0)
             if (token == null) {
+                // 网络/解析类失败：Cookie 可能是好的，不能标凭据失效（断网时尤其）
+                if (lastTokenFailureTransient) {
+                    return ChatResult.Failed(
+                        code = -1,
+                        kind = ErrorKind.Unknown,
+                        message = lastTokenError.ifEmpty { "取 token 失败" },
+                    )
+                }
                 return ChatResult.Failed(
                     code = 401,
                     kind = ErrorKind.AuthInvalid,
@@ -608,6 +635,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             val text = resp.body?.string().orEmpty()
             val code = resp.code
             resp.close()
+            lastCallHttpCode = code
             if (code !in 200..299) {
                 lastCallError = "HTTP " + code + " " + text.take(120)
                 ChannelErrors.reportFor(id, account.uid, operation, lastCallError)
@@ -648,7 +676,15 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             total != null -> total
             else -> null
         }
-        if (remain == null) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+        if (remain == null) {
+            // 401 = 凭据失效（搭子的额度接口对失效 cookie 回 401）；其它按「查不到」
+            val http = lastCallHttpCode
+            return@withContext if (http == 401) {
+                CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $http")
+            } else {
+                CreditsResult.Failed(ErrorKind.Unknown, if (http > 0) "HTTP $http" else "额度查询未返回数据")
+            }
+        }
 
         val packages = mutableListOf<CreditPackage>()
         r.optJSONArray("incremental")?.let { arr ->

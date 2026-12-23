@@ -359,8 +359,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             val code = resp.code
             resp.close()
             if (code !in 200..299) {
-                // 401/403 = 凭据失效，账号需要重新登录；其它状态码（5xx/429）不算
-                return@withContext if (code == 401 || code == 403) {
+                // 401 = 凭据失效；403 在对话路径是限流/策略拦截，这里同样不标失效；其它状态码也不算
+                return@withContext if (code == 401) {
                     CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
                 } else {
                     CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")

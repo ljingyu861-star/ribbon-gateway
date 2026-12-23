@@ -890,7 +890,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             resp.close()
             if (code !in 200..299) {
                 RLog.w("TRAE", "额度查询 HTTP $code ${text.take(120)}")
-                return@withContext if (code == 401 || code == 403) {
+                return@withContext if (code == 401) {
                     CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
                 } else {
                     CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")

@@ -679,7 +679,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             Http.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val code = resp.code
-                    return@withContext if (code == 401 || code == 403) {
+                    return@withContext if (code == 401) {
                         CreditsResult.Failed(ErrorKind.AuthInvalid, "HTTP $code")
                     } else {
                         CreditsResult.Failed(ErrorKind.Unknown, "HTTP $code")
