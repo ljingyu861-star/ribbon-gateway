@@ -67,7 +67,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     override val vendor = "百度"
     override val brandColor = 0xFF2932E1
     override val loginKind = Channel.LoginKind.OAUTH
-    override val defaultModel = "deepseek-v41-flash"
+    override val defaultModel = "glm-5"
 
     /** 网页域名：额度 / 签到 / 换 token / 成长计划。 */
     private const val WEB = "https://dumate.baidu.com"
