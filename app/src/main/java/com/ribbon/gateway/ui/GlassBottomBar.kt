@@ -102,7 +102,13 @@ private class NavLensMotor {
     var tapTravel = false
 
     var restWidthPx = 0f
+    /** 底栏可视内宽：透镜的最大宽度按它夹（透镜不该比底栏宽）。 */
     var dockWidthPx = 0f
+    /**
+     * 全部 tab 的总宽。底栏可横向滚动时内容比可视区宽，透镜的左边缘上限按内容总宽夹——
+     * 按可视宽夹会把选中项超出可视区的光圈卡在可视区最右（表现为光圈停错 tab）。
+     */
+    var contentWidthPx = 0f
     var baseHeightPx = 0f
     var heightCeilingPx = 0f
     var edgePadPx = 0f
@@ -202,7 +208,7 @@ private class NavLensMotor {
             .coerceAtMost(widthCeiling)
         val height = (baseHeightPx + rise * (growHeightPx - stretch * shrinkStretchPx))
             .coerceAtMost(heightCeilingPx)
-        val maxLeft = (dockWidthPx - width - edgePadPx).coerceAtLeast(edgePadPx)
+        val maxLeft = (contentWidthPx - width - edgePadPx).coerceAtLeast(edgePadPx)
         val left = (posValue - width / 2f).coerceIn(edgePadPx, maxLeft)
         lensWidth = width
         lensHeight = height
@@ -308,6 +314,7 @@ fun GlassBottomBar(
                 motor.arriveSpeedPx = LensArriveSpeed.toPx()
             }
             motor.dockWidthPx = dockWidthPx
+            motor.contentWidthPx = n * tabWidthPx
             motor.settle((winOffset() + 0.5f) * tabWidthPx)
 
             launch {
