@@ -93,13 +93,17 @@ fun StardustSplash(
         // 先铺一张同步解码的内置图保证第一帧有画面，再叠同一套壁纸组件——
         // 用户自己的壁纸解码完成后自然替换，退场时上下一致不跳变。
         Box(Modifier.fillMaxSize()) {
-            Image(
-                painter = painterResource(R.drawable.bg_hero),
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-            com.ribbon.gateway.ui.core.WbDefaultWallpaper(Modifier.fillMaxSize())
+            // 优先用视频背景（res/raw/splash_video）；没有视频就退回静态图
+            val hasVideo = splashVideoBackdrop()
+            if (!hasVideo) {
+                Image(
+                    painter = painterResource(R.drawable.bg_hero),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+                com.ribbon.gateway.ui.core.WbDefaultWallpaper(Modifier.fillMaxSize())
+            }
             // 轻微暗幕，让星尘和图标更清楚；随时间淡出
             Box(
                 Modifier
