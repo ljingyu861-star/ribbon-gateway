@@ -40,4 +40,21 @@ internal object TraeErrorKind {
             else -> ErrorClassifier.classify(httpCode, text)
         }
     }
+
+    /**
+     * 给客户端看的错误文案。
+     *
+     * 1005 / 4023 是「这个模型在 TRAE 上游不可用」，上游 Often 不给文案（只有一句
+     * trae error），直接甩错误码用户看不懂；这里换成能读懂的话，同时保留原始码方便排查。
+     * 其它错误码保留上游文案。
+     */
+    fun errorText(biz: Int, upstreamMessage: String): String {
+        val raw = upstreamMessage.trim()
+        val tail = if (raw.isEmpty() || raw.equals("trae error", ignoreCase = true)) "" else " $raw"
+        return when (biz) {
+            1005 -> "该模型在 TRAE 上游暂不可用（code=1005）$tail".trim()
+            4023 -> "该模型在 TRAE 上游不存在（code=4023）$tail".trim()
+            else -> "TRAE code=$biz${if (tail.isEmpty()) " trae error" else tail}"
+        }
+    }
 }

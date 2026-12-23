@@ -748,8 +748,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     else -> "upstream_error"
                 }
                 val err = JSONObject().put("error", JSONObject()
-                    .put("message", "TRAE code=$bizCode $msg")
-                    .put("type", errorType)
+                    .put("message", TraeErrorKind.errorText(bizCode, msg))
+                    .put("type", if (bizCode == 1005) "model_not_found" else errorType)
                     .put("code", bizCode))
                 "data: $err\n\n"
             }

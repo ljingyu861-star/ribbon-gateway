@@ -369,6 +369,9 @@ class GatewayServer(
                 // 被分类成 ParamError。单个号这样是误判，换号就能好；连续多个号都这样
                 // 才认定确实是我们发错了，快速失败。
                 var consecutiveParamErrors = 0
+                // 连续「模型不可用」计数：同一个模型在同一个渠道上游不可用时，
+                // 换这个渠道的其它账号也一样不可用——试两个确认后就收口，别把号都试一遍
+                var consecutiveModelGone = 0
                 var lastOutcome: Forwarder.ForwardOutcome? = null
                 // 单请求总时限：0 = 不限。超预算后不再开新一轮尝试。
                 val budgetMs = requestTimeoutMs
@@ -1207,6 +1210,12 @@ class GatewayServer(
                             continue
                         }
                         consecutiveParamErrors = 0
+                        if (kind == ErrorKind.ModelGone) {
+                            consecutiveModelGone++
+                            if (consecutiveModelGone >= 2) break
+                        } else {
+                            consecutiveModelGone = 0
+                        }
                     } finally {
                         // 转发异常尚未结束时按本地未完成收口；已结束则不重复写
                         endFlight(InFlightOutcome.INCOMPLETE, "转发异常")

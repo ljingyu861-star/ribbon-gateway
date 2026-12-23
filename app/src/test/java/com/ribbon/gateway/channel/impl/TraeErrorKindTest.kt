@@ -2,6 +2,7 @@ package com.ribbon.gateway.channel.impl
 
 import com.ribbon.gateway.channel.ErrorKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -60,5 +61,18 @@ class TraeErrorKindTest {
     fun `认不出的码回落到通用分类器`() {
         // 401 由通用分类器按 HTTP 状态码判凭据失效
         assertEquals(ErrorKind.AuthInvalid, TraeErrorKind.classify(401, "{}"))
+    }
+
+    @Test
+    fun `1005 的文案要说清是模型不可用而不是只甩错误码`() {
+        val t = TraeErrorKind.errorText(1005, "")
+        assertTrue("要说明是模型不可用 — 实际 $t", t.contains("模型") && t.contains("不可用"))
+        assertTrue("要保留原始码方便排查 — 实际 $t", t.contains("1005"))
+    }
+
+    @Test
+    fun `其它错误码保留上游文案`() {
+        val t = TraeErrorKind.errorText(4001, "We're sorry, the param is invalid.")
+        assertTrue("实际 $t", t.contains("4001") && t.contains("param is invalid"))
     }
 }
