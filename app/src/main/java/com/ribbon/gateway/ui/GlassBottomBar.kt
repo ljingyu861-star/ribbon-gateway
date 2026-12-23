@@ -449,11 +449,16 @@ fun GlassBottomBar(
                                         if (dx < slop || dx <= dy) continue
                                         dragging = true
                                     }
-                                    dragPos.value = centerAt(change.position.x + scroll.value)
-                                    val i = idxAt(change.position.x + scroll.value)
-                                    if (i != targetIdx) {
-                                        targetIdx = i
-                                        pressedIdx.value = i
+                                    // 拖动 = 滚动底栏内容（像渠道栏），不是「拖到哪切到哪」。
+                                    // 拖动期间不更新光圈位置：否则光圈跟着手指走、松手又弹回
+                                    // 原选中 tab，看着像 bug。光圈留在选中 tab 上跟着内容滚。
+                                    if (!dragging) {
+                                        dragPos.value = centerAt(change.position.x + scroll.value)
+                                        val i = idxAt(change.position.x + scroll.value)
+                                        if (i != targetIdx) {
+                                            targetIdx = i
+                                            pressedIdx.value = i
+                                        }
                                     }
                                 }
                                 // 点击已由各个 tab 的 selectable onClick 触发，这里只处理拖动。
