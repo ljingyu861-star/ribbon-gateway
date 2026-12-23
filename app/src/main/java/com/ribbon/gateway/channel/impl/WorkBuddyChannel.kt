@@ -688,8 +688,8 @@ open class WorkBuddyBase(
                     )
                 )
             }
-            // 一项余额都没取到时返回 null（未知），不能当成「已用光」
-            if (!sawRemaining) null
+            // 一项余额都没取到时按「查不到」处理，不能当成「已用光」
+            if (!sawRemaining) CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             else CreditsResult.Ok(Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages))
         } catch (e: Exception) {
             RLog.e("WorkBuddy", "查询积分失败", e)
