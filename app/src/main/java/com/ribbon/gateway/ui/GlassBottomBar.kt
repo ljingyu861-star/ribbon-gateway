@@ -227,7 +227,7 @@ fun GlassBottomBar(
     windowStart: Int = 0,
 ) {
     // 只显示窗口内的 tab；selectedIndex / pageOffset 都换算成窗口内的下标
-    val winItems = items.drop(windowStart).take(BottomBarWindow.SLOTS)
+    val winItems = items.drop(windowStart).take(com.ribbon.gateway.ui.BottomBarWindow.SLOTS)
     val winSelected = selectedIndex - windowStart
     val winOffset = { pageOffset() - windowStart }
     val glassColor = remember(isDark) {
