@@ -441,8 +441,15 @@ fun GlassBottomBar(
                                         pressedIdx.value = i
                                     }
                                 }
-                                // 点击已由各个 tab 的 selectable onClick 触发，这里只处理拖动
-                                if (dragging) onTap(targetIdx)
+                                // 点击已由各个 tab 的 selectable onClick 触发，这里只处理拖动。
+                                // 拖到最右槽位且后面还有页面：切到下一页（底栏窗口会跟着后移），
+                                // 这样第 6 个页面不用去页面上滑，直接在底栏上拖就能到。
+                                if (dragging) {
+                                    onTap(com.ribbon.gateway.ui.BottomBarWindow.dropTarget(
+                                        slot = targetIdx, currentPage = selectedIndex,
+                                        pageCount = items.size, windowStart = windowStart,
+                                    ))
+                                }
                             } finally {
                                 pressing.value = false
                                 dragPos.value = null

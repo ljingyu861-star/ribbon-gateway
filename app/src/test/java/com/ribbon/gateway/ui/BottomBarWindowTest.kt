@@ -43,6 +43,24 @@ class BottomBarWindowTest {
     }
 
     @Test
+    fun `底栏拖到最右槽位且后面还有页：切到下一页`() {
+        // 6 页，当前在第 5 页（窗口 0），拖到最右松手 → 第 6 页
+        assertEquals(5, BottomBarWindow.dropTarget(slot = 4, currentPage = 4, pageCount = 6, windowStart = 0))
+    }
+
+    @Test
+    fun `底栏拖到中间槽位：切到对应页（含窗口偏移）`() {
+        assertEquals(2, BottomBarWindow.dropTarget(slot = 2, currentPage = 0, pageCount = 6, windowStart = 0))
+        // 窗口在 1 时，槽位 2 对应第 3 页
+        assertEquals(3, BottomBarWindow.dropTarget(slot = 2, currentPage = 5, pageCount = 6, windowStart = 1))
+    }
+
+    @Test
+    fun `已经是最后一页时拖到最右不再往后`() {
+        assertEquals(5, BottomBarWindow.dropTarget(slot = 4, currentPage = 5, pageCount = 6, windowStart = 1))
+    }
+
+    @Test
     fun `右侧是否还有下一页（用来画「更多」提示）`() {
         assertEquals(true, BottomBarWindow.hasMore(pageCount = 6, windowStart = 0))
         assertEquals(false, BottomBarWindow.hasMore(pageCount = 6, windowStart = 1))

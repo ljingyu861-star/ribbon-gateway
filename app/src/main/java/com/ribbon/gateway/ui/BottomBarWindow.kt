@@ -23,4 +23,16 @@ object BottomBarWindow {
     }
 
     fun hasMore(pageCount: Int, windowStart: Int): Boolean = windowStart + SLOTS < pageCount
+
+    /**
+     * 底栏拖动松手时该切到哪一页。
+     * 拖到最右槽位且后面还有页面 → 切到当前页的下一页（窗口跟着后移，第 6 页不用去页面上滑）；
+     * 否则切到槽位对应的页面。
+     */
+    fun dropTarget(slot: Int, currentPage: Int, pageCount: Int, windowStart: Int): Int {
+        if (slot == SLOTS - 1 && hasMore(pageCount, windowStart)) {
+            return (currentPage + 1).coerceAtMost(pageCount - 1)
+        }
+        return (slot + windowStart).coerceIn(0, pageCount - 1)
+    }
 }
