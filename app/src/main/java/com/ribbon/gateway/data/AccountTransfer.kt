@@ -329,7 +329,7 @@ object AccountTransfer {
             (provider == null || acc.provider == provider) &&
                 (includeDisabled || acc.enabled) &&
                 // 问题账号不进导出默认项（统一走 isProblemAccount）
-                !com.ribbon.gateway.ui.screen.channels.isProblemAccount(acc)
+                !com.ribbon.gateway.store.isProblemAccount(acc)
         }
         if (accounts.isEmpty()) return 0
         val byProvider = accounts.groupBy { it.provider }

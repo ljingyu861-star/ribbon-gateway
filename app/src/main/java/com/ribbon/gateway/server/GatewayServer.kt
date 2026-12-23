@@ -889,8 +889,10 @@ class GatewayServer(
                                 " " + elapsed + "ms" +
                                 if (outcome.reason.isEmpty()) "" else " " + outcome.reason
                         )
-                        // 对话失败原因写进 ChannelErrors，账号卡据此显示；客户端中止不算账号错误
-                        if (!outcome.ok && !outcome.aborted && outcome.reason.isNotEmpty()) {
+                        // 对话失败原因写进 ChannelErrors，账号卡据此显示；
+                        // 客户端中止、本地未完成（流截断/总时限到，errorKind=null）不算账号错误
+                        val localIncomplete = !outcome.ok && outcome.errorKind == null
+                        if (!outcome.ok && !outcome.aborted && !localIncomplete && outcome.reason.isNotEmpty()) {
                             com.ribbon.gateway.channel.ChannelErrors.reportFor(
                                 account.provider, account.uid,
                                 com.ribbon.gateway.channel.ChannelErrors.CHAT,

@@ -254,32 +254,18 @@ internal data class StatusView(val text: String, val tone: ChTone)
  * 凭据是否已死（只能重新登录）：authInvalid 硬判定短路，否则只认
  * lastErrorKind == AuthInvalid；未判定过返回 false。
  */
-internal fun isCredentialDead(acc: Account, now: Long): Boolean {
-    if (acc.authInvalid) return true
-    return acc.lastErrorKind ==
-            com.ribbon.gateway.channel.ChannelErrorText.KIND_AUTH_INVALID
-}
+// 账号健康判定已下沉到 store/AccountHealth.kt（store 层也要用，不能反向依赖 UI）。
+// 这里保留同名转发，页面内的调用方不用改 import。
+internal fun isCredentialDead(acc: Account, now: Long): Boolean =
+    com.ribbon.gateway.store.isCredentialDead(acc, now)
 
-internal fun isCredentialExpired(acc: Account, now: Long): Boolean {
-    if (acc.expiresAtMs <= 0 || now < acc.expiresAtMs) return false
-    val canRefresh = acc.refreshToken.isNotEmpty() &&
-            (acc.refreshExpiresAtMs <= 0 || now < acc.refreshExpiresAtMs)
-    return !canRefresh
-}
+internal fun isCredentialExpired(acc: Account, now: Long): Boolean =
+    com.ribbon.gateway.store.isCredentialExpired(acc, now)
 
-/**
- * 需要人工处理的问题账号 —— **全项目唯一的过滤入口**。
- *
- * 只有三类算：凭据失效、风控中、凭据已过期且无法续期。
- * 冷却、限流、无额度是暂时状态，不算问题账号，不移走。
- *
- * 不新增持久字段，纯读时判定；所有页面（渠道页、控制台、路由组、模型页、导出、
- * 批量签到/刷新）都调用这一个函数，不各写一套判断。
- */
 internal fun isProblemAccount(
     acc: Account,
     now: Long = com.ribbon.gateway.core.TimeSource.millis(),
-): Boolean = isCredentialDead(acc, now) || acc.riskActive(now) || isCredentialExpired(acc, now)
+): Boolean = com.ribbon.gateway.store.isProblemAccount(acc, now)
 
 internal fun statusOf(acc: Account, now: Long): StatusView = when {
     acc.riskActive(now) -> StatusView(

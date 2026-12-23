@@ -1110,11 +1110,8 @@ internal fun EmptyBlock(text: String) {
 /** 渠道详情账号列表：固定按积分从高到低。 */
 internal fun applySort(accounts: List<Account>, provider: String): List<Account> =
     accounts.filter { it.provider == provider }.sortedByDescending { creditsSortKey(it) }
-internal fun creditsSortKey(a: Account): Double = when {
-    a.credits > 0 -> a.credits
-    a.credits == 0.0 -> -1.0
-    else -> -0.5
-}
+// 已下沉到 store/AccountHealth.kt（BatchJobs 排序也要用）；此处转发，页面调用方不改
+internal fun creditsSortKey(a: Account): Double = com.ribbon.gateway.store.creditsSortKey(a)
 
 internal fun checkinButtonLabel(store: AccountStore, provider: String): String {
     val now = System.currentTimeMillis()

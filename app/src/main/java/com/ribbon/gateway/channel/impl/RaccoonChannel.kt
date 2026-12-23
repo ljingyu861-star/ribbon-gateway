@@ -660,14 +660,13 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     /** 积分查询失败汇总日志：60 秒窗口内最多一条，避免批量查询刷屏。 */
     @Volatile private var creditsWarnAt = 0L
-    @Volatile private var creditsFailCount = 0
+    private val creditsFailCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     private fun warnCredits(reason: String) {
-        creditsFailCount++
+        creditsFailCount.incrementAndGet()
         val now = System.currentTimeMillis()
         if (now - creditsWarnAt < 60_000L) return
-        val n = creditsFailCount
-        creditsFailCount = 0
+        val n = creditsFailCount.getAndSet(0)
         creditsWarnAt = now
         RLog.w("Raccoon", "积分查询失败 $n 次（最近原因：$reason）")
     }

@@ -537,8 +537,10 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             } catch (_: Exception) {
                 // 忽略：下一次请求还会再触发
             } finally {
-                refreshing.remove(key)
+                // 先 countDown 再 remove：反过来的话，等在 latch 上的请求醒来后重查能拿到
+                // 真名，但此间隙新来的请求读不到 latch、又只拿到 __dev 兜底名
                 latch.countDown()
+                refreshing.remove(key)
             }
         }, "trae-models-refresh").apply { isDaemon = true }.start()
     }
