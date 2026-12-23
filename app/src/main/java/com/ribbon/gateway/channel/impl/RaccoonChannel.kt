@@ -323,7 +323,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     contentType = resp.header("Content-Type"),
                     headers = resp.headers.toMap(),
                 )
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("Raccoon", "请求失败", e)
                 ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
             }
@@ -439,7 +439,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     com.ribbon.gateway.data.ModelCatalog.beginFetch(id), meta)
             }
             ids
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.e("Raccoon", "拉取模型表失败", e)
             emptyList()
         }
@@ -633,7 +633,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 val parsed = parsePoints(text)
                 if (parsed != null) return@withContext CreditsResult.Ok(parsed)
                 warnCredits("响应里没有可用积分")
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 warnCredits(e.javaClass.simpleName)
             }
         }

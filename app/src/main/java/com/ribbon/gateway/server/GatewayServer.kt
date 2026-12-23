@@ -415,7 +415,7 @@ class GatewayServer(
                     }
                     if (idx > 0) ordered.add(0, ordered.removeAt(idx))
                 }
-                // 主路与对冲路共用一本候选账本：同一个号不会被两路同时取走
+                // 候选顺序消费（单线程）；alt 换号也从这里取
                 var candidateCursor = 0
                 // 还没试过的候选（provider/uid）。主路单线程串行，普通集合足够。
                 val untried = ordered.map { it.provider + "/" + it.uid }.toMutableSet()
@@ -559,7 +559,7 @@ class GatewayServer(
                                 break
                             }
                             if (altGateOk) {
-                                // 槽位拿到了但号刚被对冲路取走：槽位必须还回去
+                                // 槽位拿到了但号没选中：槽位必须还回去
                                 gate.release(altKey)
                             }
                             // 并发槽没拿到：只释放半开试探槽，不计上游失败
@@ -886,8 +886,9 @@ class GatewayServer(
                             }
                             // 总时限真的用尽才收口；否则换下一个号继续故障转移。
                             if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) break
-                            // 超时不是参数错误，打断「连续参数错误」的计数
+                            // 超时不是参数错误、也不是模型不可用，两个计数都打断
                             consecutiveParamErrors = 0
+                            consecutiveModelGone = 0
                             continue
                         }
                         // 参数错误多半是我们发错了，换号也一样错；但上游也常把账号级问题

@@ -246,7 +246,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             }
             lastTokenError = ""
             token to isoEpochMs(r?.optString("expired_at").orEmpty())
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             lastTokenError = "取 token 异常：" + (e.message ?: e.javaClass.simpleName)
             report(lastTokenError)
             RLog.e("Dumate", "取 token 异常", e)
@@ -345,7 +345,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 .build()
             val resp = try {
                 Http.chatClient.newCall(req).executeCancellable()
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("Dumate", "对话请求失败", e)
                 return ChatResult.Failed(-1, ErrorKind.Unknown, e.message ?: "网络错误")
             }
@@ -551,7 +551,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                         com.ribbon.gateway.data.ModelCatalog.beginFetch(id), meta)
                 }
                 out.toList()
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS,
                     "异常：" + (e.message ?: e.javaClass.simpleName))
                 RLog.e("Dumate", "模型列表失败", e)
@@ -629,7 +629,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             }
             lastCallError = ""
             root.optJSONObject("result") ?: root
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             lastCallError = e.message ?: e.javaClass.simpleName
             ChannelErrors.reportFor(id, account.uid, operation, lastCallError)
             RLog.e("Dumate", operation + " 失败", e)

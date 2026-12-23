@@ -298,6 +298,9 @@ class Forwarder {
                         }
                         null
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    runCatching { result.stream.close() }
+                    throw e
                 } catch (e: Exception) {
                     runCatching { result.stream.close() }
                     if (TimeSource.millis() - startedAt >= firstFrameMs) {
@@ -344,12 +347,18 @@ class Forwarder {
                         lastActivity.set(TimeSource.millis())
                         if (event.isDone) {
                             doneSeen = true
-                            if (!headWritten) {
-                                out.write(head)
-                                headWritten = true
+                            // 写 [DONE] 时客户端可能已断开：归 clientGone，不能记成「转发中断」
+                            try {
+                                if (!headWritten) {
+                                    out.write(head)
+                                    headWritten = true
+                                }
+                                out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            } catch (io: java.io.IOException) {
+                                RLog.w("Forwarder", "客户端断开，[DONE] 未写出")
+                                clientGone = true
                             }
-                            out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
-                            out.flush()
                             break
                         }
                         if (!event.isEmpty) {
@@ -388,6 +397,8 @@ class Forwarder {
                             }
                         }
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     RLog.e("Forwarder", "流式转发中断", e)
                     interrupted = true

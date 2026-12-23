@@ -179,7 +179,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                     contentType = contentType,
                     headers = resp.headers.toMap(),
                 )
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("Loomy", "请求失败", e)
                 ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
             }
@@ -260,7 +260,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                     if (daily > 0) add(CreditPackage("每日积分", daily, daily, 0.0, "积分"))
                 },
             ))
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.e("Loomy", "查询积分失败", e)
             CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
@@ -301,7 +301,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                     CheckinResult.Claimed(credit = granted, unit = "积分")
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             CheckinResult.Failed("${e.javaClass.simpleName}: ${e.message.orEmpty()}")
         }
     }
@@ -384,7 +384,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 com.ribbon.gateway.data.ModelCatalog.beginFetch(id), out,
             )
             out.map { it.optString("id") }
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.e("Loomy", "模型列表异常", e)
             emptyList()
         }

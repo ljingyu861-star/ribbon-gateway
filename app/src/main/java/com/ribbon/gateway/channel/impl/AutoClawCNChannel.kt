@@ -221,7 +221,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     contentType = resp.header("Content-Type"),
                     headers = resp.headers.toMap(),
                 )
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("AutoClawCN", "请求失败", e)
                 ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
             }
@@ -391,7 +391,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 packages.add(CreditPackage("AutoClaw 积分", balance, balance, 0.0, "积分"))
             }
             CreditsResult.Ok(Credits(total = balance, unit = "积分", packages = packages))
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.e("AutoClawCN", "查询积分失败", e)
             CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
@@ -770,7 +770,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     id, account.uid, com.ribbon.gateway.channel.ChannelErrors.MODELS)
                 out.map { it.optString("id") }
             }
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             com.ribbon.gateway.channel.ChannelErrors.reportFor(
                 id, account.uid, com.ribbon.gateway.channel.ChannelErrors.MODELS,
                 e.message ?: "网络错误")

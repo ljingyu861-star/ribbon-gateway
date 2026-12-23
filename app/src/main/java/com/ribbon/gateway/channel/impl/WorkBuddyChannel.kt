@@ -291,7 +291,7 @@ open class WorkBuddyBase(
                     contentType = resp.header("Content-Type"),
                     headers = resp.headers.toMap(),
                 )
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
                 RLog.e("WorkBuddy", "请求失败", e)
                 ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
             }
@@ -554,7 +554,7 @@ open class WorkBuddyBase(
                 }
                 root.optJSONObject("data")
             }
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.w("WorkBuddy", "模型列表请求失败: ${e.message}")
             com.ribbon.gateway.channel.ChannelErrors.reportFor(
                 id, account.uid, com.ribbon.gateway.channel.ChannelErrors.MODELS,
@@ -686,7 +686,7 @@ open class WorkBuddyBase(
             // 一项余额都没取到时按「查不到」处理，不能当成「已用光」
             if (!sawRemaining) CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
             else CreditsResult.Ok(Credits(total = Math.round(total * 100) / 100.0, unit = "积分", packages = packages))
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.e("WorkBuddy", "查询积分失败", e)
             CreditsResult.Failed(ErrorKind.Unknown, "额度查询异常")
         }
@@ -813,7 +813,7 @@ open class WorkBuddyBase(
                 ?.optDouble("credit", 0.0)
                 ?: 0.0
             CheckinResult.Claimed(credit = gained, unit = "积分")
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
             RLog.e("WorkBuddy", "签到失败", e)
             CheckinResult.Failed(e.message ?: "未知错误")
         }
