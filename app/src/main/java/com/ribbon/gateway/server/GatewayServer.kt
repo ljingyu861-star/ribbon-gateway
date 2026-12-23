@@ -3,6 +3,7 @@ package com.ribbon.gateway.server
 import kotlinx.coroutines.runBlocking
 import com.ribbon.gateway.channel.ErrorKind
 import com.ribbon.gateway.core.RLog
+import com.ribbon.gateway.store.ErrorClearPolicy
 import com.ribbon.gateway.store.Account
 import com.ribbon.gateway.store.AccountPool
 import java.io.BufferedInputStream
@@ -1166,7 +1167,8 @@ class GatewayServer(
     /** 成功请求后清掉账号的上次错误标记。原子读改写。 */
     private fun clearAccountError(account: Account) {
         pool.update(account.provider, account.uid) { latest ->
-            if (latest.lastErrorMsg.isEmpty() && latest.lastErrorKind.isEmpty()) latest
+            // 只清一次性错误；限流/额度/模型类有独立到期字段，保留原因供界面显示
+            if (latest.lastErrorKind.isEmpty() || !ErrorClearPolicy.shouldClearOnSuccess(latest.lastErrorKind)) latest
             else latest.copy(lastErrorMsg = "", lastErrorKind = "")
         }
     }
