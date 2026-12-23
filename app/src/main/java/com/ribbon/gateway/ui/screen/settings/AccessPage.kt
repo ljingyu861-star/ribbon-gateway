@@ -45,6 +45,7 @@ internal fun AccessPage(onBack: () -> Unit) {
     val allowLan = remember(refresh) { NetworkPrefs.allowLan(context) }
     val key = remember(refresh) { ApiKeyStore.get(context) }
     val noKey = remember(refresh) { ApiKeyStore.isNoKey(context) }
+    val debugApi = remember(refresh) { NetworkPrefs.debugApi(context) }
 
     DisposableEffect(context) {
         val listener: () -> Unit = { version++ }
@@ -79,6 +80,17 @@ internal fun AccessPage(onBack: () -> Unit) {
                 title = "运行状态",
                 hint = "网关当前是否在监听",
                 value = if (running) "运行中，端口 " + port else "未启动",
+            )
+            StRowGap()
+            StSwitchRow(
+                title = "调试接口",
+                hint = "开启后本机可访问 /v1/debug/* 查看网关内部状态并做运维操作；" +
+                    "只接受本机回环地址，局域网一律 404",
+                checked = debugApi,
+                onCheckedChange = {
+                    NetworkPrefs.setDebugApi(context, it)
+                    version++
+                },
             )
         }
 

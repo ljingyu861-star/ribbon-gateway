@@ -1,0 +1,283 @@
+package com.ribbon.gateway.server
+
+import com.ribbon.gateway.core.TimeSource
+import com.ribbon.gateway.data.BreakerState
+import com.ribbon.gateway.data.Breakers
+import com.ribbon.gateway.store.Account
+import com.ribbon.gateway.store.AccountStatusKind
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 调试接口（`/v1/debug/*`）：把网关内部状态摊开，并允许做运维操作。
+ *
+ * **只在调试模式开着、且请求来自本机回环地址时可用**，否则一律 404
+ * （见 [GatewayServer] 的入口校验）。账号输出走 [Account.toJson]，不含凭据。
+ *
+ * 查：账号全字段与主状态、熔断器、路由解析、渠道能力、各类最近错误、汇总。
+ * 操作：重置熔断、解除账号标记、强制续期、强制查额度、改优先级、启停、删除。
+ */
+class DebugApi(
+    private val pool: com.ribbon.gateway.store.AccountPool,
+    private val router: Router,
+    /** 绑定到 AccountStore 的操作；null = 该操作不可用。 */
+    private val ops: Ops,
+) {
+
+    /** 由 RibbonApp 绑定到 AccountStore。 */
+    class Ops(
+        val unblock: (Account) -> Unit,
+        val renew: suspend (Account, Boolean) -> Account?,
+        val refreshCredits: suspend (Account) -> Any?,
+        val setPriority: (Account, Int) -> Unit,
+        val setEnabled: (Account, Boolean) -> Unit,
+        val remove: (Account) -> Unit,
+    )
+
+    /** 返回 null = 路径不是调试接口（交给主路由）。 */
+    fun handle(method: String, path: String, query: Map<String, String>, body: JSONObject?): JSONObject? {
+        if (!path.startsWith("/v1/debug")) return null
+        val sub = path.removePrefix("/v1/debug").ifEmpty { "/" }
+        val now = TimeSource.millis()
+        return try {
+            when {
+                sub == "/state" && method == "GET" -> state(now)
+                sub == "/accounts" && method == "GET" -> accounts(query, now)
+                sub == "/account" && method == "GET" -> account(query, now)
+                sub == "/breakers" && method == "GET" -> breakers()
+                sub == "/route" && method == "GET" -> route(query)
+                sub == "/channels" && method == "GET" -> channels()
+                sub == "/errors" && method == "GET" -> errors()
+                sub == "/health" && method == "GET" -> health(now)
+                sub == "/op" && method == "POST" -> op(body, now)
+                else -> err(404, "no_such_debug_endpoint", "未知调试接口 $method $sub")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
+            err(500, "debug_error", e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    // ── 查 ──────────────────────────────────────────────────────────
+
+    /** 汇总：账号数、按渠道、按主状态。 */
+    private fun state(now: Long): JSONObject {
+        val all = pool.all()
+        val byProvider = JSONObject()
+        val byStatus = JSONObject()
+        all.groupBy { it.provider }.forEach { (p, list) ->
+            val j = JSONObject()
+                .put("total", list.size)
+                .put("enabled", list.count { it.enabled })
+                .put("authInvalid", list.count { it.authInvalid })
+                .put("risk", list.count { it.riskActive(now) })
+                .put("cooling", list.count { now < it.rateLimitedUntilMs })
+                .put("noCredits", list.count { it.credits == 0.0 })
+            byProvider.put(p, j)
+        }
+        all.groupBy { AccountStatusKind.of(it, now, breakerOf(it)).kind.name }.forEach { (k, v) ->
+            byStatus.put(k, v.size)
+        }
+        return ok(JSONObject()
+            .put("accounts", all.size)
+            .put("byProvider", byProvider)
+            .put("byStatus", byStatus)
+            .put("breakers", Breakers.default.snapshot().count { it.second != BreakerState.CLOSED })
+            .put("modelGoneCache", JSONObject()))
+    }
+
+    /** 账号列表。?provider= 过滤；?limit= 限制条数（默认 200）。 */
+    private fun accounts(query: Map<String, String>, now: Long): JSONObject {
+        val provider = query["provider"]
+        val limit = query["limit"]?.toIntOrNull() ?: 200
+        val all = pool.all().filter { provider == null || it.provider == provider }
+        val arr = JSONArray()
+        all.take(limit).forEach { acc ->
+            val st = breakerStateOf(acc)
+            val status = AccountStatusKind.of(acc, now, st.first, st.second)
+            arr.put(acc.toJson()
+                .put("status", status.kind.name)
+                .put("statusDetail", status.detail)
+                .put("needsManual", status.needsManual)
+                .put("breaker", st.first.name)
+                .put("breakerRemainMs", st.second))
+        }
+        return ok(JSONObject()
+            .put("total", all.size)
+            .put("returned", arr.length())
+            .put("items", arr))
+    }
+
+    /** 单个账号全字段。?provider=&uid= */
+    private fun account(query: Map<String, String>, now: Long): JSONObject {
+        val provider = query["provider"] ?: return err(400, "missing_param", "需要 provider")
+        val uid = query["uid"] ?: return err(400, "missing_param", "需要 uid")
+        val acc = pool.get(provider, uid) ?: return err(404, "not_found", "账号不存在")
+        val st = breakerStateOf(acc)
+        val status = AccountStatusKind.of(acc, now, st.first, st.second)
+        return ok(acc.toJson()
+            .put("status", status.kind.name)
+            .put("statusDetail", status.detail)
+            .put("needsManual", status.needsManual)
+            .put("breaker", st.first.name)
+            .put("breakerRemainMs", st.second)
+            .put("modelCooldown", JSONObject(acc.modelCooldown))
+            .put("lastErrors", errorsOf(provider, uid)))
+    }
+
+    private fun breakers(): JSONObject {
+        val arr = JSONArray()
+        Breakers.default.snapshot().forEach { (key, st, remain) ->
+            arr.put(JSONObject()
+                .put("key", key)
+                .put("provider", key.substringBefore('/'))
+                .put("uid", key.substringAfter('/', ""))
+                .put("state", st.name)
+                .put("remainMs", remain))
+        }
+        return ok(JSONObject().put("items", arr))
+    }
+
+    /** 路由解析：?model= 会选出哪个号、为什么。 */
+    private fun route(query: Map<String, String>): JSONObject {
+        val model = query["model"] ?: return err(400, "missing_param", "需要 model")
+        val session = query["session"].orEmpty()
+        val r = router.resolve(model, session)
+        return ok(JSONObject()
+            .put("model", model)
+            .put("provider", r.provider ?: JSONObject.NULL)
+            .put("upstreamModel", r.model)
+            .put("group", r.group?.id ?: JSONObject.NULL)
+            .put("sticky", router.stickyOf(session) ?: JSONObject.NULL)
+            .put("candidates", JSONArray().apply {
+                r.candidates.forEachIndexed { i, acc ->
+                    put(JSONObject()
+                        .put("order", i)
+                        .put("provider", acc.provider)
+                        .put("uid", acc.uid)
+                        .put("priority", acc.priority)
+                        .put("credits", acc.credits))
+                }
+            }))
+    }
+
+    /** 各渠道的能力与续期策略。 */
+    private fun channels(): JSONObject {
+        val arr = JSONArray()
+        com.ribbon.gateway.channel.ChannelRegistry.all().forEach { ch ->
+            val caps = com.ribbon.gateway.channel.capabilitiesOf(ch)
+            val refresh = ch.refreshPolicy()
+            arr.put(JSONObject()
+                .put("id", ch.id)
+                .put("displayName", ch.displayName)
+                .put("vendor", ch.vendor)
+                .put("supportsRefresh", caps.supportsRefresh)
+                .put("supportsCredits", caps.supportsCredits)
+                .put("supportsCheckin", caps.supportsCheckin)
+                .put("creditUnit", caps.creditUnit)
+                .put("refreshOneShot", refresh.oneShot)
+                .put("accounts", pool.byProvider(ch.id).size))
+        }
+        return ok(JSONObject().put("items", arr))
+    }
+
+    /** 各类操作的最近错误。 */
+    private fun errors(): JSONObject {
+        val arr = JSONArray()
+        pool.all().forEach { acc ->
+            errorsOf(acc.provider, acc.uid).let { if (it.length() > 0) arr.put(it.put("provider", acc.provider).put("uid", acc.uid)) }
+        }
+        return ok(JSONObject().put("items", arr))
+    }
+
+    /** 按渠道的健康率（近 N 次请求），用来定位真实流量里哪个渠道在失败。 */
+    private fun health(now: Long): JSONObject {
+        val arr = JSONArray()
+        pool.all().groupBy { it.provider }.forEach { (p, list) ->
+            arr.put(JSONObject()
+                .put("provider", p)
+                .put("accounts", list.size)
+                .put("usable", list.count { it.enabled && !it.authInvalid && !it.riskActive(now) })
+                .put("authInvalid", list.count { it.authInvalid })
+                .put("noCredits", list.count { it.credits == 0.0 })
+                .put("cooling", list.count { now < it.rateLimitedUntilMs }))
+        }
+        return ok(JSONObject().put("items", arr))
+    }
+
+    // ── 操作 ────────────────────────────────────────────────────────
+
+    /**
+     * 运维操作。body: {"op": "unblock|renew|credits|priority|enable|disable|remove|resetBreaker|resetAllBreakers",
+     * "provider": "...", "uid": "...", "value": ...}
+     */
+    private fun op(body: JSONObject?, now: Long): JSONObject {
+        val b = body ?: return err(400, "missing_body", "需要 JSON body")
+        val op = b.optString("op")
+        if (op == "resetAllBreakers") {
+            Breakers.default.resetAll()
+            return ok(JSONObject().put("op", op).put("done", true))
+        }
+        val provider = b.optString("provider")
+        val uid = b.optString("uid")
+        if (provider.isEmpty() || uid.isEmpty()) return err(400, "missing_param", "需要 provider 与 uid")
+        val acc = pool.get(provider, uid) ?: return err(404, "not_found", "账号不存在")
+        return when (op) {
+            "unblock" -> { ops.unblock(acc); done(op, provider, uid) }
+            "resetBreaker" -> { Breakers.default.clear(provider, uid); done(op, provider, uid) }
+            "priority" -> {
+                val v = b.optInt("value", -1)
+                if (v < 0) return err(400, "bad_value", "value 需为 0..999 的整数")
+                ops.setPriority(acc, v.coerceIn(0, 999)); done(op, provider, uid)
+            }
+            "enable" -> { ops.setEnabled(acc, true); done(op, provider, uid) }
+            "disable" -> { ops.setEnabled(acc, false); done(op, provider, uid) }
+            "remove" -> { ops.remove(acc); done(op, provider, uid) }
+            "renew" -> {
+                val r = kotlinx.coroutines.runBlocking { ops.renew(acc, true) }
+                ok(JSONObject().put("op", op).put("provider", provider).put("uid", uid)
+                    .put("renewed", r != null)
+                    .put("expiresAtMs", r?.expiresAtMs ?: JSONObject.NULL))
+            }
+            "credits" -> {
+                val r = kotlinx.coroutines.runBlocking { ops.refreshCredits(acc) }
+                ok(JSONObject().put("op", op).put("provider", provider).put("uid", uid)
+                    .put("result", r?.toString() ?: JSONObject.NULL))
+            }
+            else -> err(400, "unknown_op", "未知操作 $op")
+        }
+    }
+
+    // ── 工具 ────────────────────────────────────────────────────────
+
+    private fun breakerStateOf(acc: Account): Pair<BreakerState, Long> {
+        val key = acc.provider + "/" + acc.uid
+        val hit = Breakers.default.snapshot().firstOrNull { it.first == key }
+        return (hit?.second ?: BreakerState.CLOSED) to (hit?.third ?: 0L)
+    }
+
+    private fun breakerOf(acc: Account): BreakerState = breakerStateOf(acc).first
+
+    private fun errorsOf(provider: String, uid: String): JSONObject {
+        val j = JSONObject()
+        listOf(
+            com.ribbon.gateway.channel.ChannelErrors.CHAT,
+            com.ribbon.gateway.channel.ChannelErrors.CREDITS,
+            com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
+            com.ribbon.gateway.channel.ChannelErrors.REFRESH,
+            com.ribbon.gateway.channel.ChannelErrors.MODELS,
+        ).forEach { kind ->
+            com.ribbon.gateway.channel.ChannelErrors.snapshotFor(provider, uid, kind)?.let {
+                j.put(kind, JSONObject().put("message", it.message).put("atMs", it.atMs))
+            }
+        }
+        return j
+    }
+
+    private fun ok(data: JSONObject) = JSONObject().put("ok", true).put("data", data)
+    private fun err(code: Int, type: String, message: String) =
+        JSONObject().put("ok", false).put("code", code)
+            .put("error", JSONObject().put("type", type).put("message", message))
+
+    private fun done(op: String, provider: String, uid: String) =
+        ok(JSONObject().put("op", op).put("provider", provider).put("uid", uid).put("done", true))
+}

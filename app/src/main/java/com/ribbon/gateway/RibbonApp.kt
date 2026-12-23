@@ -53,6 +53,21 @@ class RibbonApp : Application() {
             pool, router, forwarder, runtime,
             // 对话路径 401 续期走 AccountStore.renewOne(force=true)，与手动/自动续期同一把锁
             renew = { acc -> com.ribbon.gateway.store.AccountStore.get(this).renewOne(acc, force = true) },
+            // 调试接口：开关关着或非本机来源一律 404
+            debugEnabled = { com.ribbon.gateway.data.NetworkPrefs.debugApi(this) },
+            debugApi = com.ribbon.gateway.server.DebugApi(
+                pool, router,
+                com.ribbon.gateway.server.DebugApi.Ops(
+                    unblock = { acc -> com.ribbon.gateway.store.AccountStore.get(this).unblockOne(acc) },
+                    renew = { acc, force -> com.ribbon.gateway.store.AccountStore.get(this).renewOne(acc, force) },
+                    refreshCredits = { acc -> com.ribbon.gateway.store.AccountStore.get(this).refreshCreditsSuspend(acc, silent = true) },
+                    setPriority = { acc, v -> com.ribbon.gateway.store.AccountStore.get(this).setPriority(acc.provider, acc.uid, v) },
+                    setEnabled = { acc, on ->
+                        com.ribbon.gateway.ui.adapter.UiBridge.pool.update(acc.provider, acc.uid) { it.copy(enabled = on) }
+                    },
+                    remove = { acc -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
+                ),
+            ),
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },
             bindAddress = {
                 if (com.ribbon.gateway.data.NetworkPrefs.allowLan(this)) "0.0.0.0" else "127.0.0.1"

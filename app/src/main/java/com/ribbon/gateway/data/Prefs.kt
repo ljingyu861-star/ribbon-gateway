@@ -13,6 +13,7 @@ object NetworkPrefs {
     private const val KEY_PORT = "port"
     private const val KEY_LAN = "allow_lan"
     private const val KEY_USER_STOPPED = "user_stopped"
+    private const val KEY_DEBUG = "debug_api"
     const val DEFAULT_PORT = 8790
     const val PORT_MIN = 1024
     const val PORT_MAX = 65535 - 9
@@ -24,6 +25,16 @@ object NetworkPrefs {
 
     fun setPort(ctx: Context, port: Int) {
         sp(ctx).edit().putInt(KEY_PORT, port).apply()
+    }
+
+    /**
+     * 调试接口（/v1/debug/*）是否开启。默认关。
+     * 开启后也只接受本机回环地址的请求——见 GatewayServer 的来源校验。
+     */
+    fun debugApi(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_DEBUG, false)
+
+    fun setDebugApi(ctx: Context, on: Boolean) {
+        sp(ctx).edit().putBoolean(KEY_DEBUG, on).apply()
     }
 
     fun allowLan(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_LAN, false)

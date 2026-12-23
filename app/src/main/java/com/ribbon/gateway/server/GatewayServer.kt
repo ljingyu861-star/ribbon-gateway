@@ -32,6 +32,10 @@ class GatewayServer(
      * 与手动/自动续期走同一把账号锁、同一段写回逻辑。默认 null = 不续期。
      */
     private val renew: (suspend (Account) -> Account?)? = null,
+    /** 调试接口；null = 不启用（默认）。 */
+    private val debugApi: DebugApi? = null,
+    /** 调试开关供应器，每次请求读最新值（设置页改了立即生效）。 */
+    private val debugEnabled: () -> Boolean = { false },
     /** API Key 供应器，每次鉴权读最新值。空串 = 不鉴权。 */
     private val apiKey: () -> String = { "" },
     /** 模型可见性供应器：/v1/models 只输出用户未关闭的模型。默认全可见。 */
@@ -260,7 +264,8 @@ class GatewayServer(
 
                 // 鉴权（/v1/ 下的路由需要 API Key）
                 val routePath = if (path.length > 1 && path.endsWith("/")) path.dropLast(1) else path
-                if (routePath.startsWith("/v1/") && !authorized(headers)) {
+                // 调试接口自己鉴权（开关 + 本机回环），不走 API Key
+                if (routePath.startsWith("/v1/") && !routePath.startsWith("/v1/debug") && !authorized(headers)) {
                     writeJson(output, 401, errorJson("invalid_api_key", "缺少或错误的 API Key"))
                     return
                 }
@@ -332,6 +337,25 @@ class GatewayServer(
         out: BufferedOutputStream, headers: Map<String, String>, query: String,
         socket: Socket,
     ) {
+        // 调试接口：开关关着、或不是本机回环来源，一律 404（不暴露接口存在）
+        if (path.startsWith("/v1/debug")) {
+            val api = debugApi
+            val loopback = socket.inetAddress?.isLoopbackAddress == true
+            if (api == null || !debugEnabled() || !loopback) {
+                writeJson(out, 404, errorJson("not_found", "未找到"))
+                return
+            }
+            val q = query.split("&").filter { it.isNotEmpty() }.associate {
+                val k = it.substringBefore("="); val v = it.substringAfter("=", "")
+                java.net.URLDecoder.decode(k, "UTF-8") to java.net.URLDecoder.decode(v, "UTF-8")
+            }
+            val json = if (body.isEmpty()) null else runCatching { JSONObject(body) }.getOrNull()
+            val resp = api.handle(method, path, q, json)
+            val code = if (resp?.optBoolean("ok", true) == true) 200 else resp?.optInt("code", 500) ?: 500
+            writeJson(out, code, resp ?: errorJson("debug_error", "调试接口无响应"))
+            return
+        }
+
         when {
             path == "/v1/chat/completions" && method == "POST" -> {
                 // 解析请求体
