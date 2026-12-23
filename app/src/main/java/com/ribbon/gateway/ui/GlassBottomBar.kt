@@ -220,7 +220,16 @@ fun GlassBottomBar(
     accent: Color,
     inactiveTint: Color,
     modifier: Modifier = Modifier,
+    /**
+     * 底栏窗口从第几个 tab 开始显示。底栏固定 5 个槽位，页面多于 5 个时，
+     * 滑到后面的页面窗口跟着往后挪，最后一个页面靠滑动到达。
+     */
+    windowStart: Int = 0,
 ) {
+    // 只显示窗口内的 tab；selectedIndex / pageOffset 都换算成窗口内的下标
+    val winItems = items.drop(windowStart).take(BottomBarWindow.SLOTS)
+    val winSelected = selectedIndex - windowStart
+    val winOffset = { pageOffset() - windowStart }
     val glassColor = remember(isDark) {
         if (isDark) Color(0xFF121212).copy(alpha = 0.42f)
         else Color(0xFFE9E9ED).copy(alpha = 0.55f)
@@ -237,7 +246,7 @@ fun GlassBottomBar(
 
     val barShape = remember { Capsule(RoundedCornerStyle.Continuous) }
     val indicatorShape = remember { Capsule(RoundedCornerStyle.Continuous) }
-    val n = items.size.coerceAtLeast(1)
+    val n = winItems.size.coerceAtLeast(1)
 
     val pressedIdx = remember { mutableStateOf<Int?>(null) }
     val pressing = remember { mutableStateOf(false) }
@@ -248,7 +257,7 @@ fun GlassBottomBar(
         if (pressing.value) return@LaunchedEffect
         val p = pressedIdx.value ?: return@LaunchedEffect
         withTimeoutOrNull(700) {
-            snapshotFlow { pageOffset() }.first { abs(it - p) < 0.02f }
+            snapshotFlow { winOffset() }.first { abs(it - p) < 0.02f }
         }
         if (pressedIdx.value == p) pressedIdx.value = null
     }
@@ -286,12 +295,12 @@ fun GlassBottomBar(
                 motor.arriveSpeedPx = LensArriveSpeed.toPx()
             }
             motor.dockWidthPx = dockWidthPx
-            motor.settle((pageOffset() + 0.5f) * tabWidthPx)
+            motor.settle((winOffset() + 0.5f) * tabWidthPx)
 
             launch {
                 snapshotFlow {
                     NavMotorInput(
-                        pageOffset = pageOffset(),
+                        pageOffset = winOffset(),
                         pressedIndex = pressedIdx.value,
                         dragPosition = dragPos.value,
                         live = live(),
@@ -313,7 +322,7 @@ fun GlassBottomBar(
                         val targetPx = when {
                             drag != null -> drag
                             pressed != null -> (pressed + 0.5f) * tabWidthPx
-                            else -> (pageOffset() + 0.5f) * tabWidthPx
+                            else -> (winOffset() + 0.5f) * tabWidthPx
                         }
                         val snapNow = reduceMotion || (live() && drag == null && pressed == null)
                         moving = motor.advance(dt, targetPx, pressing.value && !reduceMotion, snapNow)
@@ -445,8 +454,8 @@ fun GlassBottomBar(
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                items.forEachIndexed { i, (icon, label) ->
-                    val selected = i == (pressedNow ?: selectedIndex)
+                winItems.forEachIndexed { i, (icon, label) ->
+                    val selected = i == (pressedNow ?: winSelected)
                     val tint by animateColorAsState(
                         targetValue = if (selected) com.ribbon.gateway.ui.core.WbTheme.colors.textPrimary
                         else inactiveTint,
@@ -462,8 +471,8 @@ fun GlassBottomBar(
                             .weight(1f)
                             .fillMaxHeight()
                             .selectable(
-                                selected = selectedIndex == i,
-                                onClick = { onTap(i) },
+                                selected = winSelected == i,
+                                onClick = { onTap(i + windowStart) },
                                 role = androidx.compose.ui.semantics.Role.Tab,
                             ),
                         horizontalAlignment = Alignment.CenterHorizontally,
