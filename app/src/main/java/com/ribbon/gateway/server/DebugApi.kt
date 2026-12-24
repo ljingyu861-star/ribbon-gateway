@@ -34,6 +34,7 @@ class DebugApi(
         val remove: (Account) -> Unit,
         /** 读原始日志（每次尝试一行，含失败原文）。 */
         val logs: () -> List<String>,
+        val requestSummary: () -> Map<String, Any>,
     )
 
     /** 返回 null = 路径不是调试接口（交给主路由）。 */
@@ -52,6 +53,17 @@ class DebugApi(
                 sub == "/errors" && method == "GET" -> errors()
                 sub == "/health" && method == "GET" -> health(now)
                 sub == "/stats" && method == "GET" -> stats()
+                sub == "/summary" && method == "GET" -> {
+                    val s = ops.requestSummary()
+                    val rj = JSONObject()
+                    @Suppress("UNCHECKED_CAST")
+                    for ((k, v) in (s["failReasons"] as? List<Pair<String, Long>>).orEmpty()) rj.put(k, v)
+                    ok(JSONObject().put("note", "按「请求」统计（重启清零）：一次请求换多个号最终成功算一次成功")
+                        .put("totalRequests", s["totalRequests"])
+                        .put("okRequests", s["okRequests"])
+                        .put("successPct", s["successPct"])
+                        .put("failReasons", rj))
+                }
                 sub == "/logs" && method == "GET" -> {
                     val n = query["limit"]?.toIntOrNull() ?: 200
                     ok(JSONObject().put("items", JSONArray().apply {

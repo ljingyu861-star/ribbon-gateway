@@ -1,0 +1,35 @@
+package com.ribbon.gateway.store
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 策略拦截写回时「算不算账号风控」的检查用例。纯逻辑，CI 直接执行。
+ *
+ * 背景：buddy 11140「request illegal」是单次请求内容被拦截，和账号无关，
+ * 但原来一律标 riskFlagged → 好账号进「问题账号」页显示「风控中」。
+ */
+class PolicyDecisionTest {
+
+    @Test
+    fun `内容拦截不算账号风控`() {
+        assertFalse(PolicyDecision.isAccountRisk("""HTTP 403: {"code":11140,"msg":"request illegal"}"""))
+        assertFalse(PolicyDecision.isAccountRisk("内容违规，无法生成"))
+        assertFalse(PolicyDecision.isAccountRisk("prompt policy violation"))
+    }
+
+    @Test
+    fun `明确指向账号的风控才标风控`() {
+        assertTrue(PolicyDecision.isAccountRisk("""{"code":200109}"""))
+        assertTrue(PolicyDecision.isAccountRisk("账号已被封禁"))
+        assertTrue(PolicyDecision.isAccountRisk("非官方客户端调用"))
+        assertTrue(PolicyDecision.isAccountRisk("risk control triggered"))
+        assertTrue(PolicyDecision.isAccountRisk("account banned"))
+    }
+
+    @Test
+    fun `内容拦截的冷却不超过 5 分钟`() {
+        assertTrue(PolicyDecision.CONTENT_COOLDOWN_CAP_MS <= 5 * 60_000L)
+    }
+}

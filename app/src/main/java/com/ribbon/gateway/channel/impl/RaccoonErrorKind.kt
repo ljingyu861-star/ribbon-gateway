@@ -46,6 +46,9 @@ internal object RaccoonErrorKind {
             // 积分余额不足：是账号级额度问题，换一个号就能继续，必须判额度
             biz == BIZ_NO_CREDIT -> ErrorKind.Quota
             biz == 200003 -> ErrorKind.AuthInvalid
+            // 200114：「当前请求无权访问模型服务」——该账号没这个模型的权限。
+            // 属于模型级不可用，只冷却/剔除该模型，不要误标风控
+            biz == 200114 -> ErrorKind.ModelGone
             // 200108 与 200103 都是限流；200103 是实测拿到的 limiter_request_error
             biz == 200108 || biz == 200103 -> ErrorKind.RateLimited
             // 200109 风控封禁（非官方客户端/异常调用），不是普通限流

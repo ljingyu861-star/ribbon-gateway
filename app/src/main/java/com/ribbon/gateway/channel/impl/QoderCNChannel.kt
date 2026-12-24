@@ -216,6 +216,8 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
         return when {
             biz == 110 || biz == 402 || httpCode == 402 -> ErrorKind.Quota
+            // 112：实测回 403 带 pricingUrl（跳转定价页），是额度耗尽不是限流
+            biz == 112 -> ErrorKind.Quota
             biz == 10605 -> ErrorKind.Queued
             biz == 401 -> ErrorKind.AuthInvalid
             biz in setOf(418, 500, 502, 503, 504) ||

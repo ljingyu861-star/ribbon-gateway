@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import com.ribbon.gateway.channel.ErrorKind
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.store.ErrorClearPolicy
+import com.ribbon.gateway.store.PolicyDecision
 import com.ribbon.gateway.store.Account
 import com.ribbon.gateway.store.AccountPool
 import java.io.BufferedInputStream
@@ -1048,7 +1049,12 @@ class GatewayServer(
                         "所有账号均不可用（熔断或限流中）"))
                     return
                 }
-                if (finalOutcome.ok || finalOutcome.committed) return
+                if (finalOutcome.ok || finalOutcome.committed) {
+                    // 按「请求」统计：换号后成功也算这个请求成功
+                    runtime.noteRequestOutcome(true)
+                    return
+                }
+                runtime.noteRequestOutcome(false, finalOutcome.reason)
                 // 全部尝试失败且未写客户端：回滚粘性映射，写最终错误
                 rollbackStickyIfNeeded()
                 val type = finalOutcome.errorKind?.name?.lowercase() ?: when {
@@ -1290,12 +1296,24 @@ class GatewayServer(
                     lastErrorKind = kind.name, lastErrorMsg = reason,
                 )
                 // 策略拦截标风控，沿用限流冷却时长，到期自动解除
-                ErrorKind.PolicyBlocked -> latest.copy(
-                    riskFlagged = true,
-                    riskClearAt = (now + prefs.rateLimitCooldownMs)
-                        .coerceAtMost(now + prefs.accountCooldownCapMs),
-                    lastErrorKind = kind.name, lastErrorMsg = reason,
-                )
+                ErrorKind.PolicyBlocked ->
+                    if (PolicyDecision.isAccountRisk(reason)) {
+                        // 明确指向账号的风控（封禁/非官方客户端等）
+                        latest.copy(
+                            riskFlagged = true,
+                            riskClearAt = (now + prefs.rateLimitCooldownMs)
+                                .coerceAtMost(now + prefs.accountCooldownCapMs),
+                            lastErrorKind = kind.name, lastErrorMsg = reason,
+                        )
+                    } else {
+                        // 单次请求内容被拦截（如 buddy 11140 request illegal）：只短冷却，
+                        // 不标风控，免得污染问题账号页
+                        latest.copy(
+                            rateLimitedUntilMs = (now + minOf(prefs.rateLimitCooldownMs, PolicyDecision.CONTENT_COOLDOWN_CAP_MS))
+                                .coerceAtMost(now + prefs.accountCooldownCapMs),
+                            lastErrorKind = kind.name, lastErrorMsg = reason,
+                        )
+                    }
                 // 其余（含 ModelGone/ParamError）只记错误，不动账号状态
                 else -> latest.copy(lastErrorKind = kind.name, lastErrorMsg = reason)
             }

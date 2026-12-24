@@ -237,6 +237,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             else -> -1
         }
         return when {
+            // 810000：免费额度已用完（实测 message 写明「免费额度已用完」）
+            biz == 810000 -> ErrorKind.Quota
             biz == 410000 || biz == 400000 || biz == 401001 -> ErrorKind.AuthInvalid
             httpCode == 401 -> ErrorKind.AuthInvalid
             biz == 810001 -> ErrorKind.Unknown

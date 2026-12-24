@@ -243,6 +243,34 @@ class GatewayRuntime {
     }
 
     /** 加一条日志。 */
+    // ── 按「请求」统计（区别于按「尝试」）：一次请求换多个号最终成功只算一次成功 ──
+    @Volatile private var reqTotal = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var reqOk = java.util.concurrent.atomic.AtomicLong(0)
+    private val reqFailReasons = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+
+    /** 请求最终收口时调用：按客户端视角记一次结果。 */
+    fun noteRequestOutcome(ok: Boolean, reason: String = "") {
+        reqTotal.incrementAndGet()
+        if (ok) {
+            reqOk.incrementAndGet()
+        } else {
+            val label = reason.replace(Regex("https?://\\S+"), "URL")
+                .let { if (it.length > 80) it.take(80) else it }.ifEmpty { "未知" }
+            reqFailReasons.computeIfAbsent(label) { java.util.concurrent.atomic.AtomicLong(0) }.incrementAndGet()
+        }
+    }
+
+    fun requestSummary(): Map<String, Any> {
+        val t = reqTotal.get()
+        val o = reqOk.get()
+        return mapOf(
+            "totalRequests" to t, "okRequests" to o,
+            "successPct" to (if (t > 0) o * 100 / t else 0),
+            "failReasons" to reqFailReasons.entries.sortedByDescending { it.value.get() }
+                .take(20).map { it.key to it.value.get() },
+        )
+    }
+
     fun addLog(line: String) {
         logs.addFirst(line)
         while (logs.size > MAX_LOGS) logs.pollLast()
