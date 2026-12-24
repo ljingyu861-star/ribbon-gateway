@@ -275,8 +275,16 @@ class DebugApi(
         }
         val dArr = JSONArray()
         for (d in days.take(14)) {
+            val rj = JSONObject()
+            d.failReasons.entries.sortedByDescending { it.value }.take(12).forEach { (k, v) -> rj.put(k, v) }
             dArr.put(JSONObject().put("day", d.day).put("requests", d.requests)
-                .put("ok", d.ok).put("failed", d.failed).put("warn", d.warn))
+                .put("ok", d.ok).put("failed", d.failed).put("warn", d.warn)
+                .put("failReasons", rj)
+                .put("byChannel", JSONObject().apply {
+                    d.channels.forEach { (k, c) ->
+                        put(k, JSONObject().put("calls", c.calls).put("ok", c.ok).put("fail", c.fail))
+                    }
+                }))
         }
         return ok(JSONObject().put("channels30d", chArr)
             .put("failReasons30d", rArr).put("recentDays", dArr))
