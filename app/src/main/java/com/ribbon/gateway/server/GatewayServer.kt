@@ -43,6 +43,8 @@ class GatewayServer(
 ) {
     /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
     private val modelGoneCache = ModelGoneCache()
+    /** 「某渠道处理不了带图片的请求」的学习缓存（实测学习，不靠声明）。 */
+    private val imageUnsupportedCache = ImageUnsupportedCache()
 
     companion object {
         /** 请求体上限 32MB。超出直接 413，不读进内存。 */
@@ -411,9 +413,10 @@ class GatewayServer(
                 // 被分类成 ParamError。单个号这样是误判，换号就能好；连续多个号都这样
                 // 才认定确实是我们发错了，快速失败。
                 var consecutiveParamErrors = 0
-                // 连续「模型不可用」计数：同一个模型在同一个渠道上游不可用时，
-                // 换这个渠道的其它账号也一样不可用——试两个确认后就收口，别把号都试一遍
-                var consecutiveModelGone = 0
+                // 带图请求跳过「已知处理不了图片」的渠道（实测学习，不靠声明）
+                val reqHasImage = RequestShape.hasImage(json)
+                // 同一渠道连续「模型不可用」的次数：跨渠道候选链里按渠道分别计
+                val goneByProvider = HashMap<String, Int>()
                 var lastOutcome: Forwarder.ForwardOutcome? = null
                 // 单请求总时限：0 = 不限。超预算后不再开新一轮尝试。
                 val budgetMs = requestTimeoutMs
@@ -479,6 +482,10 @@ class GatewayServer(
                         // 已经试过的号（含 alt 换号时消费的）不再选：游标重置后重新扫到它时
                         // 没有这道检查就会重复发请求，白白消耗重试预算
                         if (nextKey !in untried) continue
+                        val nowMs = com.ribbon.gateway.core.TimeSource.millis()
+                        if (reqHasImage && imageUnsupportedCache.isUnsupported(next.provider, nowMs)) continue
+                        // 跨渠道候选链也查模型不可用缓存：不再白试已知回 1005 的渠道
+                        if (modelGoneCache.isGone(next.provider, router.modelFor(next, resolution), nowMs)) continue
                         val picked = router.pick(
                             candidates = listOf(next),
                             sessionKey = pickSession,
@@ -834,6 +841,9 @@ class GatewayServer(
                             if (resolution.group == null && resolution.provider != null) {
                                 modelGoneCache.clear(resolution.provider, resolution.model)
                             }
+                            // 实际成功的渠道 + 上游模型名
+                            modelGoneCache.clear(account.provider, model)
+                            if (reqHasImage) imageUnsupportedCache.clear(account.provider)
                             probeSettled = true
                             clearAccountError(account)
                             runtime.hitAccount(account.uid, account.provider)
@@ -937,9 +947,9 @@ class GatewayServer(
                             }
                             // 总时限真的用尽才收口；否则换下一个号继续故障转移。
                             if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) break
-                            // 超时不是参数错误、也不是模型不可用，两个计数都打断
+                            // 超时不是参数错误、也不是模型不可用，两类计数都打断
                             consecutiveParamErrors = 0
-                            consecutiveModelGone = 0
+                            goneByProvider.remove(account.provider)
                             continue
                         }
                         // 参数错误多半是我们发错了，换号也一样错；但上游也常把账号级问题
@@ -951,18 +961,22 @@ class GatewayServer(
                             continue
                         }
                         consecutiveParamErrors = 0
+                        // 渠道对带图请求回明确的图片错误：记住它，之后带图请求不再选它
+                        if (reqHasImage && imageUnsupportedCache.looksLikeImageFailure(outcome.reason)) {
+                            imageUnsupportedCache.mark(account.provider, com.ribbon.gateway.core.TimeSource.millis())
+                        }
                         if (kind == ErrorKind.ModelGone) {
-                            consecutiveModelGone++
-                            if (consecutiveModelGone >= 2) {
-                                // 两个号都不可用 = 模型级的，记缓存，后续请求直接收口
-                                if (resolution.group == null && resolution.provider != null) {
-                                    modelGoneCache.markGone(
-                                        resolution.provider, resolution.model, com.ribbon.gateway.core.TimeSource.millis())
-                                }
-                                break
+                            // 按渠道分别计：同一渠道两个号都不可用 = 这个渠道没有这个模型，
+                            // 记缓存（键用该渠道的上游模型名），本请求跳过它的剩余账号、继续试别的渠道。
+                            // 原来是整单收口，跨渠道链会把后面的渠道一起漏掉。
+                            val n = (goneByProvider[account.provider] ?: 0) + 1
+                            goneByProvider[account.provider] = n
+                            if (n >= 2) {
+                                modelGoneCache.markGone(
+                                    account.provider, model, com.ribbon.gateway.core.TimeSource.millis())
                             }
                         } else {
-                            consecutiveModelGone = 0
+                            goneByProvider.remove(account.provider)
                         }
                     } finally {
                         // 转发异常尚未结束时按本地未完成收口；已结束则不重复写
