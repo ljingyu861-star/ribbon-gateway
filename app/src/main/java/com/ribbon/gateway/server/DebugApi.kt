@@ -32,6 +32,8 @@ class DebugApi(
         val setPriority: (Account, Int) -> Unit,
         val setEnabled: (Account, Boolean) -> Unit,
         val remove: (Account) -> Unit,
+        /** 读原始日志（每次尝试一行，含失败原文）。 */
+        val logs: () -> List<String>,
     )
 
     /** 返回 null = 路径不是调试接口（交给主路由）。 */
@@ -50,6 +52,12 @@ class DebugApi(
                 sub == "/errors" && method == "GET" -> errors()
                 sub == "/health" && method == "GET" -> health(now)
                 sub == "/stats" && method == "GET" -> stats()
+                sub == "/logs" && method == "GET" -> {
+                    val n = query["limit"]?.toIntOrNull() ?: 200
+                    ok(JSONObject().put("items", JSONArray().apply {
+                        ops.logs().take(n).forEach { put(it) }
+                    }))
+                }
                 sub == "/op" && method == "POST" -> op(body, now)
                 else -> err(404, "no_such_debug_endpoint", "未知调试接口 $method $sub")
             }

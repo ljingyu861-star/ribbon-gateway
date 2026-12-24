@@ -67,6 +67,7 @@ class RibbonApp : Application() {
                             .setOneEnabled(acc.provider, acc.uid, on)
                     },
                     remove = { acc: com.ribbon.gateway.store.Account -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
+                    logs = { runtime.logs.toList() },
                 ),
             ),
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },
