@@ -1116,10 +1116,12 @@ class GatewayServer(
                 runtime.records.toList().take(200).forEach { r ->
                     arr.put(JSONObject()
                         .put("model", r.model)
+                        .put("provider", r.provider)
                         .put("account", r.accountKey)
                         .put("ok", r.ok)
                         .put("duration_ms", r.elapsedMs)
-                        .put("at", r.atMs))
+                        .put("at", r.atMs)
+                        .put("error", r.error))
                 }
                 writeJson(out, 200, JSONObject().put("requests", arr))
             }
