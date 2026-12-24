@@ -169,6 +169,9 @@ object DailyLogStore {
     }
 
     /** 在计数锁内取不可变快照，随后磁盘 IO 在锁外执行。 */
+    /** 供调试接口读取：所有日汇总（含渠道分布与失败原因）。只读拷贝。 */
+    fun snapshotDays(): List<DayStats> = synchronized(lock) { days.values.sortedByDescending { it.day } }
+
     private fun snapshotLocked(): Snapshot = Snapshot(
         file = file,
         version = changeVersion,

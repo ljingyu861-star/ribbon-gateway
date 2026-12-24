@@ -12,7 +12,7 @@ import org.json.JSONObject
  * 调试接口（`/v1/debug/` 下）：把网关内部状态摊开，并允许做运维操作。
  *
  * **只在调试模式开着、且请求来自本机回环地址时可用**，否则一律 404
- * （见 [GatewayServer] 的入口校验）。账号输出走 [Account.toJson]，不含凭据。
+ * （见 [GatewayServer] 的入口校验）。账号输出走 [safeJson]——去掉凭据字段后输出。
  *
  * 查：账号全字段与主状态、熔断器、路由解析、渠道能力、各类最近错误、汇总。
  * 操作：重置熔断、解除账号标记、强制续期、强制查额度、改优先级、启停、删除。
@@ -49,6 +49,7 @@ class DebugApi(
                 sub == "/channels" && method == "GET" -> channels()
                 sub == "/errors" && method == "GET" -> errors()
                 sub == "/health" && method == "GET" -> health(now)
+                sub == "/stats" && method == "GET" -> stats()
                 sub == "/op" && method == "POST" -> op(body, now)
                 else -> err(404, "no_such_debug_endpoint", "未知调试接口 $method $sub")
             }
@@ -94,7 +95,7 @@ class DebugApi(
         all.take(limit).forEach { acc ->
             val st = breakerStateOf(acc)
             val status = AccountStatusKind.of(acc, now, st.first, st.second)
-            arr.put(acc.toJson()
+            arr.put(safeJson(acc)
                 .put("status", status.kind.name)
                 .put("statusDetail", status.detail)
                 .put("needsManual", status.needsManual)
@@ -114,7 +115,7 @@ class DebugApi(
         val acc = pool.get(provider, uid) ?: return err(404, "not_found", "账号不存在")
         val st = breakerStateOf(acc)
         val status = AccountStatusKind.of(acc, now, st.first, st.second)
-        return ok(acc.toJson()
+        return ok(safeJson(acc)
             .put("status", status.kind.name)
             .put("statusDetail", status.detail)
             .put("needsManual", status.needsManual)
@@ -247,6 +248,40 @@ class DebugApi(
         }
     }
 
+    /**
+     * 按日/按渠道的真实请求统计与失败原因——用来解释日志页的健康率。
+     * 口径：成功 = requests 里 ok 的部分（百分比即日志页显示的百分比）。
+     */
+    private fun stats(): JSONObject {
+        val days = com.ribbon.gateway.data.DailyLogStore.snapshotDays()
+        val ch = LinkedHashMap<String, IntArray>() // 0=calls 1=ok 2=fail 3=warn
+        val reasons = LinkedHashMap<String, Int>()
+        for (d in days.take(30)) {
+            for ((name, c) in d.channels) {
+                val cur = ch.getOrPut(name) { IntArray(4) }
+                cur[0] += c.calls; cur[1] += c.ok; cur[2] += c.fail
+            }
+            d.failReasons.forEach { (k, v) -> reasons[k] = (reasons[k] ?: 0) + v }
+        }
+        val chArr = JSONArray()
+        ch.entries.sortedByDescending { it.value[0] }.forEach { (k, v) ->
+            chArr.put(JSONObject().put("provider", k).put("calls", v[0])
+                .put("ok", v[1]).put("failed", v[2]).put("warn", v[3])
+                .put("successPct", if (v[0] > 0) v[1] * 100 / v[0] else 0))
+        }
+        val rArr = JSONArray()
+        reasons.entries.sortedByDescending { it.value }.take(25).forEach { (k, v) ->
+            rArr.put(JSONObject().put("reason", k).put("count", v))
+        }
+        val dArr = JSONArray()
+        for (d in days.take(14)) {
+            dArr.put(JSONObject().put("day", d.day).put("requests", d.requests)
+                .put("ok", d.ok).put("failed", d.failed).put("warn", d.warn))
+        }
+        return ok(JSONObject().put("channels30d", chArr)
+            .put("failReasons30d", rArr).put("recentDays", dArr))
+    }
+
     // ── 工具 ────────────────────────────────────────────────────────
 
     private fun breakerStateOf(acc: Account): Pair<BreakerState, Long> {
@@ -271,6 +306,29 @@ class DebugApi(
             }
         }
         return j
+    }
+
+    /**
+     * 脱敏的账号 JSON：[Account.toJson] 含 access_token / refresh_token，
+     * 调试接口绝不能把凭据原文吐出来（即便是本机回环）。
+     */
+    private fun safeJson(acc: Account): JSONObject {
+        val j = acc.toJson()
+        val hasAt = acc.accessToken.isNotEmpty()
+        val hasRt = acc.refreshToken.isNotEmpty()
+        j.remove("access_token")
+        j.remove("refresh_token")
+        return j
+            .put("hasAccessToken", hasAt)
+            .put("hasRefreshToken", hasRt)
+            .put("expiresAtMs", acc.expiresAtMs)
+            .put("refreshExpiresAtMs", acc.refreshExpiresAtMs)
+            .put("authInvalid", acc.authInvalid)
+            .put("lastErrorKind", acc.lastErrorKind)
+            .put("lastErrorMsg", acc.lastErrorMsg)
+            .put("rateLimitedUntilMs", acc.rateLimitedUntilMs)
+            .put("riskFlagged", acc.riskFlagged)
+            .put("riskClearAt", acc.riskClearAt)
     }
 
     private fun ok(data: JSONObject) = JSONObject().put("ok", true).put("data", data)
