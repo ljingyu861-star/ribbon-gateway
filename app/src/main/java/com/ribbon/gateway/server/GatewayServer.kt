@@ -43,6 +43,13 @@ class GatewayServer(
 ) {
     /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
     private val modelGoneCache = ModelGoneCache()
+    /** 上游响应头静默超时的短冷却：2 分钟（不超过用户设定的冷却上限）。 */
+    private fun prefsShortCoolMs(): Long =
+        com.ribbon.gateway.data.StrategyPrefs.accountCooldownCapMs
+            .let { if (it > 0L) minOf(2 * 60_000L, it) else 2 * 60_000L }
+
+    private fun nowLocal(): Long = com.ribbon.gateway.core.TimeSource.millis()
+
     /** 「某渠道处理不了带图片的请求」的学习缓存（实测学习，不靠声明）。 */
     private val imageUnsupportedCache = ImageUnsupportedCache()
 
@@ -486,8 +493,12 @@ class GatewayServer(
                         if (reqHasImage && imageUnsupportedCache.isUnsupported(next.provider, nowMs)) continue
                         // 跨渠道候选链也查模型不可用缓存：不再白试已知回 1005 的渠道
                         if (modelGoneCache.isGone(next.provider, router.modelFor(next, resolution), nowMs)) continue
+                        // 从池里重读最新账号，不用请求开始时的快照：快照里的 rateLimitedUntilMs
+                        // 是请求开始那一刻的值，本请求刚写进去的冷却在快照里看不到，
+                        // 会导致「额度耗尽/超时」的号被同一个请求反复选中。
+                        val fresh = pool.get(next.provider, next.uid) ?: next
                         val picked = router.pick(
-                            candidates = listOf(next),
+                            candidates = listOf(fresh),
                             sessionKey = pickSession,
                             strategy = effectiveStrategy,
                             groupKey = resolution.group?.id.orEmpty(),
@@ -944,6 +955,14 @@ class GatewayServer(
                             if (outcome.upstreamSilent && !outcome.aborted) {
                                 router.reportResult(account, false)
                                 probeSettled = true
+                                // 上游 25 秒不回响应头 = 当前不响应：写一段短冷却（5 分钟封顶）。
+                                // 原来只推熔断计数（要 3 次才熔断），导致同一个号连续超时、每次白等 25 秒。
+                                val coolMs = prefsShortCoolMs()
+                                pool.update(account.provider, account.uid) { cur ->
+                                    val until = (nowLocal() + coolMs)
+                                        .coerceAtLeast(cur.rateLimitedUntilMs)
+                                    cur.copy(rateLimitedUntilMs = until)
+                                }
                             }
                             // 总时限真的用尽才收口；否则换下一个号继续故障转移。
                             if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) break
