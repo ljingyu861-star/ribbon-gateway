@@ -1083,7 +1083,10 @@ class GatewayServer(
                     .put("accounts_usable", usable)
                     .put("in_flight", runtime.inFlightSnapshot().size)
                     .put("uptime_ms",
-                        if (runtime.startedAt > 0) now - runtime.startedAt else 0))
+                        if (runtime.startedAt > 0) now - runtime.startedAt else 0)
+                    // 调试接口诊断：方便确认开关是否生效（不含敏感信息）
+                    .put("debug_switch", debugEnabled())
+                    .put("debug_wired", debugApi != null))
             }
             path == "/v1/route" && method == "GET" -> {
                 val perProvider = pool.all().groupingBy { it.provider }.eachCount()
