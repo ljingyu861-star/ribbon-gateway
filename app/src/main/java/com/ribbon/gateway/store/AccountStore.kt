@@ -134,39 +134,8 @@ class AccountStore(
                     e.message ?: e.javaClass.simpleName,
                 )
             }
-            // 凭据失效的判定与对话路径同一套规则（CreditsHealth）：
-            // 401 能续期就先续期（走 renewOne，与手动/自动续期同一个实现），续期成功不标；
-            // 不能续期或续期失败才标失效。403 等一律不标。
-            // 用池内最新状态判 canRenew：传入的 acc 是快照，期间用户可能已解除失效
-            val accNow = pool.get(acc.provider, acc.uid) ?: acc
-            when (val d = CreditsHealth.decide(result, canRenew = renewEligible(accNow))) {
-                CreditsHealth.Decision.None -> Unit
-                CreditsHealth.Decision.TryRenew -> {
-                    val renewed = runCatching { renewOne(acc) }.getOrNull()
-                    if (renewed == null) {
-                        pool.update(acc.provider, acc.uid) {
-                            it.copy(
-                                authInvalid = true,
-                                lastErrorKind = "AuthInvalid",
-                                lastErrorMsg = CreditsHealth.reasonOf(result) + "（续期未成功）",
-                            )
-                        }
-                    }
-                    // 续期成功：用新凭据再查一次，这次的结果才可信
-                    val retry = renewed?.let { ch.credits(it) } ?: result
-                    val info2 = retry.creditsOrNull()
-                    writeCreditResult(acc, info2, reportError = !silent)
-                    refreshCheckinStatusIfSupported(acc)
-                    return info2
-                }
-                is CreditsHealth.Decision.MarkDead -> pool.update(acc.provider, acc.uid) {
-                    it.copy(
-                        authInvalid = true,
-                        lastErrorKind = "AuthInvalid",
-                        lastErrorMsg = d.reason,
-                    )
-                }
-            }
+            // 额度查询结果不动账号健康（见 CreditsHealth）：401 只说明查不到额度，
+            // 不说明不能对话；续期失败还可能把一次性票账号误标死。
             val info = result.creditsOrNull()
             writeCreditResult(acc, info, reportError = !silent)
             refreshCheckinStatusIfSupported(acc)
