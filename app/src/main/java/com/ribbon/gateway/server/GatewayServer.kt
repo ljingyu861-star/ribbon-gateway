@@ -516,9 +516,13 @@ class GatewayServer(
                         if (untried.isEmpty()) break
                         // 睡到最近冷却/熔断到期再选；无事件且永久不可用才收口
                         val now = com.ribbon.gateway.core.TimeSource.millis()
+                        // 从池里重读：ordered 是请求开始时的快照，看不到刚写进池子的冷却时间。
+                        // 用旧快照算 nextReadyDelayMs 会得出「没有冷却」→ readyIn=null →
+                        // 误判「所有号永久不可用」直接 503，明明号几分钟后就冷却完了。
+                        val freshOrdered = ordered.map { pool.get(it.provider, it.uid) ?: it }
                         val readyIn = router.nextReadyDelayMs(
-                            ordered, resolution.model, resolution.group, now)
-                        if (readyIn == null && ordered.none { it.isAvailable }) break
+                            freshOrdered, resolution.model, resolution.group, now)
+                        if (readyIn == null && freshOrdered.none { it.isAvailable }) break
                         val left = if (budgetMs > 0L) deadlineAt - now else Long.MAX_VALUE
                         if (left <= 0L) break
                         val sleepMs = minOf(readyIn ?: 250L, left, waitBudgetMs - waitedMs)
@@ -596,7 +600,9 @@ class GatewayServer(
                         val altCandidates = ordered.filter {
                             (it.provider + "/" + it.uid) in untried
                         }.sortedBy { gate.inFlightOf(com.ribbon.gateway.data.Gate.key(it.provider, it.uid)) }
-                        for (alt in altCandidates) {
+                        for (alt0 in altCandidates) {
+                            // 从池里重读最新状态：ordered 是请求开始时的快照，看不到刚写入的冷却
+                            val alt = pool.get(alt0.provider, alt0.uid) ?: alt0
                             if (!alt.isAvailable) continue
                             // 换 alt 也要过冷却与熔断：目标模型冷却中或熔断打开的号不换
                             val altModel = router.modelFor(alt, resolution)
