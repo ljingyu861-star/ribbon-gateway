@@ -334,7 +334,7 @@ open class WorkBuddyBase(
             // 模型存在但当前账号类型无权限：只冷却/剔除该模型，不封禁整号。
             biz == 11158 || biz == 11102 -> ErrorKind.ModelGone
             biz == 11101 -> ErrorKind.ParamError
-            httpCode == 401 -> ErrorKind.AuthInvalid
+            // 401 交给通用分类器：非结构化（HTML/空体）的 401 归 Unknown，不误标凭据失效
             httpCode == 403 || httpCode == 429 -> ErrorKind.RateLimited
             else -> ErrorClassifier.classify(httpCode, text)
         }

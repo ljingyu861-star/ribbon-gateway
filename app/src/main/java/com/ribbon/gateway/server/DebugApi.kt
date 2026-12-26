@@ -240,6 +240,21 @@ class DebugApi(
         }
         val provider = b.optString("provider")
         val uid = b.optString("uid")
+        if (op == "clearModuleErrors") {
+            // 清指定模块的历史错误记录（不影响账号健康字段）。参数：provider 必填，uid 可选
+            val targetUid = b.optString("uid").ifEmpty { null }
+            val modules = b.optJSONArray("modules")?.let { arr ->
+                (0 until arr.length()).map { arr.optString(it) }
+            } ?: listOf(
+                com.ribbon.gateway.channel.ChannelErrors.REFRESH,
+                com.ribbon.gateway.channel.ChannelErrors.CREDITS,
+            )
+            val targets = if (targetUid != null) listOfNotNull(pool.get(provider, targetUid)) else pool.byProvider(provider)
+            for (acc in targets) for (m in modules) {
+                com.ribbon.gateway.channel.ChannelErrors.clearFor(provider, acc.uid, m)
+            }
+            return ok(JSONObject().put("op", op).put("clearedAccounts", targets.size))
+        }
         if (provider.isEmpty() || uid.isEmpty()) return err(400, "missing_param", "需要 provider 与 uid")
         val acc = pool.get(provider, uid) ?: return err(404, "not_found", "账号不存在")
         return when (op) {

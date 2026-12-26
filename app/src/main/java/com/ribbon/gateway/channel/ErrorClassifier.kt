@@ -25,6 +25,10 @@ object ErrorClassifier {
             if (kind != null) return kind
         }
 
+        // ②b 401 非结构化响应（nginx 返回 HTML 页、或空体）：
+        //     是上游接入层拒绝，不是账号凭据失效——实测好账号回 HTML 401 被误标死
+        if (code == 401 && parsed == null) return ErrorKind.Unknown
+
         // ③ 模型级 403（无该模型权限）不按账号级拦截处理
         if (code == 403 && "model" in body.lowercase()) return ErrorKind.ModelGone
 
