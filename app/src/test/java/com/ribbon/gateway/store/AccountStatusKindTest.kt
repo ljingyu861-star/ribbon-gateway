@@ -74,8 +74,11 @@ class AccountStatusKindTest {
     }
 
     @Test
-    fun `无额度：冷却类`() {
-        assertEquals(AccountStatusKind.Kind.COOLING, AccountStatusKind.of(acc(credits = 0.0), now, null).kind)
+    fun `无额度：单独一类，不算冷却（不会自动恢复）`() {
+        val s = AccountStatusKind.of(acc(credits = 0.0), now, null)
+        assertEquals(AccountStatusKind.Kind.NO_CREDITS, s.kind)
+        assertTrue("要列出：${s.kind}", AccountStatusKind.shouldList(s))
+        assertFalse("无额度不需要人工确认：${s.needsManual}", s.needsManual)
     }
 
     @Test

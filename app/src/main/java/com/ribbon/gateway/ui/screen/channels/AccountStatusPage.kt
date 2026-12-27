@@ -173,6 +173,15 @@ class AccountStatusPage : WbPage {
                                 store.unblockOne(acc)
                                 com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
                                 accounts = store.snapshot()
+                                // 再查一次额度：如果上游已发额度，点一次就恢复；
+                                // 仍为 0 说明确实没额度（需要充值），不是没恢复成功
+                                scope.launch {
+                                    runCatching {
+                                        com.ribbon.gateway.store.AccountStore.get(context)
+                                            .refreshCreditsSuspend(acc, silent = true)
+                                    }
+                                    accounts = store.snapshot()
+                                }
                             },
                             onDelete = { pendingDelete = acc },
                         )
@@ -209,6 +218,7 @@ private fun kindLabel(kind: com.ribbon.gateway.store.AccountStatusKind.Kind): St
     com.ribbon.gateway.store.AccountStatusKind.Kind.BREAKING -> "熔断中"
     com.ribbon.gateway.store.AccountStatusKind.Kind.DISABLED -> "已停用"
     com.ribbon.gateway.store.AccountStatusKind.Kind.COOLING -> "冷却中"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS -> "无额度"
     com.ribbon.gateway.store.AccountStatusKind.Kind.FINE -> "正常"
 }
 

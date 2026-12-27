@@ -32,6 +32,9 @@ object AccountStatusKind {
         /** 限流/额度用尽的冷却中，到时间自动恢复。 */
         COOLING,
 
+        /** 账号当前没有额度（上游返回 0），需要充值或等上游发放；不会自动恢复。 */
+        NO_CREDITS,
+
         /** 没有任何异常。 */
         FINE,
     }
@@ -60,7 +63,8 @@ object AccountStatusKind {
         breaker == BreakerState.HALF_OPEN -> Status(Kind.BREAKING, "半开试探中", false)
         !acc.enabled -> Status(Kind.DISABLED, "已停用", false)
         now < acc.rateLimitedUntilMs -> Status(Kind.COOLING, "冷却中，" + remain(now, acc.rateLimitedUntilMs), false)
-        acc.credits == 0.0 -> Status(Kind.COOLING, "无额度", false)
+        // 无额度单独一类：它不是「等一会就好」的冷却，需要充值或等上游发额度
+        acc.credits == 0.0 -> Status(Kind.NO_CREDITS, "无额度（上游返回 0），充值或等上游发放后会自动恢复", false)
         else -> Status(Kind.FINE, "", false)
     }
 
