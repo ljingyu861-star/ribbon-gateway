@@ -15,8 +15,8 @@ import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
-import com.ribbon.gateway.channel.auth.LoomyDesktopLogin
-import com.ribbon.gateway.channel.auth.OAuthProtocol
+import com.ribbon.gateway.channel.auth.LoomyLogin
+import com.ribbon.gateway.channel.auth.SmsProtocol
 import com.ribbon.gateway.channel.auth.OAuthStart
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
@@ -39,7 +39,7 @@ import java.util.UUID
  * Loomy（科大讯飞星火）：对话走 loomyad.xunfei.cn，账号走 account.xfinfr.com。
  * 业务码 "000000" 为成功；鉴权用 Authorization Bearer + token 双头；模型名带倍率需拆分。
  */
-object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, OAuthProtocol {
+object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabilities, SmsProtocol {
 
     override val capabilities = ChannelCapabilities(
         // 每日额度手动初始化（points/first-login），幂等：已领返回 alreadyProcessed
@@ -59,7 +59,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     override val displayName = "Loomy"
     override val vendor = "讯飞 · 免费积分"
     override val brandColor = 0xFF2F6BFF
-    override val loginKind = Channel.LoginKind.OAUTH
+    override val loginKind = Channel.LoginKind.SMS
 
     /** 主域名（含 /api/v1 前缀）。业务端点实测 8~10 次全部 200，稳定。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
@@ -413,103 +413,28 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
         else -> null
     }
 
-    // ── 客户端 OAuth 登录（loomy.xunfei.cn /api/auth/desktop）────────────
+    // ── 短信登录（account.xfinfr.com）──────────────────────────────────
 
-    /** 本次登录的 PKCE 上下文；[OAuthProtocol] 整个渠道共用一个实例。 */
-    private var pending: LoomyDesktopLogin.StartResult.Ok? = null
+    /** 发码返回的 msgid，按手机号暂存，提交时回传。 */
+    private val pendingMsgIds = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    /**
-     * 打开授权页。
-     *
-     * 上游跳自定义协议 `loomy-desktop://auth/callback`，WebView 拦到后交给
-     * [complete]；用户在授权页关掉时传空串，这里按「等待」处理再轮询几次。
-     */
-    override suspend fun start(): OAuthStart = withContext(Dispatchers.IO) {
-        val r = LoomyDesktopLogin.start()
-        if (r is LoomyDesktopLogin.StartResult.Fail) error(r.message)
-        val ok = r as LoomyDesktopLogin.StartResult.Ok
-        pending = ok
-        OAuthStart(
-            authUrl = ok.authUrl,
-            // 自定义协议回调：WebView 按 scheme 拦，不走本机端口
-            callbackPrefix = "",
-            waitForCallback = true,
-            expectState = ok.state,
-            // 必须走内置 WebView：系统浏览器打不开 loomy-desktop://，只会跳失败
-            customSchemeCallback = true,
-        )
+    /** POST /login/phone/sendMsgCode，param = {ccode:"86", phone, expire:300}。 */
+    override suspend fun sendCode(phone: String): Unit = withContext(Dispatchers.IO) {
+        when (val r = LoomyLogin.sendCode(phone)) {
+            is LoomyLogin.SendResult.Ok -> {
+                pendingMsgIds[phone] = r.msgId
+                Unit
+            }
+            is LoomyLogin.SendResult.Fail -> error(r.message)
+        }
     }
 
-    /**
-     * 用回调 URL 换账号。
-     *
-     * [payload] 三种形态：
-     * - 内置 WebView 拦下的完整回调地址（`loomy-desktop://auth/callback?code=…`）；
-     * - 用户从网页「复制登录凭证」后粘贴的同一格式地址；
-     * - null/空串 —— 用户关掉授权页，轮询 token 端点等上游完成授权。
-     */
-    override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
-        val p = pending ?: return@withContext null
-        val url = payload.orEmpty()
-        val code = LoomyDesktopLogin.codeOf(url)
-        // 回调里的 state 对不上就丢弃，防止串号
-        val state = LoomyDesktopLogin.stateOf(url)
-        if (code.isNotEmpty() && state.isNotEmpty() && state != p.state) {
-            RLog.w("Loomy", "回调 state 不匹配，忽略本次授权")
-            return@withContext null
-        }
-        // 粘贴的内容不是回调地址（上游只给了一个码）时，按 code 直接换票
-        val raw = if (code.isEmpty()) url.trim() else code
-        var result = LoomyDesktopLogin.exchange(p.requestId, raw, p.codeVerifier)
-        // 没拿到 code（用户关掉授权页）时轮询几次：上游可能已完成授权
-        if (result is LoomyDesktopLogin.ExchangeResult.Pending && raw.isEmpty()) {
-            val deadline = TimeSource.millis() + POLL_WINDOW_MS
-            while (result is LoomyDesktopLogin.ExchangeResult.Pending &&
-                TimeSource.millis() < deadline
-            ) {
-                kotlinx.coroutines.delay(POLL_INTERVAL_MS)
-                result = LoomyDesktopLogin.exchange(p.requestId, "", p.codeVerifier)
-            }
-        }
-        pending = null
-        when (result) {
-            is LoomyDesktopLogin.ExchangeResult.Ok -> {
-                LoomyDesktopLogin.confirmInstalled(
-                    p.requestId, p.codeVerifier, result.completionToken)
-                val info = LoomyDesktopLogin.userInfo(result.session, result.cookie)
-                    ?: error(
-                        "凭据刚才验通了，现在又取不到用户信息（来源 ${result.source}）。" +
-                            "可能是上游会话被顶掉，请重试登录"
-                    )
-                LoomyDesktopLogin.build(
-                    result.session, info,
-                    cookie = result.cookie,
-                    expiresAtMs = result.expiresAtMs,
-                )
-            }
-            is LoomyDesktopLogin.ExchangeResult.NeedConfirm -> {
-                // 客户端的真实顺序：token → confirmInstalled → model-session。
-                // exchange 里抢在确认安装前取的那次没取到，这里按顺序补。
-                LoomyDesktopLogin.confirmInstalled(
-                    p.requestId, p.codeVerifier, result.completionToken)
-                val ms = LoomyDesktopLogin.sessionAfterConfirm(result.cookie)
-                    ?: error(
-                        "换票成功、也确认了安装，但 model-session 仍取不到 session。" +
-                            "Cookie 键=" + result.cookie.split(";")
-                            .map { it.trim().substringBefore("=") }
-                            .filter { it.isNotEmpty() }
-                    )
-                val info = LoomyDesktopLogin.userInfo(ms.session, result.cookie)
-                    ?: error("model-session 取到了 session，但 auth/me 不认它，请把这个提示发出来")
-                LoomyDesktopLogin.build(
-                    ms.session, info,
-                    cookie = result.cookie,
-                    expiresAtMs = ms.expiresAtMs,
-                )
-            }
-            is LoomyDesktopLogin.ExchangeResult.Pending ->
-                if (raw.isEmpty()) null else error("登录凭证无效或已过期，请重新登录")
-            is LoomyDesktopLogin.ExchangeResult.Fail -> error(result.message)
+    /** POST /login/phone/checkCode，param = {ccode:"86", phone, mcode, msgid, expire:1209600}。 */
+    override suspend fun submit(phone: String, code: String): Account = withContext(Dispatchers.IO) {
+        val msgId = pendingMsgIds.remove(phone) ?: error("请先获取短信验证码")
+        when (val r = LoomyLogin.loginByCode(phone, code, msgId)) {
+            is LoomyLogin.LoginResult.Ok -> r.account
+            is LoomyLogin.LoginResult.Fail -> error(r.message)
         }
     }
 

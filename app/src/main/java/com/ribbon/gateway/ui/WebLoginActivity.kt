@@ -35,8 +35,6 @@ class WebLoginActivity : android.app.Activity() {
         const val EXTRA_SKIP_ENV_INJECT = "skip_env_inject"
         const val EXTRA_POLL_ONLY = "poll_only"
 
-        /** true = 上游回跳自定义协议（如 loomy-desktop://），页内要给「完成登录」按钮。 */
-        const val EXTRA_CUSTOM_SCHEME = "custom_scheme"
 
         /** true = 本渠道明确需要桌面 UA；默认走本机移动 UA。 */
         const val EXTRA_DESKTOP_UA = "desktop_ua"
@@ -181,7 +179,6 @@ class WebLoginActivity : android.app.Activity() {
         private const val EXTRA_CAPTURE_COOKIE_DOMAIN = "dsh.capture_cookie_domain"
 
         /** 桌面端自定义协议回调前缀；带 code= 时拦下当回调交付。 */
-        private const val CUSTOM_SCHEME_PREFIX = "loomy-desktop://"
 
         private fun deliverCaptured(body: String?) {
             val cb = pendingCaptured
@@ -206,7 +203,6 @@ class WebLoginActivity : android.app.Activity() {
             cookieEvidenceHost: String = "",
             callerListens: Boolean = false,
             pollOnly: Boolean = false,
-            customScheme: Boolean = false,
             onResult: (String?) -> Unit
         ) {
             synchronized(resultClaimed) {
@@ -245,8 +241,7 @@ class WebLoginActivity : android.app.Activity() {
                     .putExtra(EXTRA_SSO_TICKET_KEYS, ssoTicketKeys)
                     .putExtra(EXTRA_COOKIE_EVIDENCE_HOST, cookieEvidenceHost)
                     .putExtra(EXTRA_CALLER_LISTENS, callerListens)
-                    .putExtra(EXTRA_POLL_ONLY, pollOnly)
-                    .putExtra(EXTRA_CUSTOM_SCHEME, customScheme))
+                    .putExtra(EXTRA_POLL_ONLY, pollOnly))
             }.onFailure { deliver(null) }
         }
 
@@ -466,8 +461,6 @@ class WebLoginActivity : android.app.Activity() {
     /** poll 型授权页：只展示网页，禁止 hook/探测自动交付（换票由调用方轮询）。 */
     private var pollOnly = false
 
-    /** 上游回跳自定义协议（loomy-desktop://）：页内显示「完成登录」按钮。 */
-    private var customScheme = false
 
     /** 渠道明确要求桌面 UA 时才用 [desktopUaString]。 */
     private var desktopUa = false
@@ -818,7 +811,6 @@ class WebLoginActivity : android.app.Activity() {
         realUa = extras?.getBooleanExtra(EXTRA_REAL_UA, true) != false
         skipEnvInject = extras?.getBooleanExtra(EXTRA_SKIP_ENV_INJECT, false) == true
         pollOnly = extras?.getBooleanExtra(EXTRA_POLL_ONLY, false) == true
-        customScheme = extras?.getBooleanExtra(EXTRA_CUSTOM_SCHEME, false) == true
         desktopUa = extras?.getBooleanExtra(EXTRA_DESKTOP_UA, false) == true
         callerListens = extras?.getBooleanExtra(EXTRA_CALLER_LISTENS, false) == true
         expectState = extras?.getStringExtra(EXTRA_EXPECT_STATE).orEmpty()
@@ -885,19 +877,6 @@ class WebLoginActivity : android.app.Activity() {
             btnDone.visibility = View.VISIBLE
             btnDone.text = "确认登录"
             btnDone.setOnClickListener { cancelAndFinish() }
-        }
-        if (customScheme) {
-            // 上游回跳自定义协议：自动跳转会被本机拦下（无注册者），但拦下的回调
-            // 已经交付。这里给个按钮，让用户卡住时有路可走 —— 点它会触发页面自己的
-            // 「打开 Loomy」跳转，那次跳转同样会被 intercept 拦下当回调交付。
-            btnDone.visibility = View.VISIBLE
-            btnDone.text = "完成登录"
-            btnDone.setOnClickListener {
-                statusView.visibility = View.VISIBLE
-                statusView.text = "正在从网页取回登录凭据…"
-                statusView.setTextColor(getColor(R.color.text_secondary))
-                triggerDesktopCallback()
-            }
         }
         if (cookieEvidenceHost.isNotEmpty() && !captureMode && cookieDomain.isEmpty()) {
             btnDone.visibility = View.VISIBLE
@@ -2304,21 +2283,6 @@ class WebLoginActivity : android.app.Activity() {
     private fun intercept(url: String): Boolean {
         if (url.isEmpty()) return false
 
-        // 自定义协议回调（如 Loomy 的 loomy-desktop://auth/callback?code=…）：
-        // 桌面端协议在本机没有注册者，交给系统只会失败，直接拦下当回调交付。
-        if (url.startsWith(CUSTOM_SCHEME_PREFIX) && url.contains("code=") && !delivered) {
-            appendDiag("自定义协议回调拦下：${url.take(120)}")
-            delivered = true
-            setResult(RESULT_OK, Intent().putExtra(EXTRA_CALLBACK_URL, url))
-            deliver(url)
-            // 必须收页：换票在后台跑，结果显示在授权面板里。留着这一页会盖住
-            // 面板，用户只看到「正在完成登录」却不知道成没成。
-            statusView.visibility = View.VISIBLE
-            statusView.text = "已拿到登录凭据，正在完成登录…"
-            statusView.setTextColor(getColor(R.color.text_secondary))
-            finish()
-            return true
-        }
 
         if (urlCredKeys.isNotEmpty()) {
             val hit = urlCredKeys.any { url.contains("$it=") }
@@ -2402,63 +2366,6 @@ class WebLoginActivity : android.app.Activity() {
             statusView.text = getString(R.string.weblogin_auth_done_not_finished)
             statusView.setTextColor(getColor(R.color.warn))
         }, 60_000)
-    }
-
-    /**
-     * 触发上游页面自己的「打开客户端」跳转，让它再发一次 `loomy-desktop://` 回调。
-     *
-     * 页面授权完成后本来会自动跳，但自动跳转有时赶在 WebView 就绪前、或被页面自己
-     * 的超时判定吞掉。这里按页面实际渲染出的按钮点一次，跳转会被 [intercept] 拦下
-     * 当回调交付。找不到按钮时提示用户回页面点「打开 Loomy」。
-     */
-    private fun triggerDesktopCallback() {
-        val js = """
-(function(){
-  var els = document.querySelectorAll('button,a,div[role="button"]');
-  var hit = null;
-  for (var i = 0; i < els.length; i++) {
-    var t = (els[i].textContent || '').trim();
-    if (t === '打开 Loomy' || t.indexOf('打开') === 0 || t.indexOf('打开客户端') === 0) {
-      hit = els[i]; break;
-    }
-  }
-  if (hit) { hit.click(); return 'clicked'; }
-  // 按钮还没渲染（页面仍在轮询状态）：退而求其次，找页面里现成的回调地址
-  var m = document.body.innerHTML.match(/loomy-desktop:\/\/auth\/callback\?[^"'\s<>]+/);
-  if (m) { return 'url:' + m[0]; }
-  return 'none';
-})();
-""".trimIndent()
-        runCatching {
-            web.evaluateJavascript(js, android.webkit.ValueCallback { r ->
-                val v = r?.trim()?.trim('"').orEmpty()
-                appendDiag("触发页内回调跳转：$v")
-                when {
-                    v.startsWith("url:") -> {
-                        val url = v.removePrefix("url:")
-                        if (!intercept(url)) {
-                            statusView.text = "已从网页取到登录凭据，正在完成登录…"
-                        }
-                    }
-                    v == "clicked" -> {
-                        statusView.text = "已触发跳转，正在取回登录凭据…"
-                        // 页面跳转是异步的：兜底再扫一次地址，WebView 没拦到也不至于卡死
-                        web.postDelayed({
-                            if (isFinishing || isDestroyed || delivered) return@postDelayed
-                            statusView.text = "还没取到登录凭据，请回到网页点「打开 Loomy」"
-                            statusView.setTextColor(getColor(R.color.warn))
-                        }, 4_000)
-                    }
-                    else -> {
-                        statusView.text = "网页上还没出现「打开 Loomy」，请完成网页登录后再点一次"
-                        statusView.setTextColor(getColor(R.color.warn))
-                    }
-                }
-            })
-        }.onFailure {
-            statusView.text = "无法操作网页，请回到网页手动点「打开 Loomy」"
-            statusView.setTextColor(getColor(R.color.warn))
-        }
     }
 
     private fun cancelAndFinish() {
