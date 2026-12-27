@@ -17,7 +17,6 @@ import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
 import com.ribbon.gateway.channel.auth.LoomyLogin
 import com.ribbon.gateway.channel.auth.SmsProtocol
-import com.ribbon.gateway.channel.auth.OAuthStart
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.Http
@@ -63,10 +62,6 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     /** 主域名（含 /api/v1 前缀）。业务端点实测 8~10 次全部 200，稳定。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
-
-    /** complete 阶段没拿到回调时的轮询窗口与间隔。 */
-    private const val POLL_WINDOW_MS = 30_000L
-    private const val POLL_INTERVAL_MS = 3_000L
 
     /** 会话校验通过后本地到期时间顺延的时长。 */
     private const val SESSION_EXTEND_MS = 30 * 24 * 3600_000L
