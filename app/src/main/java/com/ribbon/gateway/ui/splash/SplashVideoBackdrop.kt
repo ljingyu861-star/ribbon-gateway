@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -37,12 +38,16 @@ fun splashVideoBackdrop(): Boolean {
         // VideoView 默认按比例「完整显示」在给定区域里（会留黑边），
         // 这里按「铺满」算一个放大倍数，把黑边裁到屏幕外。
         var coverScale by remember { mutableFloatStateOf(1f) }
+        // prepared 之前不显示：第一帧先按 scale=1 显示、回调到了再突然放大 →
+        // 开屏背景会「抖一下」。改成准备好时同一帧设好 scale 并显示。
+        var ready by remember { mutableStateOf(false) }
         AndroidView(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
                     scaleX = coverScale
                     scaleY = coverScale
+                    alpha = if (ready) 1f else 0f
                 },
             factory = { ctx ->
                 VideoView(ctx).apply {
@@ -60,6 +65,7 @@ fun splashVideoBackdrop(): Boolean {
                         val fitH = vh * fit
                         coverScale = maxOf(boxW / fitW, boxH / fitH)
                         start()
+                        ready = true
                     }
                 }
             },
