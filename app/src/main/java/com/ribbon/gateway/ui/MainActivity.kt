@@ -7,10 +7,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
@@ -96,27 +94,17 @@ class MainActivity : ComponentActivity() {
                         WbTabItem(Icons.Filled.Warning, "账号状态", AccountStatusPage()),
                     )
                 }
-                // 开屏（星尘汇聚）盖在主界面之上：只播一次，退场后移除
-                var showSplash by remember { mutableStateOf(true) }
-                Box(Modifier.fillMaxSize()) {
-                    WbAppRoot(
-                        tabs = pages,
-                        darkTheme = true,
-                        pagerState = pagerState,
-                        wallpaper = {
-                            // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark
-                            com.ribbon.gateway.ui.core.WbDefaultWallpaper(
-                                light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
-                            )
-                        },
-                    )
-                    if (showSplash) {
-                        com.ribbon.gateway.ui.splash.StardustSplash(
-                            reduceMotion = reduceNow,
-                            onDone = { showSplash = false },
+                WbAppRoot(
+                    tabs = pages,
+                    darkTheme = true,
+                    pagerState = pagerState,
+                    wallpaper = {
+                        // 浅色主题用提亮版壁纸；该 lambda 在 WbTheme 内执行，能读到当前 isDark
+                        com.ribbon.gateway.ui.core.WbDefaultWallpaper(
+                            light = !com.ribbon.gateway.ui.core.WbTheme.colors.isDark,
                         )
-                    }
-                }
+                    },
+                )
             }
         }
     }
