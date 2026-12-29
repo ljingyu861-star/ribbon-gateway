@@ -72,7 +72,10 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
      * 恰好落在真实失效之后，探活回 401/100002 → 静默断链。
      * 用户看到的是「用了两周后突然全部 401」。
      */
-    private val SESSION_EXTEND_MS = com.ribbon.gateway.channel.auth.LoomyLogin.SESSION_TTL_SECONDS * 1000L
+    // 必须是 const：object 的属性按声明顺序初始化，capabilities 在上面第 48 行
+    // 就引用了它，写成 val 会编译期报「must be initialized」。
+    private const val SESSION_EXTEND_MS =
+        com.ribbon.gateway.channel.auth.LoomyLogin.SESSION_TTL_SECONDS * 1000L
 
     /** 业务成功码。注意是**字符串**，不是数字 0。 */
     private const val OK_CODE = "000000"
