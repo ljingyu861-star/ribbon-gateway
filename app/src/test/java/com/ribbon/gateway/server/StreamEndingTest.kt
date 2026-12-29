@@ -24,6 +24,31 @@ class StreamEndingTest {
     }
 
     @Test
+    fun `给了终止性 finish_reason 后连接非干净关闭：仍算正常结束`() {
+        // 千问办公发完 finish_reason 就关流，连接不一定干净关闭（读会抛 IOException）
+        assertEquals(StreamEnding.End.NORMAL,
+            StreamEnding.of(doneSeen = false, finishReason = "stop",
+                interrupted = true, clientGone = false))
+        assertEquals(StreamEnding.End.NORMAL,
+            StreamEnding.of(doneSeen = false, finishReason = "length",
+                interrupted = true, clientGone = false))
+    }
+
+    @Test
+    fun `没给 finish_reason 时读流出错仍然是中断`() {
+        assertEquals(StreamEnding.End.INTERRUPTED,
+            StreamEnding.of(doneSeen = false, finishReason = "",
+                interrupted = true, clientGone = false))
+    }
+
+    @Test
+    fun `客户端断开优先于 finish_reason`() {
+        assertEquals(StreamEnding.End.CLIENT_GONE,
+            StreamEnding.of(doneSeen = false, finishReason = "stop",
+                interrupted = true, clientGone = true))
+    }
+
+    @Test
     fun `读到 DONE 正常结束；客户端断开优先；读流出错算中断`() {
         assertEquals(StreamEnding.End.NORMAL,
             StreamEnding.of(true, "", false, false))

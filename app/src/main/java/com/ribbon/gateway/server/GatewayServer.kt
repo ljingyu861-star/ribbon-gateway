@@ -822,14 +822,14 @@ class GatewayServer(
                         val outcome = if (streaming) {
                             runBlocking {
                                 forwarder.forward(channel, account, json, out,
-                                    firstFrameTimeoutMs = attemptFirstMs)
+                                    firstFrameTimeoutMs = attemptFirstMs, socket = socket)
                             }
                         } else if (budgetMs > 0L) {
                             val left = (deadlineAt - startedAt).coerceAtLeast(1L)
                             val r = runBlocking {
                                 kotlinx.coroutines.withTimeoutOrNull(left) {
                                     forwarder.forward(channel, account, json, out,
-                                        headerTimeoutMs = attemptFirstMs)
+                                        headerTimeoutMs = attemptFirstMs, socket = socket)
                                 }
                             }
                             r ?: Forwarder.ForwardOutcome(

@@ -35,11 +35,19 @@ object StreamEnding {
      */
     enum class End { NORMAL, TRUNCATED, INTERRUPTED, CLIENT_GONE }
 
+    /** 终止性的 finish_reason：上游用它表示「这次回答到这里结束」。 */
+    private val TERMINAL = setOf("stop", "length", "tool_calls", "function_call", "content_filter")
+
     fun of(doneSeen: Boolean, finishReason: String, interrupted: Boolean, clientGone: Boolean): End = when {
         clientGone -> End.CLIENT_GONE
         doneSeen -> End.NORMAL
+        // 上游给了终止性的 finish_reason 就说明它认为回答已结束——**优先于 interrupted**：
+        // 千问办公这类渠道发完 finish_reason 就关流，连接不一定干净关闭
+        // （chunked 缺终止块 / RST / 被 idle 看门狗关），此时读会抛 IOException。
+        // 若让 interrupted 优先，这类完整回答仍会被判成中断，修复等于不生效。
+        finishReason in TERMINAL -> End.NORMAL
         interrupted -> End.INTERRUPTED
-        // 上游给了结束原因就是正常结束，只是没发 [DONE]
+        // 非终止性的 finish_reason（理论上不会出现）保守按正常结束处理
         finishReason.isNotEmpty() -> End.NORMAL
         else -> End.TRUNCATED
     }

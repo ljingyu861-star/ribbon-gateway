@@ -166,6 +166,7 @@ class Forwarder {
         out: BufferedOutputStream,
         firstFrameTimeoutMs: Long = 0L,
         headerTimeoutMs: Long = 0L,
+        socket: java.net.Socket? = null,
     ): ForwardOutcome {
         val wantStream = body.optBoolean("stream", false)
         val startedAt = TimeSource.millis()
@@ -319,8 +320,11 @@ class Forwarder {
                         reason = "上游首帧超时（${firstFrameMs / 1000} 秒无数据）")
                 }
                 var interrupted = false
-                var clientGone = false
-                var headWritten = false
+                // 跨线程可见：心跳线程与客户端写看门狗都在别的线程读这两个值，
+                // 普通局部 var 没有 happens-before 边，理论上会一直读到旧值
+                // （心跳永远不发 → 退化成「思考中突然中断」）。
+                val clientGone = java.util.concurrent.atomic.AtomicBoolean(false)
+                val headWritten = java.util.concurrent.atomic.AtomicBoolean(false)
                 var doneSeen = false
                 // 上游给过的 finish_reason：有些渠道（如千问办公）发完它就直接关流、
                 // 从不发 [DONE]。只认 [DONE] 会把完整回答判成截断。
@@ -353,7 +357,7 @@ class Forwarder {
                         runCatching { Thread.sleep(5_000) }
                         if (heartbeatStop.get()) break
                         val now = TimeSource.millis()
-                        if (!StreamHeartbeat.shouldSend(headWritten, lastActivity.get(), lastClientWrite.get(), now)) continue
+                        if (!StreamHeartbeat.shouldSend(headWritten.get(), lastActivity.get(), lastClientWrite.get(), now)) continue
                         try {
                             synchronized(out) {
                                 out.write(": keep-alive\n\n".toByteArray(Charsets.US_ASCII))
@@ -368,6 +372,23 @@ class Forwarder {
                         }
                     }
                 }, "stream-heartbeat").apply { isDaemon = true; start() }
+                // 客户端写看门狗：写客户端没有任何超时能打断（soTimeout 只约束读）。
+                // 客户端停读时 TCP 窗口写满，write 永久阻塞 → worker、闸门槽、串行锁、
+                // 熔断试探槽全部泄漏，64 个 worker 占满后网关整体无响应。
+                // 按「距上次成功写客户端多久」判定，关 socket 解除阻塞写。
+                val writeWatchdog = if (socket != null) timeoutScheduler.scheduleWithFixedDelay(
+                    {
+                        if (ClientWriteWatchdog.shouldAbort(
+                                headWritten.get(), lastClientWrite.get(), clientGone.get(),
+                                TimeSource.millis())) {
+                            RLog.w("Forwarder", "客户端超过 " +
+                                (ClientWriteWatchdog.STALL_MS / 1000) + " 秒未读，关连接解除阻塞写")
+                            runCatching { socket.close() }
+                        }
+                    },
+                    ClientWriteWatchdog.CHECK_INTERVAL_MS, ClientWriteWatchdog.CHECK_INTERVAL_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                ) else null
                 try {
                     val eventSequence = sequence {
                         if (firstEvent != null) yield(firstEvent)
@@ -380,9 +401,9 @@ class Forwarder {
                             // 写 [DONE] 时客户端可能已断开：归 clientGone，不能记成「转发中断」
                             try {
                                 synchronized(out) {
-                                    if (!headWritten) {
+                                    if (!headWritten.get()) {
                                         out.write(head)
-                                        headWritten = true
+                                        headWritten.set(true)
                                     }
                                     out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
                                     out.flush()
@@ -390,7 +411,7 @@ class Forwarder {
                                 lastClientWrite.set(TimeSource.millis())
                             } catch (io: java.io.IOException) {
                                 RLog.w("Forwarder", "客户端断开，[DONE] 未写出")
-                                clientGone = true
+                                clientGone.set(true)
                             }
                             break
                         }
@@ -402,7 +423,7 @@ class Forwarder {
                                     finishReason = StreamEnding.finishReasonOf(frame)
                                 }
                                 val errPayload = errorPayloadOf(frame, event.data)
-                                if (errPayload != null && !headWritten) {
+                                if (errPayload != null && !headWritten.get()) {
                                     // 错误先到且未写头：按失败返回，调用方换号
                                     return ForwardOutcome(
                                         false, errPayload.third, errPayload.first, errPayload.second,
@@ -420,10 +441,10 @@ class Forwarder {
                             // 写客户端与读上游分开捕获：写失败 = 客户端断开（中止）
                             try {
                                 synchronized(out) {
-                                    if (!headWritten) {
+                                    if (!headWritten.get()) {
                                         out.write(head)
                                         out.flush()
-                                        headWritten = true
+                                        headWritten.set(true)
                                     }
                                     out.write(toSseFrame(event.data))
                                     out.flush()
@@ -431,7 +452,7 @@ class Forwarder {
                                 lastClientWrite.set(TimeSource.millis())
                             } catch (io: java.io.IOException) {
                                 RLog.w("Forwarder", "客户端断开，停止转发")
-                                clientGone = true
+                                clientGone.set(true)
                                 break
                             }
                         }
@@ -445,13 +466,13 @@ class Forwarder {
                     heartbeatStop.set(true)
                     heartbeatThread.interrupt()
                     idleWatchdog?.cancel(false)
+                    writeWatchdog?.cancel(false)
                     runCatching { result.stream.close() }
                 }
-                if (!headWritten) {
-                    // 上游一帧都没给：未写客户端，按失败处理可换号
-                    return ForwardOutcome(false, 502, reason = "上游未返回内容")
-                }
-                if (clientGone) {
+                // 客户端断开优先于「上游未返回内容」：首帧写客户端就抛 IOException 时
+                // headWritten 仍是 false，若先判 !headWritten 会返回 committed=false，
+                // 调用方会换下一个号继续发上游请求——客户端已经不在了，白烧重试预算与上游额度。
+                if (clientGone.get()) {
                     return ForwardOutcome(
                         false, 200, reason = "客户端断开",
                         promptTokens = usage?.prompt ?: 0L,
@@ -461,15 +482,19 @@ class Forwarder {
                         committed = true, aborted = true,
                     )
                 }
-                val ending = StreamEnding.of(doneSeen, finishReason, interrupted, clientGone)
+                if (!headWritten.get()) {
+                    // 上游一帧都没给：未写客户端，按失败处理可换号
+                    return ForwardOutcome(false, 502, reason = "上游未返回内容")
+                }
+                val ending = StreamEnding.of(doneSeen, finishReason, interrupted, clientGone.get())
                 // 上游给了 finish_reason 就说明它认为回答已结束，只是没发 [DONE]：
                 // 由网关补发 [DONE]，客户端才能正常收尾（否则每次都收到一个错误帧）。
                 if (ending == StreamEnding.End.NORMAL && !doneSeen) {
                     try {
                         synchronized(out) {
-                            if (!headWritten) {
+                            if (!headWritten.get()) {
                                 out.write(head)
-                                headWritten = true
+                                headWritten.set(true)
                             }
                             out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
                             out.flush()
@@ -479,7 +504,21 @@ class Forwarder {
                         RLog.i("Forwarder", "上游给了 finish_reason=$finishReason 未发 [DONE]，已补发")
                     } catch (io: java.io.IOException) {
                         RLog.w("Forwarder", "补发 [DONE] 失败，客户端已断开")
-                        clientGone = true
+                        clientGone.set(true)
+                    }
+                    // 补发时客户端已断开：必须按 aborted 收口。
+                    // 否则 ending 早在补发前就算成了 NORMAL，后面 ok=true、reason=""，
+                    // 网关会把它当成功（记成功、写粘性、清熔断），而客户端根本没收到 [DONE]。
+                    // 与另两条断开路径（上游发 [DONE] 写失败、普通帧写失败）同一口径。
+                    if (clientGone.get()) {
+                        return ForwardOutcome(
+                            false, 200, reason = "客户端断开",
+                            promptTokens = usage?.prompt ?: 0L,
+                            completionTokens = usage?.completion ?: 0L,
+                            cachedTokens = usage?.cached ?: 0L,
+                            totalTokens = usage?.total ?: 0L,
+                            committed = true, aborted = true,
+                        )
                     }
                 }
                 // 干净 EOF、既没 [DONE] 也没 finish_reason = 上游截断：不补 DONE、不记成功。
@@ -492,7 +531,7 @@ class Forwarder {
                 // 流没有正常结束（截断或中断）：关连接前给客户端写一个错误帧，
                 // 否则客户端收到的正文是半截的、却无从知道是被截断了。不加 [DONE]。
                 val abnormalEnd = truncatedReason.isNotEmpty() || interrupted
-                if (abnormalEnd && StreamTruncation.shouldWriteErrorFrame(headWritten, doneSeen, clientGone)) {
+                if (abnormalEnd && StreamTruncation.shouldWriteErrorFrame(headWritten.get(), doneSeen, clientGone.get())) {
                     val reason = when {
                         truncatedReason.isNotEmpty() -> truncatedReason
                         else -> "上游流中断"
