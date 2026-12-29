@@ -492,7 +492,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * 多张图片上游不校验数量，这里只带第一张，其余丢弃（与上游 4011 相比，取舍偏向能用）。
      */
     private fun splitUserContent(raw: Any?): Pair<String, Any?>? {
-        if (raw is String) return (if (raw.isEmpty()) null else raw) to null
+        // 空串直接判不可用（与数组分支「文本与图片都空」同口径）
+        if (raw is String) return if (raw.isEmpty()) null else (raw to null)
         if (raw !is JSONArray) return null
         val text = StringBuilder()
         var image: Any? = null
