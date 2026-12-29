@@ -1088,8 +1088,12 @@ class GatewayServer(
                     return
                 }
                 if (finalOutcome.ok || finalOutcome.committed) {
-                    // 按「请求」统计：换号后成功也算这个请求成功
-                    runtime.noteRequestOutcome(true)
+                    // 按「请求」统计：换号后成功也算这个请求成功。
+                    // 但 committed 只表示「已经写了客户端」，不代表成功：
+                    // 上游截断、流中断、客户端断开都是 committed=true && ok=false，
+                    // 原先一律记成功，会让成功率统计失真（客户端断开也算成功）。
+                    // 收口仍然照旧（committed 就不重试、不再写 502）。
+                    runtime.noteRequestOutcome(finalOutcome.ok, finalOutcome.reason)
                     return
                 }
                 runtime.noteRequestOutcome(false, finalOutcome.reason)

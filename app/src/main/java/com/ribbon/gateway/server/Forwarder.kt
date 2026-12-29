@@ -39,8 +39,14 @@ class Forwarder {
         return sink.toByteArray()
     }
 
-    /** 首帧超时看门狗：到期主动关流，解除底层阻塞读取。 */
-    private val timeoutScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+    /**
+     * 首帧超时看门狗 / 空闲看门狗 / 客户端写看门狗共用：到期主动关流，解除底层阻塞读取。
+     *
+     * 不能用单线程：所有请求的首帧关流任务、空闲检测、客户端写看门狗都排在这一个线程上，
+     * 而 `stream.close()` 在坏网络上可能阻塞数秒——一个慢 close 会让其它几十个流的
+     * 超时保护整体延后，等于临时放大所有超时，极端情况退化成死等。
+     */
+    private val timeoutScheduler = java.util.concurrent.Executors.newScheduledThreadPool(4) { r ->
         Thread(r, "forwarder-timeout").apply { isDaemon = true }
     }
 
@@ -317,7 +323,9 @@ class Forwarder {
                     runCatching { result.stream.close() }
                     return ForwardOutcome(
                         false, 504,
-                        reason = "上游首帧超时（${firstFrameMs / 1000} 秒无数据）")
+                        // 按**实际等待时长**报：firstLeft 是扣掉响应头耗时后的剩余，
+                        // 响应头慢 24 秒就只剩 1 秒，报「25 秒无数据」会让人以为网关等了 25 秒。
+                        reason = "上游首帧超时（响应头已到，${firstLeft.coerceAtLeast(0L) / 1000} 秒内无首帧）")
                 }
                 var interrupted = false
                 // 跨线程可见：心跳线程与客户端写看门狗都在别的线程读这两个值，
