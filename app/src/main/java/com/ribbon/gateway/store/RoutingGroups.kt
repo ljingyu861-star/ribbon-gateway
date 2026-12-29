@@ -33,6 +33,7 @@ data class RoutingGroup(
         COST_FIRST,
     }
 
+
     /** 对外暴露的模型名。 */
     val exposedId: String get() = "group/$id"
 

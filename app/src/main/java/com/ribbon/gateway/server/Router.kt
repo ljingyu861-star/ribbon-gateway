@@ -150,11 +150,17 @@ class Router(
         val groupName = if (explicitGroup) raw.removePrefix("group/") else raw
         val group = com.ribbon.gateway.data.RoutingGroups.findAny(groupName)
         if (group != null && group.enabled && group.members.isNotEmpty()) {
-            // 组成员是 provider/model 对；国际版 auto 按 default-model 查账号缓存。
+            // 组成员是 provider/model 对。
+            //
+            // 候选**不能**要求「账号的 knownModels 里记录过这个模型名」——
+            // 那只是「这个号拉到过模型表」，不是「这个号能用这个模型」。
+            // 实测：1091 个账号里 1043 个的 knownModels 为空（没对话过就没拉过表），
+            // 按旧口径路由组只剩几个候选号，它们一冷却就报「所有账号都在冷却」，
+            // 而其余 1000 多个正常号根本没被考虑。
+            // 与 provider/model 路径同口径：按渠道取可用账号，
+            // 模型名写法交给 modelFor / cachedModel 兜底。
             val accounts = pool.usable().filter { acc ->
-                group.members.any { member ->
-                    member.provider == acc.provider && cachedModel(acc, member.model) != null
-                }
+                group.members.any { member -> member.provider == acc.provider }
             }
             // 组内一个号都没有时不退回 provider 解析，报「组内无可用号」。
             // model 兜底取第一个成员；实际发送时按选中账号用 [modelFor] 取对应成员的 model。
@@ -252,9 +258,12 @@ class Router(
             val nowMs = com.ribbon.gateway.core.TimeSource.millis()
             fun hasLiveModel(acc: Account): Boolean {
                 val targets = when {
+                    // 与候选过滤同口径：直接列出组内该渠道的成员模型名，
+                    // 不要求 knownModels 记录过。旧写法让 knownModels 为空的账号
+                    // targets 恒为空 → return true，模型冷却判定对它失效，
+                    // 会选中一个目标模型正在冷却的号、白发一次请求。
                     group != null -> membersByProvider?.get(acc.provider).orEmpty().filter { m ->
-                        (strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0) &&
-                            cachedModel(acc, m.model) != null
+                        (strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0)
                     }.map { cachedModel(acc, it.model) ?: routedModel(it.provider, it.model) }
                     requestedModel.isNotEmpty() -> listOf(requestedModel)
                     else -> acc.knownModels
@@ -311,11 +320,13 @@ class Router(
     fun modelFor(account: Account, resolution: Resolution): String {
         val group = resolution.group ?: return resolution.model
         val now = com.ribbon.gateway.core.TimeSource.millis()
-        // 该账号在组内可用的成员：模型存在且未处于模型冷却中；均衡策略排除 weight=0
+        // 该账号在组内可用的成员：同渠道、未处于模型冷却中；均衡策略排除 weight=0。
+        // 不要求「knownModels 记录过这个模型名」——那只是拉没拉过模型表，
+        // 不是能不能用。旧写法让 knownModels 为空的账号一个成员都不合格，
+        // 直接退回 resolution.model（可能与选中成员不符）。
         fun eligible(m: com.ribbon.gateway.store.GroupMember): Boolean =
             m.provider == account.provider &&
-                (group.strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0) &&
-                cachedModel(account, m.model) != null
+                (group.strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0)
         val usable = group.members.filter { m ->
             eligible(m) && !account.modelCooling(
                 cachedModel(account, m.model) ?: routedModel(m.provider, m.model), now)
@@ -323,8 +334,12 @@ class Router(
         // 全部成员都在冷却时退回优先级最小者，让上游返回真实错误而不是本地空转
         val member = usable.minByOrNull { it.priority }
             ?: group.members.filter { eligible(it) }.minByOrNull { it.priority }
-        return member?.let { selected -> cachedModel(account, selected.model) }
-            ?: resolution.model
+        // 模型名优先用账号缓存里的真实写法（大小写/完整 id），
+        // 没记录过就用 routedModel 兜底——不能为 null 时直接退回 resolution.model，
+        // 那是另一个成员的模型名，发出去会对不上。
+        return member?.let { selected ->
+            cachedModel(account, selected.model) ?: routedModel(selected.provider, selected.model)
+        } ?: resolution.model
     }
 
     /** 账号的唯一键。与 [com.ribbon.gateway.store.StickySessionStore] 的存储格式一致。 */
@@ -344,11 +359,14 @@ class Router(
     ): List<Account> {
         if (list.size <= 1) return list
         // 账号在组内的最优成员（priority 最小）；无组返回 null
+        // 与 resolve 的候选过滤同口径：不要求 knownModels 记录过该模型名。
+        // 旧写法下 knownModels 为空的账号 memberOf 恒为 null：
+        // FAILOVER 全部排到最后（Int.MAX_VALUE），BALANCED 的 weighted 直接为空 →
+        // orderBy 返回**空候选列表**，整个路由组无号可用。
         fun memberOf(acc: Account): com.ribbon.gateway.store.GroupMember? =
             group?.members?.filter { m ->
                 m.provider == acc.provider &&
-                    (strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0) &&
-                    cachedModel(acc, m.model) != null
+                    (strategy != com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED || m.weight > 0)
             }?.minByOrNull { it.priority }
         return when (strategy) {
             com.ribbon.gateway.store.RoutingGroup.Strategy.ROUND_ROBIN -> {
