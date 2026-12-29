@@ -271,7 +271,11 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     private fun buildAnthropicBody(openai: JSONObject, model: String): JSONObject {
         val out = JSONObject()
         out.put("model", model)
-        out.put("max_tokens", openai.optInt("max_tokens", DEFAULT_MAX_TOKENS))
+        // max_completion_tokens 是 max_tokens 的新名字：两个都认，max_tokens 优先。
+        // 只认 max_tokens 会把客户端显式设的上限静默丢掉（上游按自己的默认值回）。
+        val maxT = if (openai.has("max_tokens")) openai.optInt("max_tokens")
+            else openai.optInt("max_completion_tokens")
+        out.put("max_tokens", if (maxT > 0) maxT else DEFAULT_MAX_TOKENS)
         out.put("stream", true)
 
         val systemTexts = mutableListOf<String>()

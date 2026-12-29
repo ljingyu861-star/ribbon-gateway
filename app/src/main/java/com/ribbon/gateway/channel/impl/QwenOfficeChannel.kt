@@ -180,6 +180,11 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
             val tools = buildTools(body)
             if (tools.length() > 0) up.put("tools", tools)
+            // 已知限制：tool_choice 只认 "none"（不下发 tools），required 与
+            // 「指定某个函数」的对象形式被忽略，上游按默认 auto 处理。
+            // 客户端强制用工具时会拿到不调用的回答。
+            // 没有透传是因为上游是否接受这个字段未经实测——透传后若被拒，
+            // 会让原本可用的请求变成 400，代价大于收益。实测确认后再放开。
 
             val wire = QwenworkCosy.encodeBody(up.toString())
             val url = GATEWAY + EP_CHAT

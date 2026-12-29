@@ -353,9 +353,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         out.put("messages", buildTraeMessages(body.optJSONArray("messages")))
         buildTraeTools(body.optJSONArray("tools"))?.let { out.put("tools", it) }
         applyTraeToolChoice(out, body)
-        for (k in listOf("temperature", "max_tokens", "stop", "reasoning_effort")) {
+        for (k in listOf("temperature", "stop", "reasoning_effort")) {
             if (body.has(k)) out.put(k, body.opt(k))
         }
+        // max_completion_tokens 是 max_tokens 的新名字：两个都认，max_tokens 优先。
+        // 只认 max_tokens 会把客户端显式设的上限静默丢掉（上游按自己的默认值回）。
+        val maxT = if (body.has("max_tokens")) body.optInt("max_tokens")
+            else body.optInt("max_completion_tokens")
+        if (maxT > 0) out.put("max_tokens", maxT)
         return out
     }
 

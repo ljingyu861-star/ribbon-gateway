@@ -354,9 +354,14 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             for (i in 0 until src.length()) src.optJSONObject(i)?.let { msgs.put(it) }
         }
         o.put("messages", msgs)
-        for (k in listOf("temperature", "top_p", "max_tokens", "stop", "tools", "tool_choice")) {
+        for (k in listOf("temperature", "top_p", "stop", "tools", "tool_choice")) {
             if (req.has(k)) o.put(k, req.opt(k))
         }
+        // max_completion_tokens 是 max_tokens 的新名字：两个都认，max_tokens 优先。
+        // 只认 max_tokens 会把客户端显式设的上限静默丢掉（上游按自己的默认值回）。
+        val maxT = if (req.has("max_tokens")) req.optInt("max_tokens")
+            else req.optInt("max_completion_tokens")
+        if (maxT > 0) o.put("max_tokens", maxT)
         req.opt("thinking")?.let { th ->
             o.put("extra_body", JSONObject().put("thinking", th))
         } ?: req.optString("reasoning_effort").takeIf { it.isNotEmpty() }?.let {
