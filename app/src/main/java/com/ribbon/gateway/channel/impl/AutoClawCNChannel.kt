@@ -548,9 +548,16 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
     private val JSON = "application/json".toMediaType()
 
-    /** 发码时生成的 device_id，[submit] 必须原样回传。 */
-    @Volatile
-    private var pendingDeviceId: String = ""
+    /**
+     * 发码时生成的 device_id，[submit] 必须原样回传。
+     *
+     * 按手机号隔离：原来是单值，两个账号交错登录时 B 的 sendCode 会覆盖 A 的
+     * device_id，A 的 submit 就用 B 的 device_id 发请求——更糟的是错误的 device_id
+     * 会被写进 Account.extra，而 refresh 依赖「登录时的同一个 device_id」，
+     * 一次串号会永久污染该账号的续期凭据，直到重新登录。
+     * （LoomyChannel 的 pendingMsgIds 就是按手机号存的，这里照它改。）
+     */
+    private val pendingDeviceIds = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** 发码时的手机号，[submit] 拿到空手机号时用它。 */
     @Volatile
@@ -579,7 +586,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 throw IllegalStateException(root.optString("msg").ifEmpty { "code=$biz" })
             }
             pendingPhone = p
-            pendingDeviceId = deviceId
+            pendingDeviceIds[p] = deviceId
         }
     }
 
@@ -594,7 +601,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             val p = phone.trim().ifEmpty { pendingPhone }
             val codeNum = code.trim().toIntOrNull()
                 ?: throw IllegalStateException("验证码要填 6 位数字")
-            val deviceId = pendingDeviceId
+            // 按手机号取回发码时的 device_id；手机号为空时退回最近一次发码的手机号
+            val deviceId = pendingDeviceIds[p] ?: pendingDeviceIds[pendingPhone] ?: ""
             if (deviceId.isEmpty()) throw IllegalStateException("请先获取验证码")
             val body = JSONObject()
                 .put("phone", p)

@@ -63,8 +63,16 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
     /** 主域名（含 /api/v1 前缀）。业务端点实测 8~10 次全部 200，稳定。 */
     private const val BASE = "https://loomyad.xunfei.cn/api/v1"
 
-    /** 会话校验通过后本地到期时间顺延的时长。 */
-    private const val SESSION_EXTEND_MS = 30 * 24 * 3600_000L
+    /**
+     * 会话寿命：与登录时上游给的 TTL **同源**（[LoomyLogin.SESSION_TTL_SECONDS] = 14 天）。
+     *
+     * 原来这里写死 30 天，而登录按 14 天写到期：续期用 points/balance 探活，
+     * 只要 session 还有效就无条件顺延 30 天。上游 session 在第 14 天真正失效，
+     * 本地却认为还有 16 天——调度器按寿命 50% 算触发点，第 14~15 天那次续期
+     * 恰好落在真实失效之后，探活回 401/100002 → 静默断链。
+     * 用户看到的是「用了两周后突然全部 401」。
+     */
+    private val SESSION_EXTEND_MS = com.ribbon.gateway.channel.auth.LoomyLogin.SESSION_TTL_SECONDS * 1000L
 
     /** 业务成功码。注意是**字符串**，不是数字 0。 */
     private const val OK_CODE = "000000"
