@@ -16,25 +16,42 @@ fun isCredentialDead(acc: Account, now: Long): Boolean {
     return acc.lastErrorKind == ChannelErrorText.KIND_AUTH_INVALID
 }
 
-/** 凭据已过期且无法续期（没有 refresh_token，或 refresh_token 也过期了）。 */
-fun isCredentialExpired(acc: Account, now: Long): Boolean {
+/**
+ * 凭据已过期且无法续期：没有 refresh_token、refresh_token 也过期了，
+ * 或渠道本身不支持续期（渠道已下线时续期必然失败，等同于无法续期）。
+ */
+fun isCredentialExpired(
+    acc: Account,
+    now: Long,
+    channelSupportsRefresh: Boolean = true,
+): Boolean {
     if (acc.expiresAtMs <= 0 || now < acc.expiresAtMs) return false
     val canRefresh = acc.refreshToken.isNotEmpty() &&
-        (acc.refreshExpiresAtMs <= 0 || now < acc.refreshExpiresAtMs)
+        (acc.refreshExpiresAtMs <= 0 || now < acc.refreshExpiresAtMs) &&
+        channelSupportsRefresh
     return !canRefresh
 }
 
 /**
- * 凭据已过期但**还能续期**（有 refresh_token 且它没过期）。
+ * 凭据已过期但**还能续期**（有 refresh_token 且它没过期，且渠道支持续期）。
  *
  * 与 [isCredentialExpired] 的区别：这个号不需要重新登录，续期成功就能用。
  * 选号仍然排除它（票已过期，发出去必然 401），但界面上必须让它可见。
+ *
+ * 要查渠道能力：渠道已下线（孤儿账号）时 renewOne 必然返回 null，
+ * 若仍判成「待续期」，界面上会出现一个永远点不动的「续期」按钮。
+ * 不支持续期的过期号归 [isCredentialExpired]（需重新登录）。
  */
-fun isCredentialStale(acc: Account, now: Long): Boolean {
+fun isCredentialStale(
+    acc: Account,
+    now: Long,
+    channelSupportsRefresh: Boolean = true,
+): Boolean {
     if (acc.expiresAtMs <= 0 || now < acc.expiresAtMs) return false
     if (acc.authInvalid) return false
-    return acc.refreshToken.isNotEmpty() &&
-        (acc.refreshExpiresAtMs <= 0 || now < acc.refreshExpiresAtMs)
+    if (acc.refreshToken.isEmpty()) return false
+    if (acc.refreshExpiresAtMs > 0 && now >= acc.refreshExpiresAtMs) return false
+    return channelSupportsRefresh
 }
 
 /**

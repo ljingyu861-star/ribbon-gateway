@@ -262,6 +262,9 @@ internal fun isCredentialDead(acc: Account, now: Long): Boolean =
 internal fun isCredentialExpired(acc: Account, now: Long): Boolean =
     com.ribbon.gateway.store.isCredentialExpired(acc, now)
 
+internal fun isCredentialStale(acc: Account, now: Long, supportsRefresh: Boolean): Boolean =
+    com.ribbon.gateway.store.isCredentialStale(acc, now, supportsRefresh)
+
 internal fun isProblemAccount(
     acc: Account,
     now: Long = com.ribbon.gateway.core.TimeSource.millis(),
@@ -273,10 +276,9 @@ internal fun statusOf(acc: Account, now: Long): StatusView = when {
         ChTone.BAD,
     )
     isCredentialDead(acc, now) -> StatusView("凭据失效", ChTone.BAD)
-    // AT 过期但 RT 仍有效：等续期换新，不按正常账号展示
-    acc.expiresAtMs > 0 && now >= acc.expiresAtMs &&
-        acc.refreshToken.isNotEmpty() &&
-        (acc.refreshExpiresAtMs <= 0 || now < acc.refreshExpiresAtMs) ->
+    // AT 过期但 RT 仍有效、且渠道支持续期：等续期换新，不按正常账号展示。
+    // 与 AccountStatusKind 同一口径（isCredentialStale），两页不能给同一账号不同状态。
+    isCredentialStale(acc, now, channelSupportsRefresh(acc.provider)) ->
         StatusView("已过期·待续期", ChTone.WARN)
     isCredentialExpired(acc, now) -> StatusView("凭据已过期", ChTone.WARN)
     now < acc.rateLimitedUntilMs -> StatusView(

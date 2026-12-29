@@ -54,15 +54,17 @@ object AccountStatusKind {
         now: Long,
         breaker: BreakerState?,
         breakerRemainMs: Long = 0L,
+        supportsRefresh: Boolean = true,
     ): Status = when {
         isCredentialDead(acc, now) -> Status(Kind.DEAD, acc.lastErrorMsg.ifEmpty { "凭据失效" }, true)
         acc.riskActive(now) -> Status(Kind.RISK, "风控中，" + remain(now, acc.riskClearAtMs()), false)
-        isCredentialExpired(acc, now) -> Status(Kind.EXPIRED, "凭据已过期且无法续期", true)
+        isCredentialExpired(acc, now, supportsRefresh) ->
+            Status(Kind.EXPIRED, "凭据已过期且无法续期", true)
         // 过期但还能续期：原先落到 FINE，既不显示也不参与选号——账号凭空消失，
         // 用户看不到它为什么不见了（渠道关了自动续期时尤其明显）。
-        isCredentialStale(acc, now) -> Status(
+        isCredentialStale(acc, now, supportsRefresh) -> Status(
             Kind.STALE,
-            "凭据已过期，等待续期。自动续期开着会自己恢复；关着的话点「恢复」立刻续期",
+            "凭据已过期，等待续期。自动续期开着会自己恢复；关着的话点「续期」立刻续期",
             false,
         )
         breaker == BreakerState.OPEN -> Status(
@@ -73,8 +75,15 @@ object AccountStatusKind {
         breaker == BreakerState.HALF_OPEN -> Status(Kind.BREAKING, "半开试探中", false)
         !acc.enabled -> Status(Kind.DISABLED, "已停用", false)
         now < acc.rateLimitedUntilMs -> Status(Kind.COOLING, "冷却中，" + remain(now, acc.rateLimitedUntilMs), false)
-        // 无额度单独一类：它不是「等一会就好」的冷却，需要充值或等上游发额度
-        acc.credits == 0.0 -> Status(Kind.NO_CREDITS, "无额度（上游返回 0）。已暂停选号；充值或上游发放后点「重查额度」，或等定时刷新", false)
+        // 无额度单独一类：它不是「等一会就好」的冷却，需要充值或等上游发额度。
+        // 判定必须与选号同口径（noCreditsNow：credits==0 且在 6 小时新鲜期内）：
+        // 只看 credits == 0 的话，6 小时前查到的 0 会一直显示「已暂停选号」，
+        // 而路由早已放它回去正常接请求——文案与实际行为相反，且永久留在问题列表里。
+        acc.noCreditsNow(now) -> Status(
+            Kind.NO_CREDITS,
+            "无额度（上游返回 0）。已暂停选号；充值或上游发放后点「重查额度」，或等定时刷新",
+            false,
+        )
         else -> Status(Kind.FINE, "", false)
     }
 

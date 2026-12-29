@@ -229,7 +229,7 @@ class ConsolePage(
         // 「从没探测过」的判定：失败分类在 Account.lastErrorKind，
         // 没有任何错误分类且从没查到过额度 = 还没探测过。
         val allUnknown = accounts.isNotEmpty() &&
-            accounts.all { it.lastErrorKind == null && it.creditsCheckedAtMs == 0L }
+            accounts.all { it.lastErrorKind.isEmpty() && it.creditsCheckedAtMs == 0L }
 
         // 今日维度唯一来源：DailyLogStore.rangeStats(1)。
         // 与 LogsPage（StatCard）和 MorePage 用同一个入口，不在这里另算一套：

@@ -81,7 +81,9 @@ class AccountStatusPage : WbPage {
             accounts.mapNotNull { acc ->
                 val (st, remain) = breakers[acc.provider + "/" + acc.uid]
                     ?: (com.ribbon.gateway.data.BreakerState.CLOSED to 0L)
-                val status = com.ribbon.gateway.store.AccountStatusKind.of(acc, now, st, remain)
+                val status = com.ribbon.gateway.store.AccountStatusKind.of(
+                    acc, now, st, remain,
+                    supportsRefresh = channelSupportsRefresh(acc.provider))
                 if (com.ribbon.gateway.store.AccountStatusKind.shouldList(status)) acc to status else null
             }
             .sortedBy { com.ribbon.gateway.store.AccountStatusKind.order(it.second) }
@@ -189,23 +191,41 @@ class AccountStatusPage : WbPage {
                                 // 凭据过期但可续期：点「续期」就立刻续一次，续完它自己回到正常
                                 if (stale) {
                                     scope.launch {
-                                        testing = testing + (key to true)
-                                        val outcome = runCatching {
-                                            com.ribbon.gateway.store.AccountStore.get(context)
-                                                .renewOne(acc, force = true)
-                                        }
-                                        results = results + (key to TestOutcome(
+                                        val store = com.ribbon.gateway.store.AccountStore.get(context)
+                                        var text = ""
+                                        var tone = ChTone.OK
+                                        try {
+                                            val renewed = store.renewOne(acc, force = true)
                                             when {
-                                                outcome.getOrNull() != null -> "续期成功，凭据已换新"
-                                                outcome.exceptionOrNull() is kotlinx.coroutines.CancellationException ->
-                                                    throw outcome.exceptionOrNull()!!
-                                                else -> "续期未成功：" +
-                                                    (outcome.exceptionOrNull()?.message ?: "原因未知")
-                                            },
-                                            if (outcome.getOrNull() != null) ChTone.OK else ChTone.BAD,
-                                        ))
-                                        testing = testing - key
-                                        accounts = store.snapshot()
+                                                renewed != null -> {
+                                                    text = "续期成功，凭据已换新"
+                                                    // 续期成功后要重新挂调度，否则调度器仍按旧的
+                                                    // expiresAtMs 触发点排队，会出现「刚手动续期成功、
+                                                    // 调度器又按旧时间再续一次」；自动续期关着则永远不再续。
+                                                    runCatching {
+                                                        store.armAutoRenew(renewed, queryCredits = false)
+                                                    }
+                                                }
+                                                // renewOne 返回 null 不一定是失败：账号已移除、
+                                                // 渠道不支持续期、上游表示「不需要续期」都回 null。
+                                                // 原先一律显示红色「续期未成功：原因未知」，
+                                                // 用户会反复点、反复看到同一句无法行动的话。
+                                                else -> {
+                                                    text = "上游表示当前不需要续期"
+                                                    tone = ChTone.NEUTRAL
+                                                }
+                                            }
+                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            text = "续期未成功：" + (e.message ?: e.javaClass.simpleName)
+                                            tone = ChTone.BAD
+                                        } finally {
+                                            // 复位放 finally：取消时也不能让按钮永久置灰
+                                            testing = testing - key
+                                            accounts = store.snapshot()
+                                        }
+                                        results = results + (key to TestOutcome(text, tone))
                                     }
                                     return@AccountStatusCard
                                 }

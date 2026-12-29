@@ -95,7 +95,10 @@ class DebugApi(
                 .put("noCredits", list.count { it.credits == 0.0 })
             byProvider.put(p, j)
         }
-        all.groupBy { AccountStatusKind.of(it, now, breakerOf(it)).kind.name }.forEach { (k, v) ->
+        all.groupBy {
+            AccountStatusKind.of(it, now, breakerOf(it),
+                supportsRefresh = com.ribbon.gateway.channel.ChannelRegistry.byId(it.provider)?.refreshPolicy()?.supported ?: false).kind.name
+        }.forEach { (k, v) ->
             byStatus.put(k, v.size)
         }
         return ok(JSONObject()
@@ -114,7 +117,9 @@ class DebugApi(
         val arr = JSONArray()
         all.take(limit).forEach { acc ->
             val st = breakerStateOf(acc)
-            val status = AccountStatusKind.of(acc, now, st.first, st.second)
+            val status = AccountStatusKind.of(
+                acc, now, st.first, st.second,
+                supportsRefresh = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)?.refreshPolicy()?.supported ?: false)
             arr.put(safeJson(acc)
                 .put("status", status.kind.name)
                 .put("statusDetail", status.detail)
@@ -134,7 +139,9 @@ class DebugApi(
         val uid = query["uid"] ?: return err(400, "missing_param", "需要 uid")
         val acc = pool.get(provider, uid) ?: return err(404, "not_found", "账号不存在")
         val st = breakerStateOf(acc)
-        val status = AccountStatusKind.of(acc, now, st.first, st.second)
+        val status = AccountStatusKind.of(
+                acc, now, st.first, st.second,
+                supportsRefresh = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)?.refreshPolicy()?.supported ?: false)
         return ok(safeJson(acc)
             .put("status", status.kind.name)
             .put("statusDetail", status.detail)

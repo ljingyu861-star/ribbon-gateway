@@ -22,6 +22,7 @@ class AccountStatusKindTest {
         riskFlagged: Boolean = false,
         rateLimitedUntilMs: Long = 0L,
         credits: Double = -1.0,
+        creditsCheckedAtMs: Long = 0L,
         enabled: Boolean = true,
     ) = Account(
         uid = "u", provider = "p", accessToken = "t",
@@ -29,6 +30,7 @@ class AccountStatusKindTest {
         refreshToken = refreshToken, refreshExpiresAtMs = refreshExpiresAtMs,
         riskFlagged = riskFlagged, riskClearAt = if (riskFlagged) now + 60_000 else 0L,
         rateLimitedUntilMs = rateLimitedUntilMs, credits = credits, enabled = enabled,
+        creditsCheckedAtMs = creditsCheckedAtMs,
     )
 
     @Test
@@ -60,6 +62,24 @@ class AccountStatusKindTest {
     }
 
     @Test
+    fun `过期的 0 额度不再显示无额度（路由早已放行，文案不能反着说）`() {
+        // 7 小时前查到的 0：选号侧 noCreditsNow 已放它回去接请求，
+        // 状态页若仍显示「无额度·已暂停选号」就与实际行为相反，且永久留在问题列表。
+        val stale = AccountStatusKind.of(
+            acc(credits = 0.0, creditsCheckedAtMs = now - 7 * 3600_000L), now, null)
+        assertEquals(AccountStatusKind.Kind.FINE, stale.kind)
+        assertFalse(AccountStatusKind.shouldList(stale))
+    }
+
+    @Test
+    fun `渠道不支持续期时过期号归已过期，不给点不动的续期按钮`() {
+        val s = AccountStatusKind.of(
+            acc(expiresAtMs = now - 1, refreshToken = "r", refreshExpiresAtMs = now + 1),
+            now, null, supportsRefresh = false)
+        assertEquals(AccountStatusKind.Kind.EXPIRED, s.kind)
+    }
+
+    @Test
     fun `熔断中：列出，不需人工，带剩余时间`() {
         val s = AccountStatusKind.of(acc(), now, breaker = BreakerState.OPEN, breakerRemainMs = 90_000)
         assertEquals(AccountStatusKind.Kind.BREAKING, s.kind)
@@ -81,7 +101,9 @@ class AccountStatusKindTest {
 
     @Test
     fun `无额度：单独一类，不算冷却（不会自动恢复）`() {
-        val s = AccountStatusKind.of(acc(credits = 0.0), now, null)
+        // 刚查到的 0 额度（creditsCheckedAtMs 在新鲜期内）
+        val s = AccountStatusKind.of(
+            acc(credits = 0.0, creditsCheckedAtMs = now - 60_000), now, null)
         assertEquals(AccountStatusKind.Kind.NO_CREDITS, s.kind)
         assertTrue("要列出：${s.kind}", AccountStatusKind.shouldList(s))
         assertFalse("无额度不需要人工确认：${s.needsManual}", s.needsManual)

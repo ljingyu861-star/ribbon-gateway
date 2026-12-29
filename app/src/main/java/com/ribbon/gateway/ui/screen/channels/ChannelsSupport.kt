@@ -647,8 +647,12 @@ internal fun chErrorText(t: Throwable, action: String): String {
     return action + "：" + why + "，请检查网络后重试"
 }
 
+// 写入用的是复合键 "provider/uid"（GatewayRuntime.hitAccount），这里必须同口径，
+// 否则「已用 N 次」永远取不到值。跨渠道可能同 uid，不能只按 uid 查。
 internal fun chHits(acc: Account): Int =
-    runCatching { com.ribbon.gateway.GatewayService.accountHits[acc.uid] ?: 0 }.getOrDefault(0)
+    runCatching {
+        com.ribbon.gateway.GatewayService.accountHits[acc.provider + "/" + acc.uid] ?: 0
+    }.getOrDefault(0)
 
 internal class CreateZipDocumentContract : ActivityResultContract<String, Uri?>() {
     override fun createIntent(context: Context, input: String): Intent =
