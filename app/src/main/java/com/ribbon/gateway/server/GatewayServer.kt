@@ -585,7 +585,8 @@ class GatewayServer(
                         // 不让一个请求在闸门前耗掉整个总时限
                         val cappedWaitMs = minOf(waitMs, waitBudgetMs - waitedMs).coerceAtLeast(0L)
                         if (cappedWaitMs > 0L) {
-                            val waitUntil = com.ribbon.gateway.core.TimeSource.millis() + cappedWaitMs
+                            val gateStart = com.ribbon.gateway.core.TimeSource.millis()
+                            val waitUntil = gateStart + cappedWaitMs
                             while (!acquired &&
                                 com.ribbon.gateway.core.TimeSource.millis() < waitUntil &&
                                 !socket.isClosed && !socket.isInputShutdown && !socket.isOutputShutdown
@@ -593,7 +594,8 @@ class GatewayServer(
                                 runCatching { Thread.sleep(200L) }
                                 acquired = gate.tryAcquire(gateKey)
                             }
-                            waitedMs += cappedWaitMs
+                            // 按实际等待时长记账（等了 200ms 就拿到槽就只记 200ms）
+                            waitedMs += com.ribbon.gateway.core.TimeSource.millis() - gateStart
                         }
                     }
                     if (socket.isClosed || socket.isInputShutdown || socket.isOutputShutdown) {
@@ -778,8 +780,13 @@ class GatewayServer(
                             // lock.lock() 无界阻塞，前车卡死时后车永久排队、worker 被占满。
                             val queueMs = minOf(budgetQueueMs, waitBudgetMs - waitedMs)
                                 .coerceAtLeast(0L)
+                            // 按**实际等待时长**记账，不是按上限：原来无条件 waitedMs += queueMs，
+                            // tryLock 立刻拿到锁也按上限记满，串行渠道第一个请求就把空等预算吃光，
+                            // 之后的故障转移（闸门排队 / 冷却 sleep / 下一轮串行排队）全拿到 0 预算，
+                            // 立刻 503「没有立即可用的账号」——串行渠道的故障转移实际被掐断。
+                            val queueStart = com.ribbon.gateway.core.TimeSource.millis()
                             val got = lock.tryLock(queueMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            waitedMs += queueMs
+                            waitedMs += com.ribbon.gateway.core.TimeSource.millis() - queueStart
                             if (!got) {
                                 // 排队超时是本地调度未完成：记一条本地失败，换下一个候选。
                                 // 不带 errorKind：本地排队不算上游限流，不写账号冷却。
@@ -875,16 +882,28 @@ class GatewayServer(
                             router.writeSticky(pickSession, account.provider + "/" + account.uid)
                             stickyChanged = true
                         } else if (!outcome.aborted && kind != null &&
-                            kind != ErrorKind.ParamError && kind != ErrorKind.ModelGone &&
-                            kind != ErrorKind.Unknown && kind != ErrorKind.Queued
+                            !notAnAccountFailure(kind)
                         ) {
-                            // Unknown/Queued 是网络抖动或上游排队，不是账号故障，不推熔断
+                            // Unknown/Queued 是网络抖动或上游排队；RateLimited /
+                            // ModelRateLimited / ClientFingerprint / 内容拦截的 PolicyBlocked
+                            // 都已由 writeBackHealth 写冷却或风控，再推熔断是重复惩罚
+                            // （连续 3 次 429 就把好号 OPEN 6 分钟）。这些都不是「账号坏了」。
                             router.reportResult(account, false)
                             probeSettled = true
                         }
                         if (!outcome.ok && !outcome.aborted && kind != null) {
-                            writeBackHealth(account, kind, outcome.reason, model,
-                                outcome.retryAfterSec)
+                            // 401 先当场续期：成功说明只是票据过期，不是账号故障——
+                            // writeBackHealth 内部会调 renewAfterAuthInvalid 并在成功时早退，
+                            // 这里据它的返回值决定要不要推熔断（否则每次票据过期都记一次失败，
+                            // 连续 3 次就把好号 OPEN 6 分钟）。
+                            val renewed = kind == ErrorKind.AuthInvalid &&
+                                renewAfterAuthInvalid(account)
+                            if (renewed) {
+                                probeSettled = true
+                            } else {
+                                writeBackHealth(account, kind, outcome.reason, model,
+                                    outcome.retryAfterSec, alreadyTriedRenew = true)
+                            }
                         }
 
                         // 记请求记录：内存列表 + 每日汇总持久化，token 来自上游 usage
@@ -974,7 +993,13 @@ class GatewayServer(
                                 pool.update(account.provider, account.uid) { cur ->
                                     val until = (nowLocal() + coolMs)
                                         .coerceAtLeast(cur.rateLimitedUntilMs)
-                                    cur.copy(rateLimitedUntilMs = until)
+                                    cur.copy(
+                                        rateLimitedUntilMs = until,
+                                        // 必须写原因：只写冷却的话，账号页与 /v1/status 会把
+                                        // 「上游不响应」显示成「限流中」，用户无从判断该等还是该查网络。
+                                        lastErrorKind = "UpstreamSilent",
+                                        lastErrorMsg = outcome.reason,
+                                    )
                                 }
                             }
                             // 总时限真的用尽才收口；否则换下一个号继续故障转移。
@@ -1257,15 +1282,33 @@ class GatewayServer(
     }
 
     /**
+     * 这类失败**不算账号故障**，不推熔断。
+     *
+     * - ParamError / ModelGone / Unknown / Queued：请求侧问题、网络抖动或上游排队
+     * - RateLimited / ModelRateLimited：writeBackHealth 已写冷却，推熔断是重复惩罚
+     * - ClientFingerprint：客户端指纹被拒，是请求侧问题
+     * - PolicyBlocked：内容拦截由 PolicyDecision 决定只短冷却；账号级风控也已单独标了
+     */
+    private fun notAnAccountFailure(kind: ErrorKind): Boolean = when (kind) {
+        ErrorKind.ParamError, ErrorKind.ModelGone, ErrorKind.Unknown, ErrorKind.Queued,
+        ErrorKind.RateLimited, ErrorKind.ModelRateLimited,
+        ErrorKind.ClientFingerprint, ErrorKind.PolicyBlocked -> true
+        else -> false
+    }
+
+    /**
      * 失败分类写回账号健康字段。原子读改写，防覆盖并发续期。
      * 模型级错误（403/404）只记 lastError，不标凭据失效。
      */
     private fun writeBackHealth(
         account: Account, kind: ErrorKind, reason: String, model: String,
         retryAfterSec: Long = 0L,
+        alreadyTriedRenew: Boolean = false,
     ) {
-        // 401 先当场续期一次：续期成功说明只是票据过期，不标凭据失效
-        if (kind == ErrorKind.AuthInvalid && renewAfterAuthInvalid(account)) return
+        // 401 先当场续期一次：续期成功说明只是票据过期，不标凭据失效。
+        // alreadyTriedRenew：调用方已经试过并失败了，这里不再重复打上游。
+        if (kind == ErrorKind.AuthInvalid && !alreadyTriedRenew &&
+            renewAfterAuthInvalid(account)) return
         // 401 写回前校验快照：这个请求用旧 token 发出，期间若已被别的路径续期换新，
         // 这个 401 反映的是旧 token 的失效、已经处理过了，不能再把账号标死
         if (kind == ErrorKind.AuthInvalid) {
