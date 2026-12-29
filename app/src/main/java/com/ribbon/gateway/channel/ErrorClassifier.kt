@@ -60,6 +60,10 @@ object ErrorClassifier {
             val type = err.optString("type").lowercase()
             val code = err.optString("code").lowercase()
             when {
+                // 上游明确说「请求校验不通过」：以它为准，不看文案关键词。
+                // TRAE 的 4011 文案写 rate limit，实为校验不通过；按限流处理会给账号
+                // 写冷却，让整个渠道的号陆续进冷却、后续请求全部 503。
+                type.contains("request_validation") -> return ErrorKind.Unknown
                 type.contains("insufficient_quota") || code.contains("quota") ->
                     return ErrorKind.Quota
                 type.contains("rate_limit") || code.contains("rate_limit") ->
