@@ -783,7 +783,17 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     unit = "积分",
                 ))
             }
-            if (packages.isEmpty()) return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+            // 走到这里说明响应结构合法（HTTP 2xx、base_resp 正常、details 数组存在），
+            // 包为空只可能是「全部过期」或「本来就无可用包」——那是**额度为 0**，
+            // 不是「查不到」。返回 Failed 会让 AccountStore 保留 6 小时前的旧额度，
+            // 0 额度的号按旧额度继续被选中、白撞上游。
+            if (packages.isEmpty()) {
+                RLog.w("MiniMax", "额度响应里没有可用的积分包，按额度 0 处理")
+                return@withContext CreditsResult.Ok(Credits(
+                    total = 0.0, unit = "积分",
+                    packages = listOf(CreditPackage("可用积分", 0.0, 0.0, 0.0, "积分")),
+                ))
+            }
             CreditsResult.Ok(Credits(
                 total = Math.round(totalRemain * 100) / 100.0,
                 unit = "积分",
@@ -911,10 +921,15 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val text = resp.body?.string().orEmpty()
         val code = resp.code
         resp.close()
-        if (code == 401 || code == 403) {
-            throw RefreshFailure.TokenExpired("续期被拒 HTTP $code")
+        // 实测：无效 refresh_token 回 400 + invalid_grant（不是 401/403）；
+        // 裸 403 是接入层限流/拦截，判成作废会把好账号标死（一次性票渠道尤其致命）。
+        if (code !in 200..299) {
+            val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
+            if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
+                throw RefreshFailure.TokenExpired("续期票已作废 HTTP $code: " + text.take(120))
+            }
+            throw RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
         }
-        if (code !in 200..299) throw RefreshFailure.Other("续期失败 HTTP $code")
 
         val o = runCatching { JSONObject(text) }.getOrNull()
             ?: throw RefreshFailure.Other("响应非 JSON")

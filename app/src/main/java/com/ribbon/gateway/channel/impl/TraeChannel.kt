@@ -811,11 +811,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val code = resp.code
         resp.close()
 
-        if (code == 401 || code == 403) {
-            throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("续期被拒 HTTP " + code)
-        }
+        // 实测：无效 refresh_token 回 401（业务码 20101 refresh token is invalid），
+        // 所以 401 判作废是对的；裸 403 是接入层限流/拦截，判作废会把好账号标死。
         if (code !in 200..299) {
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP " + code)
+            val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
+            if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("续期被拒 HTTP $code: " + text.take(120))
+            }
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
             ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")
@@ -953,9 +956,16 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 )
                 remainSum += remain
             }
+            // 走到这里说明响应结构合法（HTTP 2xx、业务码 0、pack_list 非空），
+            // 包为空只可能是「全部过期」或「免费号 credits_limit 都是 0」——那是**额度为 0**，
+            // 不是「查不到」。返回 Failed 会让 AccountStore 保留 6 小时前的旧额度，
+            // 0 额度的号按旧额度继续被选中、白撞上游。
             if (packages.isEmpty()) {
-                RLog.w("TRAE", "额度响应里没有可用的额度包")
-                return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+                RLog.w("TRAE", "额度响应里没有可用的额度包，按额度 0 处理")
+                return@withContext CreditsResult.Ok(Credits(
+                    total = 0.0, unit = "积分",
+                    packages = listOf(CreditPackage("可用积分", 0.0, 0.0, 0.0, "积分")),
+                ))
             }
             // total_balance 有就用，没有按各包剩余求和
             val total = o.optDouble("total_balance", -1.0)

@@ -101,7 +101,14 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
     private val JSON_TYPE = "application/json".toMediaType()
 
-    /** 业务码 101：签名验不过，按凭据失效处理。 */
+    /**
+     * 业务码 101：签名验不过。
+     *
+     * 这是**我们自己的签名算法**（QwenworkCosy）没通过上游校验，属于协议/版本问题，
+     * 与账号凭据无关。判成 AuthInvalid 会让网关先续期、失败即标死——
+     * 签名算法一旦失效（上游改版本门禁、COSY_VERSION 过期），该渠道**全部账号**会被批量标死，
+     * 而凭据完好。归 ClientFingerprint 让真实原因露出来，不动账号健康。
+     */
     private const val BIZ_SIGNATURE_INVALID = 101
 
     /** 设备授权入口：用户在网页里登录并授权。 */
@@ -573,13 +580,16 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
     private fun choicesAbsent(o: JSONObject): Boolean = o.optJSONArray("choices") == null
 
-    /** 失败分类：业务码 101 与 401 是凭据失效，403/429 按账号级限流。 */
+    /** 失败分类：401 是凭据失效；101 是签名验不过（协议问题）；403/429 按账号级限流。 */
     private fun kindOf(httpCode: Int, text: String): ErrorKind {
         val biz = runCatching { JSONObject(text) }.getOrNull()?.let {
             codeValue(it.opt("code")) ?: codeValue(it.optJSONObject("error")?.opt("code"))
         }
         return when {
-            biz == BIZ_SIGNATURE_INVALID -> ErrorKind.AuthInvalid
+            biz == BIZ_SIGNATURE_INVALID -> {
+                RLog.w("QwenOffice", "业务码 101 签名验不过：这是协议/版本问题，不是凭据失效")
+                ErrorKind.ClientFingerprint
+            }
             httpCode == 401 -> ErrorKind.AuthInvalid
             httpCode == 403 || httpCode == 429 -> ErrorKind.RateLimited
             else -> ErrorClassifier.classify(httpCode, text)
@@ -750,10 +760,12 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             // 以前一律笼统报「续期凭据已失效」，排查时看不出是票被吊销还是参数不对。
             val text = it.body?.string().orEmpty()
             val root = runCatching { JSONObject(text) }.getOrNull()
-            if (it.code == 401 || it.code == 403) {
-                throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录" + upstreamReason(root))
-            }
+            // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
             if (!it.isSuccessful) {
+                val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(it.code, text)
+                if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
+                    throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录" + upstreamReason(root))
+                }
                 throw RefreshFailure.Other("续期 HTTP ${it.code}" + upstreamReason(root))
             }
             val token = root?.optString("device_token").orEmpty()

@@ -487,11 +487,13 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val code = resp.code
         resp.close()
 
-        if (code == 401 || code == 403) {
-            throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("HTTP " + code)
-        }
+        // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
         if (code !in 200..299) {
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP " + code)
+            val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
+            if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("HTTP $code: " + text.take(120))
+            }
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
             ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")

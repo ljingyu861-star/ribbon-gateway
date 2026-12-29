@@ -209,9 +209,13 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             val code = resp.code
             resp.close()
             if (code !in 200..299) {
-                // 5xx 是上游临时故障；4xx 是上游明确拒绝（cookie 失效等）
+                // 5xx 是上游临时故障；401 是上游明确拒绝（cookie 失效）；
+                // 403/429 是接入层限流/拦截（同一文件 chat 路径把 403 判 PolicyBlocked、
+                // 429 判限流），换票阶段判成「凭据失效」会把好账号标死，且 chatOnce 的
+                // 401 重试救不回来（换票阶段就返回了）。
                 val e = "取 token 失败 HTTP " + code + " " + text.take(120)
-                return if (code >= 500) transient(e) else rejected(e)
+                val transientCode = code >= 500 || code == 403 || code == 429
+                return if (transientCode) transient(e) else rejected(e)
             }
             val root = runCatching { JSONObject(text) }.getOrNull()
                 ?: return transient("取 token 返回非 JSON：" + text.take(120))

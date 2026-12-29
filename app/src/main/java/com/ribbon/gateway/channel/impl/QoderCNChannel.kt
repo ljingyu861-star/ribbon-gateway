@@ -756,11 +756,14 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }
         resp.use {
-            if (it.code == 401 || it.code == 403) {
-                throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录")
-            }
+            // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
             if (!it.isSuccessful) {
-                throw RefreshFailure.Other("续期 HTTP ${it.code}")
+                val body = runCatching { it.body?.string().orEmpty() }.getOrDefault("")
+                val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(it.code, body)
+                if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
+                    throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录")
+                }
+                throw RefreshFailure.Other("续期 HTTP ${it.code}: " + body.take(120))
             }
             val root = JSONObject(it.body?.string().orEmpty())
             val token = root.optString("token").ifEmpty { root.optString("access_token") }

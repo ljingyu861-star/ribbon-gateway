@@ -449,10 +449,15 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }
         resp.use {
-            if (it.code == 401 || it.code == 403) {
-                throw RefreshFailure.TokenExpired("登录已失效，请重新登录")
+            // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
+            if (!it.isSuccessful) {
+                val body = runCatching { it.body?.string().orEmpty() }.getOrDefault("")
+                val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(it.code, body)
+                if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
+                    throw RefreshFailure.TokenExpired("登录已失效，请重新登录")
+                }
+                throw RefreshFailure.Other("续期 HTTP ${it.code}: " + body.take(120))
             }
-            if (!it.isSuccessful) throw RefreshFailure.Other("会话校验 HTTP " + it.code)
             // 业务域 HTTP 仍是 200 时凭据失效，用业务码判
             val text = runCatching { it.body?.string().orEmpty() }.getOrDefault("")
             val root = runCatching { JSONObject(text) }.getOrNull()
