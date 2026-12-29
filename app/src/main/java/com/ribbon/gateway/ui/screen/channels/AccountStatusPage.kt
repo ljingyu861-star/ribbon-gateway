@@ -170,6 +170,10 @@ class AccountStatusPage : WbPage {
                                 }
                             },
                             onRecover = {
+                                // 同一个号正在测或正在查时不重复触发
+                                if (testing[key] == true) return@AccountStatusCard
+                                testing = testing + (key to true)
+                                results = results - key
                                 val noCredits = kind.kind ==
                                     com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS
                                 // 无额度的号没有可清的标记，清了也没用；只重查额度。
@@ -179,12 +183,31 @@ class AccountStatusPage : WbPage {
                                     com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
                                     accounts = store.snapshot()
                                 }
-                                // 上游已发额度的话，查完这一页就恢复正常
+                                // 查完必须给出可见结果：按钮期间变灰，结束后在卡片下方
+                                // 写明「已恢复 / 仍是 0 / 查询失败」，不再让人以为点了没反应
                                 scope.launch {
+                                    var error: String? = null
+                                    var total: Double? = null
+                                    var unit = ""
                                     runCatching {
-                                        com.ribbon.gateway.store.AccountStore.get(context)
+                                        val c = com.ribbon.gateway.store.AccountStore.get(context)
                                             .refreshCreditsSuspend(acc, silent = true)
+                                        total = c?.total
+                                        unit = c?.unit.orEmpty()
+                                    }.onFailure { e ->
+                                        if (e is kotlinx.coroutines.CancellationException) throw e
+                                        error = e.message ?: e.javaClass.simpleName
                                     }
+                                    val r = com.ribbon.gateway.store.RecoverFeedback.of(total, unit, error)
+                                    results = results + (key to TestOutcome(
+                                        r.text,
+                                        when (r.tone) {
+                                            com.ribbon.gateway.store.RecoverFeedback.Tone.OK -> ChTone.OK
+                                            com.ribbon.gateway.store.RecoverFeedback.Tone.WARN -> ChTone.WARN
+                                            com.ribbon.gateway.store.RecoverFeedback.Tone.BAD -> ChTone.BAD
+                                        },
+                                    ))
+                                    testing = testing - key
                                     accounts = store.snapshot()
                                 }
                             },
@@ -319,6 +342,8 @@ private fun AccountStatusCard(
             ChTextButton(
                 text = if (status.kind == com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS) "重查额度" else "恢复",
                 tone = ChTone.OK,
+                enabled = !busy,
+                busy = busy,
                 onClick = onRecover,
             )
             Spacer(Modifier.width(WbTheme.dimens.xs))
