@@ -170,11 +170,16 @@ class AccountStatusPage : WbPage {
                                 }
                             },
                             onRecover = {
-                                store.unblockOne(acc)
-                                com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
-                                accounts = store.snapshot()
-                                // 再查一次额度：如果上游已发额度，点一次就恢复；
-                                // 仍为 0 说明确实没额度（需要充值），不是没恢复成功
+                                val noCredits = kind.kind ==
+                                    com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS
+                                // 无额度的号没有可清的标记，清了也没用；只重查额度。
+                                // 其它状态（失效/风控/熔断/冷却）先清标记，再顺带查一次额度
+                                if (!noCredits) {
+                                    store.unblockOne(acc)
+                                    com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
+                                    accounts = store.snapshot()
+                                }
+                                // 上游已发额度的话，查完这一页就恢复正常
                                 scope.launch {
                                     runCatching {
                                         com.ribbon.gateway.store.AccountStore.get(context)
@@ -310,7 +315,12 @@ private fun AccountStatusCard(
                 onClick = onTest,
             )
             Spacer(Modifier.width(WbTheme.dimens.xs))
-            ChTextButton(text = "恢复", tone = ChTone.OK, onClick = onRecover)
+            // 无额度的号点「恢复」清不掉状态（上游仍返回 0），文案要说准它实际做的事
+            ChTextButton(
+                text = if (status.kind == com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS) "重查额度" else "恢复",
+                tone = ChTone.OK,
+                onClick = onRecover,
+            )
             Spacer(Modifier.width(WbTheme.dimens.xs))
             ChTextButton(text = "删除", tone = ChTone.BAD, onClick = onDelete)
             Spacer(Modifier.weight(1f))

@@ -98,8 +98,25 @@ data class Account(
 
     /** 是否可用（界面用）：凭据可用且不在风控/限流中。 */
     val isAvailable: Boolean
-        get() = isUsable() && !riskActive() &&
-            (rateLimitedUntilMs <= 0 || TimeSource.millis() >= rateLimitedUntilMs)
+        get() = isAvailableAt(TimeSource.millis())
+
+    /** 与 [isAvailable] 同一判定，可传入时间（选号、测试共用）。 */
+    fun isAvailableAt(nowMs: Long): Boolean =
+        isUsable(nowMs) && !riskActive(nowMs) &&
+            (rateLimitedUntilMs <= 0 || nowMs >= rateLimitedUntilMs) &&
+            !noCreditsNow(nowMs)
+
+    /**
+     * 上游近期明确返回 0 额度：这类号发请求只会得到「额度不足」，
+     * 白白消耗一次尝试。新鲜期内（[NO_CREDITS_FRESH_MS]）不参与选号。
+     *
+     * 过了新鲜期就放回来再试：额度可能已恢复而定时刷新还没跑到，
+     * 试成了会被记成功、额度也会在下一次刷新时更新，不会被永久挡住。
+     * 额度未知（-1，从未查过）不算无额度。
+     */
+    fun noCreditsNow(nowMs: Long = TimeSource.millis()): Boolean =
+        credits == 0.0 && creditsCheckedAtMs > 0 &&
+            nowMs - creditsCheckedAtMs < NO_CREDITS_FRESH_MS
 
     /** 指定模型是否处于冷却中；键忽略大小写，选号/换 alt/发送兜底共用此判据。 */
     fun modelCooling(model: String, nowMs: Long = TimeSource.millis()): Boolean =
@@ -167,6 +184,9 @@ data class Account(
     }
 
     companion object {
+        /** 无额度判定的新鲜期，与额度汇总、路由排序用的 6 小时一致。 */
+        const val NO_CREDITS_FRESH_MS = 6 * 3600_000L
+
         /** 读毫秒时间戳：兼容数字与字符串数字；空串/不可解析回退默认值。 */
         private fun JSONObject.optLongCompat(key: String, def: Long): Long {
             val v = opt(key) ?: return def

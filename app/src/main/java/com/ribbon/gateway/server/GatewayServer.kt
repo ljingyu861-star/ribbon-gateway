@@ -426,6 +426,8 @@ class GatewayServer(
                 // 同一渠道连续「模型不可用」的次数：跨渠道候选链里按渠道分别计
                 val goneByProvider = HashMap<String, Int>()
                 var lastOutcome: Forwarder.ForwardOutcome? = null
+                // 候选全因「无额度」被排除时，503 文案要说准，不能报成熔断或限流
+                var allNoCredits = false
                 // 单请求总时限：0 = 不限。超预算后不再开新一轮尝试。
                 val budgetMs = requestTimeoutMs
                 val deadlineAt = if (budgetMs > 0L)
@@ -522,7 +524,11 @@ class GatewayServer(
                         val freshOrdered = ordered.map { pool.get(it.provider, it.uid) ?: it }
                         val readyIn = router.nextReadyDelayMs(
                             freshOrdered, resolution.model, resolution.group, now)
-                        if (readyIn == null && freshOrdered.none { it.isAvailable }) break
+                        if (readyIn == null && freshOrdered.none { it.isAvailable }) {
+                            allNoCredits = freshOrdered.isNotEmpty() &&
+                                freshOrdered.all { it.isUsable(now) && !it.riskActive(now) && it.noCreditsNow(now) }
+                            break
+                        }
                         val left = if (budgetMs > 0L) deadlineAt - now else Long.MAX_VALUE
                         if (left <= 0L) break
                         val sleepMs = minOf(readyIn ?: 250L, left, waitBudgetMs - waitedMs)
@@ -1052,7 +1058,8 @@ class GatewayServer(
                         warn = true,
                     )
                     writeJson(out, 503, errorJson("no_available_account",
-                        "所有账号均不可用（熔断或限流中）"))
+                        if (allNoCredits) "所有账号都无额度（上游返回 0），充值或等上游发放后再试"
+                        else "所有账号均不可用（熔断或限流中）"))
                     return
                 }
                 if (finalOutcome.ok || finalOutcome.committed) {

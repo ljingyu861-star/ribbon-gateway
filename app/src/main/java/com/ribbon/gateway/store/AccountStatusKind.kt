@@ -64,7 +64,7 @@ object AccountStatusKind {
         !acc.enabled -> Status(Kind.DISABLED, "已停用", false)
         now < acc.rateLimitedUntilMs -> Status(Kind.COOLING, "冷却中，" + remain(now, acc.rateLimitedUntilMs), false)
         // 无额度单独一类：它不是「等一会就好」的冷却，需要充值或等上游发额度
-        acc.credits == 0.0 -> Status(Kind.NO_CREDITS, "无额度（上游返回 0），充值或等上游发放后会自动恢复", false)
+        acc.credits == 0.0 -> Status(Kind.NO_CREDITS, "无额度（上游返回 0）。已暂停选号；充值或上游发放后点「重查额度」，或等定时刷新", false)
         else -> Status(Kind.FINE, "", false)
     }
 
