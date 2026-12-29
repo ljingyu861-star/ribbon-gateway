@@ -102,7 +102,12 @@ internal fun StatsView(
             if (range > 1) {
                 Spacer(Modifier.height(tokens.gapXs))
                 Text(
-                    text = "日均 " + ((stats.ok + stats.failed) / max(1, range)) + " 次 · 失败合计 " +
+                    // 一位小数：整数除法在总数少于天数时会显示「日均 0 次」，
+                    // 而实际是有请求的（7 天 5 次 → 0）。
+                    text = "日均 " + String.format(
+                        java.util.Locale.US, "%.1f",
+                        (stats.ok + stats.failed).toDouble() / max(1, range),
+                    ) + " 次 · 失败合计 " +
                         stats.failed + " 次" +
                         (if (stats.requests > stats.ok + stats.failed)
                             " · 警告 " + (stats.requests - stats.ok - stats.failed) else ""),
@@ -340,8 +345,12 @@ private fun ChannelBreakdown(
                     maxLines = 1,
                 )
                 Text(
+                    // 百分比分母与顶部「成功率」同口径（ok + fail，不含警告/中止）：
+                    // calls 含 warn，用它做分母会让渠道行的百分比与顶部对不上，
+                    // 同屏两个 % 数字却各算各的。calls 仍然原样显示为「N 次」。
                     text = calls.toString() + " 次 · " +
-                        (if (calls > 0) Math.round(okCount * 100.0 / calls) else 0) + "%" +
+                        (if (okCount + failCount > 0)
+                            Math.round(okCount * 100.0 / (okCount + failCount)) else 0) + "%" +
                         if (failCount > 0) " · 失败 " + failCount else "",
                     style = TextStyle(fontSize = tokens.textMicro, color = tokens.textSecondary),
                     maxLines = 1,

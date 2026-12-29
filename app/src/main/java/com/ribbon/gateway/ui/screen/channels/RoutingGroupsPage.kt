@@ -654,11 +654,13 @@ private fun StrategyOption(
             contentAlignment = Alignment.Center,
         ) {
             if (selected) {
+                // 内芯用深色：外圈 accent 是浅青（0xFF83D6D2），白点叠上去对比度约 1.6:1，
+                // 选中态的唯一视觉标识几乎看不见。用页面底色做内芯 = 「镂空」效果。
                 Box(
                     Modifier
                         .size(ChDim.dotInner)
                         .clip(CircleShape)
-                        .background(Color.White)
+                        .background(WbTheme.colors.bg)
                 )
             }
         }

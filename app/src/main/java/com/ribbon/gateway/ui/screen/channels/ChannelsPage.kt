@@ -952,7 +952,8 @@ private fun ChannelDetailScreen(
                         onDelete = {
                             dialog = DetailDialog.Confirm(
                                 title = "删除账号",
-                                message = "确定删除「" + acc.nickname + "」？",
+                                // 与账号状态页的删除弹窗说清同样的后果
+                                message = "确定删除「" + acc.nickname + "」？删除后无法恢复，需要重新登录或导入。",
                                 confirmText = "删除",
                                 danger = true,
                                 onConfirm = {

@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -104,7 +105,7 @@ internal fun ChannelAvatar(channel: Channel, size: Dp = WbTheme.dimens.iconBox) 
             ChText(
                 text = ChannelRegistry.labelOf(channel.id).take(1),
                 style = WbTheme.type.heading,
-                color = Color.White,
+                color = onBrandColor(brandColorOf(channel.id)),
                 weight = FontWeight.Bold,
             )
         }
@@ -453,6 +454,17 @@ internal fun infoLineOf(acc: Account, now: Long): String {
     return parts.joinToString(" · ")
 }
 
+/**
+ * 品牌色上的前景色：按底色亮度选深色或白色。
+ *
+ * AutoClaw（0xFF60A5FA）、Trae（0xFF00BFA6）等品牌色偏浅，白字叠上去
+ * 对比度只有约 2.3:1，低于 WCAG AA 的 4.5:1。深色主题是本应用唯一主题，
+ * 浅品牌底 + 白字确实看不清。
+ * 阈值与 core/wallpaper/WallpaperTheme 的 onSolid 一致。
+ */
+internal fun onBrandColor(brand: Color): Color =
+    if (brand.luminance() > 0.55f) Color(0xFF0B1014) else Color.White
+
 /** 渠道是否支持续期；internal 供同包 ChannelsSupport 的 chExpiry 使用。 */
 internal fun channelSupportsRefresh(provider: String): Boolean =
     com.ribbon.gateway.channel.ChannelRegistry.byId(provider)?.refreshPolicy()?.supported ?: false
@@ -499,7 +511,7 @@ internal fun AccountCard(
                 ChText(
                     text = acc.nickname.take(1).uppercase(),
                     style = WbTheme.type.heading,
-                    color = Color.White,
+                    color = onBrandColor(brandColorOf(acc.provider)),
                     weight = FontWeight.Bold,
                 )
             }

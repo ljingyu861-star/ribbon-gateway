@@ -662,7 +662,13 @@ internal fun creditRows(acc: Account): List<Pair<String, String>> {
         }
     }
     // failed 快照的 total=-1 是「未知」，不是数值，不显示合计。
-    if (d.total > 0) rows.add("合计" to chNumExact(d.total))
+    // total == 0 是**真实的额度为 0**，必须显示：原先写 `d.total > 0`，
+    // 配合上面「余额为 0 的包不列」，全 0 账号的 rows 会是空 → 整张额度卡不渲染，
+    // 用户在详情页看不到任何额度信息，而账号卡上却挂着「无额度」徽标，两处不一致。
+    if (d.total >= 0) {
+        val unit = d.unit.takeIf { it.isNotEmpty() }?.let { " " + it } ?: ""
+        rows.add("合计" to chNumExact(d.total) + unit)
+    }
     return rows
 }
 
