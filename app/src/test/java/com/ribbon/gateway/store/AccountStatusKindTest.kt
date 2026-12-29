@@ -48,9 +48,15 @@ class AccountStatusKindTest {
     }
 
     @Test
-    fun `凭据过期无法续期：需人工；能续期则不算`() {
+    fun `凭据过期无法续期：需人工；能续期则算待续期`() {
         assertTrue(AccountStatusKind.of(acc(expiresAtMs = now - 1), now, null).needsManual)
-        assertEquals(AccountStatusKind.Kind.FINE, AccountStatusKind.of(acc(expiresAtMs = now - 1, refreshToken = "r", refreshExpiresAtMs = now + 1), now, null).kind)
+        // 能续期的号原先落到 FINE：既不显示也不参与选号，账号凭空消失。
+        // 现在必须列为「待续期」——可见、不需人工、续期成功就恢复。
+        val stale = AccountStatusKind.of(
+            acc(expiresAtMs = now - 1, refreshToken = "r", refreshExpiresAtMs = now + 1), now, null)
+        assertEquals(AccountStatusKind.Kind.STALE, stale.kind)
+        assertFalse("续期即可，不该要用户重新登录", stale.needsManual)
+        assertTrue("必须可见，不能凭空消失", AccountStatusKind.shouldList(stale))
     }
 
     @Test

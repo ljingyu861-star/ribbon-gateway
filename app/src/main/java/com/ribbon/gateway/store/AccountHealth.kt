@@ -25,6 +25,19 @@ fun isCredentialExpired(acc: Account, now: Long): Boolean {
 }
 
 /**
+ * 凭据已过期但**还能续期**（有 refresh_token 且它没过期）。
+ *
+ * 与 [isCredentialExpired] 的区别：这个号不需要重新登录，续期成功就能用。
+ * 选号仍然排除它（票已过期，发出去必然 401），但界面上必须让它可见。
+ */
+fun isCredentialStale(acc: Account, now: Long): Boolean {
+    if (acc.expiresAtMs <= 0 || now < acc.expiresAtMs) return false
+    if (acc.authInvalid) return false
+    return acc.refreshToken.isNotEmpty() &&
+        (acc.refreshExpiresAtMs <= 0 || now < acc.refreshExpiresAtMs)
+}
+
+/**
  * 需要人工处理的问题账号——**全项目唯一的过滤入口**。
  *
  * 只有三类算：凭据失效、风控中、凭据已过期且无法续期。

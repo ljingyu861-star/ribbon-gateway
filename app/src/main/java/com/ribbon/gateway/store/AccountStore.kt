@@ -115,11 +115,10 @@ class AccountStore(
                 as? com.ribbon.gateway.channel.CredentialChannel
             if (ch == null) {
                 // 渠道没有额度接口：落一条失败快照，界面不停在「查询中…」。
+                // **不动 creditsCheckedAtMs**：它代表「最近一次成功查到的额度时间」，
+                // 失败时改它会把旧值洗成「刚查过」（见 writeCreditResult 的说明）。
                 pool.update(acc.provider, acc.uid) {
-                    it.copy(
-                        creditsCheckedAtMs = TimeSource.millis(),
-                        creditDetail = CreditSummary(failed = true, atMs = TimeSource.millis()),
-                    )
+                    it.copy(creditDetail = CreditSummary(failed = true, atMs = TimeSource.millis()))
                 }
                 return null
             }
@@ -181,12 +180,13 @@ class AccountStore(
                     "额度查询未返回数据",
                 )
             }
-            // 失败也记尝试时间：节流据此跳过，避免每次进页都重打上游
+            // 失败**不能**改 creditsCheckedAtMs：它是「最近一次成功查到的额度时间」，
+            // 三个消费方（noCreditsNow / totalCredits / creditsRankOf）只看它判新鲜。
+            // 改它会把 6 小时前的旧值洗成「刚查过」——0 额度的号多挡 6 小时、
+            // 总额把过期值当新鲜值累加。失败的尝试时间记在 creditDetail.atMs，
+            // 节流按 max(两者) 判（见 Account.lastCreditsAttemptAtMs）。
             pool.update(acc.provider, acc.uid) {
-                it.copy(
-                    creditsCheckedAtMs = now,
-                    creditDetail = CreditSummary(failed = true, atMs = now),
-                )
+                it.copy(creditDetail = CreditSummary(failed = true, atMs = now))
             }
             return
         }
@@ -703,7 +703,7 @@ class AccountStore(
                 // 真失效的账号会被标 authInvalid 进问题账号页，不再每轮重试。
                 val probe = CheckinHealthRule.Outcome.FAILED
                 if (CheckinHealthRule.shouldProbe(
-                        probe, creditsCheckedAtMs = accNow.creditsCheckedAtMs, nowMs = now,
+                        probe, creditsCheckedAtMs = accNow.lastCreditsAttemptAtMs, nowMs = now,
                     )
                 ) {
                     runCatching { refreshCreditsSuspend(accNow, silent = true) }

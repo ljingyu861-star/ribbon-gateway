@@ -174,14 +174,40 @@ class AccountStatusPage : WbPage {
                                 if (testing[key] == true) return@AccountStatusCard
                                 testing = testing + (key to true)
                                 results = results - key
-                                val noCredits = kind.kind ==
+                                val k = kind.kind
+                                val noCredits = k ==
                                     com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS
+                                val stale = k ==
+                                    com.ribbon.gateway.store.AccountStatusKind.Kind.STALE
                                 // 无额度的号没有可清的标记，清了也没用；只重查额度。
                                 // 其它状态（失效/风控/熔断/冷却）先清标记，再顺带查一次额度
-                                if (!noCredits) {
+                                if (!noCredits && !stale) {
                                     store.unblockOne(acc)
                                     com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
                                     accounts = store.snapshot()
+                                }
+                                // 凭据过期但可续期：点「续期」就立刻续一次，续完它自己回到正常
+                                if (stale) {
+                                    scope.launch {
+                                        testing = testing + (key to true)
+                                        val outcome = runCatching {
+                                            com.ribbon.gateway.store.AccountStore.get(context)
+                                                .renewOne(acc, force = true)
+                                        }
+                                        results = results + (key to TestOutcome(
+                                            when {
+                                                outcome.getOrNull() != null -> "续期成功，凭据已换新"
+                                                outcome.exceptionOrNull() is kotlinx.coroutines.CancellationException ->
+                                                    throw outcome.exceptionOrNull()!!
+                                                else -> "续期未成功：" +
+                                                    (outcome.exceptionOrNull()?.message ?: "原因未知")
+                                            },
+                                            if (outcome.getOrNull() != null) ChTone.OK else ChTone.BAD,
+                                        ))
+                                        testing = testing - key
+                                        accounts = store.snapshot()
+                                    }
+                                    return@AccountStatusCard
                                 }
                                 // 查完必须给出可见结果：按钮期间变灰，结束后在卡片下方
                                 // 写明「已恢复 / 仍是 0 / 查询失败」，不再让人以为点了没反应
@@ -243,6 +269,7 @@ private fun kindLabel(kind: com.ribbon.gateway.store.AccountStatusKind.Kind): St
     com.ribbon.gateway.store.AccountStatusKind.Kind.DEAD -> "凭据失效"
     com.ribbon.gateway.store.AccountStatusKind.Kind.RISK -> "风控中"
     com.ribbon.gateway.store.AccountStatusKind.Kind.EXPIRED -> "已过期"
+    com.ribbon.gateway.store.AccountStatusKind.Kind.STALE -> "待续期"
     com.ribbon.gateway.store.AccountStatusKind.Kind.BREAKING -> "熔断中"
     com.ribbon.gateway.store.AccountStatusKind.Kind.DISABLED -> "已停用"
     com.ribbon.gateway.store.AccountStatusKind.Kind.COOLING -> "冷却中"
@@ -340,7 +367,11 @@ private fun AccountStatusCard(
             Spacer(Modifier.width(WbTheme.dimens.xs))
             // 无额度的号点「恢复」清不掉状态（上游仍返回 0），文案要说准它实际做的事
             ChTextButton(
-                text = if (status.kind == com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS) "重查额度" else "恢复",
+                text = when (status.kind) {
+                    com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS -> "重查额度"
+                    com.ribbon.gateway.store.AccountStatusKind.Kind.STALE -> "续期"
+                    else -> "恢复"
+                },
                 tone = ChTone.OK,
                 enabled = !busy,
                 busy = busy,

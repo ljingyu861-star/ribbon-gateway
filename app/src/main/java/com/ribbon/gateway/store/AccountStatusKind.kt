@@ -23,6 +23,9 @@ object AccountStatusKind {
         /** 凭据已过期且无法续期，需重新登录。 */
         EXPIRED,
 
+        /** 凭据已过期但还能续期：等自动续期即可，渠道关了自动续期时要手动续。 */
+        STALE,
+
         /** 熔断中（连续失败太多），到时间自动试探恢复。 */
         BREAKING,
 
@@ -55,6 +58,13 @@ object AccountStatusKind {
         isCredentialDead(acc, now) -> Status(Kind.DEAD, acc.lastErrorMsg.ifEmpty { "凭据失效" }, true)
         acc.riskActive(now) -> Status(Kind.RISK, "风控中，" + remain(now, acc.riskClearAtMs()), false)
         isCredentialExpired(acc, now) -> Status(Kind.EXPIRED, "凭据已过期且无法续期", true)
+        // 过期但还能续期：原先落到 FINE，既不显示也不参与选号——账号凭空消失，
+        // 用户看不到它为什么不见了（渠道关了自动续期时尤其明显）。
+        isCredentialStale(acc, now) -> Status(
+            Kind.STALE,
+            "凭据已过期，等待续期。自动续期开着会自己恢复；关着的话点「恢复」立刻续期",
+            false,
+        )
         breaker == BreakerState.OPEN -> Status(
             Kind.BREAKING,
             if (breakerRemainMs > 0) "熔断中，" + remain(now, now + breakerRemainMs) else "熔断中，等待试探",

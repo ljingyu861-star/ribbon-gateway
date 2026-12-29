@@ -343,7 +343,25 @@ private fun saveAccount(context: android.content.Context, account: Account) {
         RLog.e("Login", "无法获取 RibbonApp，账号未保存")
         return
     }
-    app.pool.put(account)
+    // 同 uid 重新登录**不能整值覆盖**：新对象只带凭据，池里那份还存着
+    // 额度、签到、已知模型、优先级、冷却与 extra 里的设备指纹，
+    // 整值 put 会把它们全抹掉（裸模型名路由索引随之失效）。
+    // 只合并凭据与昵称，其余保留池内最新值。
+    app.pool.update(account.provider, account.uid) { cur ->
+        cur.copy(
+            nickname = account.nickname.ifEmpty { cur.nickname },
+            accessToken = account.accessToken,
+            refreshToken = account.refreshToken.ifEmpty { cur.refreshToken },
+            expiresAtMs = account.expiresAtMs,
+            issuedAtMs = account.issuedAtMs,
+            refreshExpiresAtMs = account.refreshExpiresAtMs,
+            enterpriseId = account.enterpriseId.ifEmpty { cur.enterpriseId },
+            extra = if (account.extra.length() > 0) account.extra else cur.extra,
+            authInvalid = false,
+            lastErrorKind = "",
+            lastErrorMsg = "",
+        )
+    } ?: app.pool.put(account)
     // 新登录的号也要进自动续期队列，否则它永远不会被自动续期。
     runCatching {
         com.ribbon.gateway.store.AccountStore.get(context).armAutoRenew(account)

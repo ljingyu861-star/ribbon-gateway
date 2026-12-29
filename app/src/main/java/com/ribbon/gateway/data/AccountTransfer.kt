@@ -237,23 +237,32 @@ object AccountTransfer {
             val acc = parsed.copy(accessToken = at, refreshToken = rt)
             pending[acc.provider + "/" + acc.uid] = acc
         }
-        // 不可续期的凭据不顶掉可续期的；都能续期或都不能续期时按签发时间取新
-        val writable = pending.values.filter { acc ->
-            val cur = pool.get(acc.provider, acc.uid) ?: return@filter true
-            val curRenewable = cur.refreshToken.isNotEmpty()
-            val accRenewable = acc.refreshToken.isNotEmpty()
-            when {
-                curRenewable && !accRenewable -> false
-                !curRenewable && accRenewable -> true
-                acc.issuedAtMs != cur.issuedAtMs -> acc.issuedAtMs > cur.issuedAtMs
-                else -> acc.expiresAtMs >= cur.expiresAtMs
+        // 判定「该不该顶掉现有凭据」必须和写入在**同一次池内读取**里做。
+        // 之前先用 pool.get 的旧快照过滤、再在 putAll 的 merge 里无条件覆盖凭据：
+        // 两者之间若有一次续期换票（renewOne 走 pool.update，不持导入锁），
+        // 旧票会顶掉刚换的新票——一次性 refresh_token 的号直接作废。
+        // 所以这里全量交给 putAll，在 merge 内基于 cur 判定，不通过就原样返回。
+        val candidates = pending.values.toList()
+        val channels = candidates.groupingBy { it.provider }.eachCount()
+        // 新增数只用于回报文案：merge 只在池里已有该号时才调用，
+        // 所以这里按写入前的池状态数一遍即可（并发下可能差 1，不影响凭据正确性）
+        val added = candidates.count { pool.get(it.provider, it.uid) == null }
+        var skipped = 0
+        var updated = 0
+        pool.putAll(candidates) { cur, acc ->
+            if (!com.ribbon.gateway.store.ImportReplace.shouldReplace(cur, acc)) {
+                skipped++
+                return@putAll cur
             }
-        }
-        val skipped = pending.size - writable.size
-        val added = writable.count { pool.get(it.provider, it.uid) == null }
-        val updated = writable.size - added
-        val channels = writable.groupingBy { it.provider }.eachCount()
-        pool.putAll(writable) { cur, acc ->
+            if (cur.accessToken == acc.accessToken && cur.refreshToken == acc.refreshToken) {
+                // 凭据相同：只补昵称等非凭据字段，不算「更新凭据」
+                skipped++
+                return@putAll cur.copy(
+                    nickname = cur.nickname.ifEmpty { acc.nickname },
+                    enterpriseId = cur.enterpriseId.ifEmpty { acc.enterpriseId },
+                )
+            }
+            updated++
             cur.copy(
                 nickname = acc.nickname.ifEmpty { cur.nickname },
                 accessToken = acc.accessToken,

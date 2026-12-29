@@ -93,6 +93,14 @@ data class Account(
     /** 渠道特有状态，各渠道结构不同；读取方用 `extra.optString("xxx")`，缺失走默认值。 */
     val extra: JSONObject = JSONObject(),
 ) {
+    /**
+     * 最近一次**尝试**查额度的时间（成功或失败都算）。
+     * 只用于节流（避免每次进页都重打上游），**不能**用来判额度新鲜度——
+     * 那要看 [creditsCheckedAtMs]（最近一次成功查到的）。
+     */
+    val lastCreditsAttemptAtMs: Long
+        get() = maxOf(creditsCheckedAtMs, creditDetail?.atMs ?: 0L)
+
     /** 上次额度查询是否失败，派生自 [creditDetail]。 */
     val creditFailed: Boolean get() = creditDetail?.failed == true
 
