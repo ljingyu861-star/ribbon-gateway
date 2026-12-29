@@ -403,8 +403,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     nm.put("content", textParts(contentToText(m.opt("content")).ifEmpty { "(no output)" }))
                 }
                 else -> {
-                    val c = buildUserContent(m.opt("content")) ?: continue
-                    nm.put("content", c)
+                    // user 消息的 content 必须是**字符串**。实测：数组形式（哪怕只有
+                    // {"text": "..."}）上游一律回 4011，字符串形式正常；system /
+                    // assistant / tool 用数组不受影响。
+                    // 图片放消息对象的 image_url 字段（content 字符串 + image_url 对象
+                    // 实测可用；把图片塞进 content 数组同样回 4011）。
+                    val (text, image) = splitUserContent(m.opt("content")) ?: continue
+                    nm.put("content", text)
+                    if (image != null) nm.put("image_url", image)
                 }
             }
             out.put(nm)
@@ -479,25 +485,27 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
-    /** user content：文本合并 + image_url 块保留。 */
-    private fun buildUserContent(raw: Any?): JSONArray? {
-        if (raw is String) return textParts(raw)
+    /**
+     * 拆 user content：返回 (文本, 图片) 或 null。
+     *
+     * 文本是字符串（上游要求）；图片取第一张 `image_url` 块，原样放在消息对象上。
+     * 多张图片上游不校验数量，这里只带第一张，其余丢弃（与上游 4011 相比，取舍偏向能用）。
+     */
+    private fun splitUserContent(raw: Any?): Pair<String, Any?>? {
+        if (raw is String) return (if (raw.isEmpty()) null else raw) to null
         if (raw !is JSONArray) return null
         val text = StringBuilder()
-        val images = JSONArray()
+        var image: Any? = null
         for (i in 0 until raw.length()) {
             val b = raw.optJSONObject(i) ?: continue
             when (b.optString("type")) {
                 "text" -> text.append(b.optString("text", ""))
-                "image_url" -> images.put(JSONObject()
-                    .put("type", "image_url").put("image_url", b.opt("image_url")))
+                "image_url" -> if (image == null) image = b.opt("image_url")
             }
         }
-        val base = textParts(text.toString())
-        if (images.length() == 0) return base
-        val out = base ?: JSONArray()
-        for (i in 0 until images.length()) out.put(images.get(i))
-        return out
+        val t = text.toString()
+        if (t.isEmpty() && image == null) return null
+        return t to image
     }
 
     /**
