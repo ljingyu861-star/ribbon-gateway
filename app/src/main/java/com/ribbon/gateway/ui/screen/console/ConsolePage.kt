@@ -89,6 +89,7 @@ private data class ConsoleAgg(
     val cooldown: Int,
     val disabled: Int,
     val expired: Int,
+    val noCredits: Int = 0,
 )
 
 class ConsolePage(
@@ -198,19 +199,24 @@ class ConsolePage(
             var usableNow = 0
             var expiredCount = 0
             var deadNow = 0
+            var noCreditsCount = 0
             for (a in accounts) {
                 val registered = ChannelRegistry.byId(a.provider)
                 if (a.enabled && !a.authInvalid && registered?.creditUnit == "积分" &&
                     a.creditsCheckedAtMs > 0 && now - a.creditsCheckedAtMs < 6 * 3600_000L) {
                     creditSum += a.credits.coerceAtLeast(0.0)
                 }
-                // 互斥分类：停用 > 失效 > 过期 > 风控 > 冷却 > 可用，各项之和等于账号总数
+                // 互斥分类：停用 > 失效 > 过期 > 风控 > 冷却 > 无额度 > 可用，各项之和等于账号总数。
+                // 无额度必须单列：渠道卡的「可用」用 isAvailable（含 !noCreditsNow），
+                // 控制台原先没有这一项，新鲜 0 额度的号落进 else 被算成「可用」——
+                // 同一个词在两个页面给出不同数字，且控制台的数字大于网关真正能选到的号数。
                 when {
                     !a.enabled -> Unit
                     isCredentialDead(a, now) -> deadNow++
                     registered == null || !store.isCredentialUsable(a) -> expiredCount++
                     a.riskActive(now) -> riskCount++
                     now < a.rateLimitedUntilMs -> coolCount++
+                    a.noCreditsNow(now) -> noCreditsCount++
                     else -> usableNow++
                 }
             }
@@ -221,6 +227,7 @@ class ConsolePage(
                 dead = deadNow,
                 cooldown = coolCount,
                 expired = expiredCount,
+                noCredits = noCreditsCount,
             )
         }
         val unqueried = agg.pointCount - agg.queriedCount
@@ -342,11 +349,12 @@ class ConsolePage(
                     allUnknown = allUnknown,
                     accountCount = accounts.size,
                     today = today,
-                disabledCount = agg.disabled,
-                expiredCount = agg.expired,
+                    disabledCount = agg.disabled,
+                    expiredCount = agg.expired,
                     riskCount = agg.risk,
                     authCount = agg.dead,
                     cooldownCount = agg.cooldown,
+                    noCreditsCount = agg.noCredits,
                     onOpenChannels = onOpenChannels,
                 )
 
@@ -699,6 +707,7 @@ private fun OverviewCard(
     cooldownCount: Int,
     disabledCount: Int,
     expiredCount: Int,
+    noCreditsCount: Int,
     onOpenChannels: () -> Unit,
 ) {
     WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
@@ -730,8 +739,8 @@ private fun OverviewCard(
             // 第四格：缓存命中率，与第三格同为今日口径（today.tokensCached / today.tokensIn）。
             // label 不标「今日」—— 四格整体都是今日口径，只给一格标注反而暗示其余三格不是。
             //
-            // 分母是 tokensIn（输入）不是 tokensTotal（输入+输出）：缓存只可能命中输入，
-            // 与累计侧 lifetimeCacheHitPercent 用 inTokens 同源。别按 tokensTotal 去「修」DailyStats。
+            // 分母是 tokensIn（输入）不是 tokensTotal（输入+输出）：缓存只可能命中输入。
+            // 这在 DailyStats.cacheHitPercent 里已经落实（无样本时返回 null）。
             // 无样本时返回 null → 显示「—」，不显示 0（0 会被读成「真的 0% 命中」）。
             val todayCacheRate: Int? = today.cacheHitPercent
             CcRingStatCell(
@@ -752,7 +761,8 @@ private fun OverviewCard(
             CcDivider(tokens, Modifier.padding(vertical = tokens.gapMd))
             CcText(
                 text = "可用 " + usable + " · 停用 " + disabledCount + " · 风控 " + riskCount +
-                    " · 失效 " + authCount + " · 冷却 " + cooldownCount + " · 过期 " + expiredCount,
+                    " · 失效 " + authCount + " · 冷却 " + cooldownCount + " · 过期 " + expiredCount +
+                    " · 无额度 " + noCreditsCount,
                 style = tokens.caption,
                 color = tokens.textTertiary,
                 maxLines = 2,

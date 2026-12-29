@@ -298,6 +298,7 @@ object DailyLogStore {
         elapsedMs: Long,
         reason: String = "",
         tokens: Long = 0L,
+        tokensIn: Long = 0L,
         cachedTokens: Long = 0L,
         counted: Boolean = true,
         warn: Boolean = false,
@@ -309,9 +310,10 @@ object DailyLogStore {
         synchronized(lock) {
             var cur = (days[day] ?: DayStats(day = day))
                 .plus(provider, ok, elapsedMs, counted, warn)
-            if (tokens > 0L || cachedTokens > 0L) {
+            if (tokens > 0L || cachedTokens > 0L || tokensIn > 0L) {
                 cur = cur.copy(
                     tokens = cur.tokens + tokens.coerceAtLeast(0L),
+                    tokensIn = cur.tokensIn + tokensIn.coerceAtLeast(0L),
                     cachedTokens = cur.cachedTokens + cachedTokens.coerceAtLeast(0L),
                 )
             }
@@ -449,6 +451,8 @@ data class DayStats(
     val seq: List<Int> = emptyList(),
     val totalMs: Long = 0,
     val tokens: Long = 0,
+    /** 输入 token 数（prompt）。缓存只可能命中输入，命中率的分母用它。 */
+    val tokensIn: Long = 0,
     /** 缓存命中 token 数（用于算命中率）。 */
     val cachedTokens: Long = 0,
     /** 各渠道当日统计：provider → ChannelDay。 */
@@ -459,9 +463,15 @@ data class DayStats(
     /** token 总数（与 [tokens] 同义，UI 用这个名字）。 */
     val tokensTotal: Long get() = tokens
 
-    /** 缓存命中率（0..100）。没有 token 时返回 0。 */
-    val cacheHitPercent: Int
-        get() = if (tokens <= 0) 0 else ((cachedTokens * 100) / tokens).toInt()
+    /**
+     * 缓存命中率（0..100），分母是**输入** token（[tokensIn]）。
+     *
+     * 缓存只可能命中输入，用 tokens（输入+输出）做分母会系统性低估命中率。
+     * 没有输入 token 样本时返回 null —— 界面显示「—」，
+     * 显示 0 会被读成「真的 0% 命中」。
+     */
+    val cacheHitPercent: Int?
+        get() = if (tokensIn <= 0) null else ((cachedTokens * 100) / tokensIn).toInt()
 
     /** 平均耗时，分母是 ok + failed。 */
     val avgMs: Long get() = if (ok + failed == 0) 0 else totalMs / (ok + failed)
@@ -514,6 +524,7 @@ data class DayStats(
             seq = (seq + other.seq).let { if (it.size > 8192) it.takeLast(8192) else it },
             totalMs = totalMs + other.totalMs,
             tokens = tokens + other.tokens,
+            tokensIn = tokensIn + other.tokensIn,
             cachedTokens = cachedTokens + other.cachedTokens,
             channels = merged,
             failReasons = reasons,
@@ -531,6 +542,7 @@ data class DayStats(
         }
         put("total_ms", totalMs)
         put("tokens", tokens)
+        put("tokens_in", tokensIn)
         put("cached_tokens", cachedTokens)
         val ch = JSONObject()
         channels.forEach { (k, v) ->
@@ -580,6 +592,7 @@ data class DayStats(
                 },
                 totalMs = o.optLong("total_ms", 0L),
                 tokens = o.optLong("tokens", 0L),
+                tokensIn = o.optLong("tokens_in", 0L),
                 cachedTokens = o.optLong("cached_tokens", 0L),
                 channels = ch,
                 failReasons = reasons,

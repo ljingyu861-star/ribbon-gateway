@@ -945,6 +945,7 @@ class GatewayServer(
                             reason = outcome.reason,
                             errorKind = outcome.errorKind?.name ?: "",
                             tokens = outcome.totalTokens,
+                            tokensIn = outcome.promptTokens,
                             cachedTokens = outcome.cachedTokens,
                             counted = !outcome.aborted &&
                                 outcome.errorKind != ErrorKind.RateLimited &&
