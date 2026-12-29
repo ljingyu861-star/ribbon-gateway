@@ -322,6 +322,9 @@ class Forwarder {
                 var clientGone = false
                 var headWritten = false
                 var doneSeen = false
+                // 上游给过的 finish_reason：有些渠道（如千问办公）发完它就直接关流、
+                // 从不发 [DONE]。只认 [DONE] 会把完整回答判成截断。
+                var finishReason = ""
                 var failKind: com.ribbon.gateway.channel.ErrorKind? = null
                 var failReason = ""
                 var contentAfterError = false
@@ -395,6 +398,9 @@ class Forwarder {
                             val frame = runCatching { JSONObject(event.data) }.getOrNull()
                             if (frame != null) {
                                 frame.optJSONObject("usage")?.let { usage = Usage.from(it) }
+                                if (finishReason.isEmpty()) {
+                                    finishReason = StreamEnding.finishReasonOf(frame)
+                                }
                                 val errPayload = errorPayloadOf(frame, event.data)
                                 if (errPayload != null && !headWritten) {
                                     // 错误先到且未写头：按失败返回，调用方换号
@@ -455,10 +461,31 @@ class Forwarder {
                         committed = true, aborted = true,
                     )
                 }
-                // 干净 EOF 但没 [DONE] = 上游截断：不补 DONE、不记成功。
+                val ending = StreamEnding.of(doneSeen, finishReason, interrupted, clientGone)
+                // 上游给了 finish_reason 就说明它认为回答已结束，只是没发 [DONE]：
+                // 由网关补发 [DONE]，客户端才能正常收尾（否则每次都收到一个错误帧）。
+                if (ending == StreamEnding.End.NORMAL && !doneSeen) {
+                    try {
+                        synchronized(out) {
+                            if (!headWritten) {
+                                out.write(head)
+                                headWritten = true
+                            }
+                            out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                        lastClientWrite.set(TimeSource.millis())
+                        doneSeen = true
+                        RLog.i("Forwarder", "上游给了 finish_reason=$finishReason 未发 [DONE]，已补发")
+                    } catch (io: java.io.IOException) {
+                        RLog.w("Forwarder", "补发 [DONE] 失败，客户端已断开")
+                        clientGone = true
+                    }
+                }
+                // 干净 EOF、既没 [DONE] 也没 finish_reason = 上游截断：不补 DONE、不记成功。
                 // 标本地未完成（errorKind=null），committed=true，由调用方只收口不重试。
                 var truncatedReason = ""
-                if (!interrupted && !doneSeen && !clientGone) {
+                if (ending == StreamEnding.End.TRUNCATED) {
                     truncatedReason = "上游流截断（未收到 [DONE]）"
                     RLog.w("Forwarder", truncatedReason)
                 }
@@ -484,12 +511,13 @@ class Forwarder {
                     failKind = null
                     failReason = ""
                 }
-                val ok = !interrupted && failKind == null && truncatedReason.isEmpty()
+                // ok 与 ending 同一口径：只有正常结束且没有中途错误帧才算成功
+                val ok = ending == StreamEnding.End.NORMAL && failKind == null
                 return ForwardOutcome(
                     ok, 200,
                     errorKind = failKind,
                     reason = when {
-                        interrupted -> "流式转发中断"
+                        ending == StreamEnding.End.INTERRUPTED -> "流式转发中断"
                         truncatedReason.isNotEmpty() -> truncatedReason
                         failKind != null -> failReason
                         else -> ""
