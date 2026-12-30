@@ -47,12 +47,18 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     override val capabilities = ChannelCapabilities(
         checkin = CheckinCapability(daily = true),
-        // token 寿命 14 天（TokenExpireDuration=1209600 秒）；refresh_token 可复用
+        // token 寿命 14 天（TokenExpireDuration=1209600 秒）；refresh_token 可复用。
+        // renewAtPercent=96：只在到期前约 24 小时才续期。
+        //
+        // TRAE 是**轮换式令牌**，每次续期都返回新的 refresh_token，频繁打
+        // ExchangeToken 会触发上游风控（4011 / 空流）。原先 50 表示寿命过半就续，
+        // 等于每 7 天把全部账号刷一遍。参考 trae2api-hub 的纪律：
+        // 「只有进入 24h 窗口才刷；冷却中的号不再触发刷新」。
         refresh = com.ribbon.gateway.channel.RefreshCapability(
             supported = true,
             oneShot = false,
             lifespanMs = 14L * 24 * 60 * 60 * 1000,
-            renewAtPercent = 50,
+            renewAtPercent = 96,
         ),
         supportsCredits = true,
         creditUnit = "积分",
