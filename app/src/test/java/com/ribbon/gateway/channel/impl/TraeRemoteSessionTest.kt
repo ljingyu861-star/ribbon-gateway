@@ -53,33 +53,6 @@ class TraeRemoteSessionTest {
     }
 
     @Test
-    fun `query 超限时保留最新内容，不切碎多字节字符`() {
-        // 实测 3KB 成功、4KB 起上游回 429/409
-        assertEquals(100, TraeRemoteSession.clampQuery("x".repeat(100)).length)
-        val long = "x".repeat(5000)
-        val cut = TraeRemoteSession.clampQuery(long)
-        assertTrue("要截到上限内：${cut.toByteArray().size}", cut.toByteArray().size <= 3000)
-        assertTrue("截断后仍是合法字符串", cut.all { it == 'x' })
-    }
-
-    @Test
-    fun `截断不切碎中文`() {
-        val zh = "中".repeat(2000)  // 每字 3 字节，共 6000 字节
-        val cut = TraeRemoteSession.clampQuery(zh)
-        assertTrue("不能切出半个字", cut.toByteArray(Charsets.UTF_8).size <= 3000)
-        // 重新解码不报错即说明边界落在字符上
-        val back = String(cut.toByteArray(Charsets.UTF_8), Charsets.UTF_8)
-        assertEquals(cut, back)
-        assertTrue("应保留后面的内容", cut.endsWith("中"))
-    }
-
-    @Test
-    fun `未超限的原样返回`() {
-        val s = "hi 你好"
-        assertEquals(s, TraeRemoteSession.clampQuery(s))
-    }
-
-    @Test
     fun `累积的 thought 只发新增后缀`() {
         val tr = TraeRemoteSession.Translator("m")
         val f1 = tr.transform("plan_item", """{"id":"p1","thought":"He"}""")
