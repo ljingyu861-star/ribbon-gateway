@@ -45,6 +45,62 @@ internal object TraeRemoteSession {
     }
 
     /**
+     * 结束上游会话的请求头。
+     *
+     * 实测 `DELETE /chat_sessions/{sid}` 返回 200 `{"code":0,"message":"success"}`，
+     * 删掉后该账号立刻能再建会话（上游限制并发 2 个）。
+     * 协议文档里**没写这个端点**——之前只读文档没实测，一直以为「没有关闭接口、
+     * 只能等自然结束」，所以会话占满名额后该账号全部 409/429。
+     *
+     * 实际的 DELETE 调用在 TraeChannel（那里已 import okhttp），这里只出纯数据。
+     */
+    fun endHeaders(uid: String, token: String): Map<String, String> = buildMap {
+        put("Authorization", "Cloud-IDE-JWT $token")
+        put("X-Ide-Token", token)
+        put("Content-Type", "application/json")
+        put("Accept", "application/json")
+        put("X-User-Region", "CN")
+        put("X-Device-Id", deviceId(uid))
+        put("X-Machine-Id", machineId(uid))
+        put("X-App-Version", APP_VERSION)
+        put("X-Ide-Version", APP_VERSION)
+        put("X-Ide-Version-Code", VERSION_CODE)
+        put("Package-Type", "stable_cn")
+        put("X-Request-Id", "req_" + java.util.UUID.randomUUID())
+        put("User-Agent", "TraeClient/TTNet")
+    }
+
+    const val APP_VERSION = "3.4.38"
+    const val VERSION_CODE = "20261124"
+
+    /** 15 位数字设备号（与对话路径同一派生规则）。 */
+    fun deviceId(uid: String): String {
+        val out = StringBuilder(15)
+        var counter = 0
+        while (out.length < 15) {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            md.update("devid:$uid".toByteArray(Charsets.UTF_8))
+            md.update(byteArrayOf(
+                ((counter shr 24) and 0xFF).toByte(),
+                ((counter shr 16) and 0xFF).toByte(),
+                ((counter shr 8) and 0xFF).toByte(),
+                (counter and 0xFF).toByte()))
+            for (b in md.digest()) {
+                if (out.length >= 15) break
+                out.append((b.toInt() and 0xFF) % 10)
+            }
+            counter++
+        }
+        return out.toString()
+    }
+
+    /** 64 位 hex 机器指纹。 */
+    fun machineId(uid: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest("trae-chat-machine:$uid".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /**
      * 建会话的请求体。
      *
      * `query` 是**字符串化的** JSON 数组；`common_params` 也是字符串化 JSON。

@@ -660,17 +660,45 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val respBody = eventsResp.body
             ?: run { eventsResp.close(); return@withContext fail("事件流响应体为空") }
         val stream = respBody.byteStream()
-        // 名额交给流的 close 释放：会话要读事件流到 done 才算结束，
-        // 中途关流（客户端断开 / 换号）也要还名额，否则该账号很快被占满。
+        // 流关闭时：结束上游会话 + 还本地名额。
+        // 上游按账号限制并发会话（实测 2 个），会话不结束就一直占着名额，
+        // 占满后该账号后续请求全部 409/429——所以关流时必须 DELETE 掉上游会话。
         val held = slot
+        val sid = sessionId
+        val tok = account.accessToken
+        val uid = account.uid
         ChatResult.Streaming(
             stream = SoloSseToOpenAi(
                 remoteEventsToSolo(stream, configName), configName, stream,
-                onClose = { TraeRemoteSession.release(held) },
+                onClose = {
+                    TraeRemoteSession.release(held)
+                    endRemoteSession(uid, sid, tok)
+                },
             ),
             contentType = "text/event-stream",
             headers = emptyMap(),
         )
+    }
+
+    /**
+     * 结束上游会话：DELETE /chat_sessions/{sid}。
+     *
+     * close() 是同步的，不能在里面跑网络调用，用独立守护线程，不阻塞调用方
+     * （与 refreshModelsInBackground 同一做法）。失败不影响主流程——
+     * 残留会话会自然超时。
+     */
+    private fun endRemoteSession(uid: String, sessionId: String, token: String) {
+        if (sessionId.isEmpty()) return
+        Thread({
+            runCatching {
+                val req = Request.Builder()
+                    .url(TraeRemoteSession.BASE + "/chat_sessions/" + sessionId)
+                    .headers(TraeRemoteSession.endHeaders(uid, token).toHeaders())
+                    .delete()
+                    .build()
+                Http.client.newCall(req).execute().use { }
+            }
+        }, "trae-end-session").apply { isDaemon = true; start() }
     }
 
     /**
