@@ -74,6 +74,15 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     /** 对话端点。旧 llm_utils_chat 在新协议下恒回 4011，已停用。 */
     private const val EP_CHAT = "/api/ide/v2/llm_raw_chat"
 
+    /**
+     * 远程会话的版本标识（抓包 3.4.38 口径）。
+     *
+     * 与下面 SOLO 路径的 0.1.52 / 20260811 是两套：远程会话的头必须按抓包值写，
+     * 混用会过不了上游校验。
+     */
+    private const val REMOTE_APP_VERSION = "3.4.38"
+    private const val REMOTE_VERSION_CODE = "20261124"
+
     /** 用户成长接口域名（签到/额度在 api.trae.cn，与对话网关不同域）。 */
     private const val UG_HOST = "https://api.trae.cn"
 
@@ -557,8 +566,128 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     }
 
     override suspend fun chat(account: Account, body: JSONObject): ChatResult {
-        val url = "$BASE$EP_CHAT"
         val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
+        // 上游已把对话从 llm_raw_chat 换成「远程会话」（POST /chat_sessions → GET /events）。
+        // 旧端点对**所有账号**一律回 code=4011，改请求格式无解（已实测 10 个维度）。
+        // 远程会话实测可出字：先建会话拿 chat_session_id / message_id，再读事件流。
+        // 失败时回退旧路径，保持既有行为不变。
+        runCatching { chatViaRemoteSession(account, body, model0) }
+            .getOrNull()?.let { return it }
+        RLog.w("TRAE", "远程会话不可用，回退 llm_raw_chat")
+        return chatViaRawChat(account, body, model0)
+    }
+
+    /**
+     * 远程会话对话：建会话 → 读事件流 → 转成 SOLO 帧交由既有 OpenAI 转换层。
+     *
+     * 任何一步失败都返回 null，由调用方回退旧路径。
+     */
+    private suspend fun chatViaRemoteSession(
+        account: Account, body: JSONObject, model0: String,
+    ): ChatResult? = withContext(Dispatchers.IO) {
+        val configName = model0
+        val modelName = resolveBinding(account, body).modelName
+        val agentType = resolveBinding(account, body).function.ifEmpty { "solo_agent_remote" }
+        val createBody = TraeRemoteSession.createBody(
+            uid = account.uid.ifEmpty { account.extra.optString("uid") },
+            configName = configName, modelName = modelName, agentType = agentType,
+            messages = body.optJSONArray("messages") ?: org.json.JSONArray(),
+            appVersion = REMOTE_APP_VERSION,
+        )
+        val createReq = Request.Builder()
+            .url(TraeRemoteSession.BASE + "/chat_sessions")
+            .headers(remoteHeaders(account).toHeaders())
+            .post(createBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        val createResp = Http.chatClient.newCall(createReq).executeCancellable()
+        if (!createResp.isSuccessful) {
+            createResp.close()
+            return@withContext null
+        }
+        val createText = createResp.readTextCancellable()
+        createResp.close()
+        val createJson = runCatching { JSONObject(createText) }.getOrNull() ?: return@withContext null
+        if (createJson.optInt("code", -1) != 0) return@withContext null
+        val data = createJson.optJSONObject("data") ?: return@withContext null
+        val sessionId = data.optString("chat_session_id")
+        val messageId = data.optString("message_id")
+        if (sessionId.isEmpty() || messageId.isEmpty()) return@withContext null
+
+        val eventsReq = Request.Builder()
+            .url(TraeRemoteSession.BASE + "/chat_sessions/" + sessionId +
+                "/events?reply_to_message_id=" + messageId)
+            .headers(remoteHeaders(account).toHeaders())
+            .get()
+            .build()
+        val eventsResp = Http.chatClient.newCall(eventsReq).executeCancellable()
+        if (!eventsResp.isSuccessful) {
+            eventsResp.close()
+            return@withContext null
+        }
+        val respBody = eventsResp.body ?: run { eventsResp.close(); return@withContext null }
+        ChatResult.Streaming(
+            stream = SoloSseToOpenAi(
+                remoteEventsToSolo(respBody.byteStream(), configName),
+                configName, respBody.byteStream(),
+            ),
+            contentType = "text/event-stream",
+            headers = eventsResp.headers.toMap(),
+        )
+    }
+
+    /**
+     * 远程事件流 → SOLO 事件迭代器。
+     *
+     * 逐帧转换、不整段缓存；转换结果直接喂给既有的 [SoloSseToOpenAi]，
+     * OpenAI 转换层不用动（两套转换逻辑不分叉）。
+     */
+    private fun remoteEventsToSolo(
+        stream: InputStream, model: String,
+    ): Iterator<SseParser.Event> {
+        val translator = TraeRemoteSession.Translator(model)
+        val upstream = SseParser().parse(stream).iterator()
+        return object : Iterator<SseParser.Event> {
+            private var pending: SseParser.Event? = null
+            private fun advance() {
+                while (pending == null && upstream.hasNext()) {
+                    val ev = upstream.next()
+                    val frame = translator.transform(ev.type, ev.data) ?: continue
+                    // 把 SOLO 帧解析回事件，保持与既有转换层的接口一致
+                    val parsed = SseParser().parse(frame.byteInputStream(Charsets.UTF_8)).iterator()
+                    if (parsed.hasNext()) pending = parsed.next()
+                }
+            }
+            override fun hasNext(): Boolean { advance(); return pending != null }
+            override fun next(): SseParser.Event {
+                advance()
+                val e = pending ?: throw NoSuchElementException()
+                pending = null
+                return e
+            }
+        }
+    }
+
+    /** 远程会话的身份头（抓包 3.4.38 口径，与旧 llm_raw_chat 的头不同）。 */
+    private fun remoteHeaders(account: Account): Map<String, String> = buildMap {
+        put("Authorization", "Cloud-IDE-JWT ${account.accessToken}")
+        put("X-Ide-Token", account.accessToken)
+        put("Content-Type", "application/json")
+        put("Accept", "text/event-stream")
+        put("X-User-Region", "CN")
+        put("X-Device-Id", chatDeviceId(account))
+        put("X-Machine-Id", chatMachineId(account))
+        put("X-App-Version", REMOTE_APP_VERSION)
+        put("X-Ide-Version", REMOTE_APP_VERSION)
+        put("X-Ide-Version-Code", REMOTE_VERSION_CODE)
+        put("Package-Type", "stable_cn")
+        put("X-Request-Id", "req_" + uuidV4())
+        put("User-Agent", "TraeClient/TTNet")
+    }
+
+    private suspend fun chatViaRawChat(
+        account: Account, body: JSONObject, model0: String,
+    ): ChatResult {
+        val url = "$BASE$EP_CHAT"
         // 缓存冷启动时**不阻塞首帧**：模型列表端点实测返回 3.4MB，放在对话热路径上
         // 会拖慢每一次请求。改成后台补拉，resolveBinding 最多等它 6 秒（只影响第一个账号的第一次请求，之后有全局表兜底）。
         if (body.optString("function").isEmpty() &&
