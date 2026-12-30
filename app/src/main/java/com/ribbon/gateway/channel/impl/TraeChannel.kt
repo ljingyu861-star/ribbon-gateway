@@ -1106,4 +1106,148 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     private fun hex(buf: ByteArray, start: Int, len: Int): String {
         return (0 until len).joinToString("") { "%02x".format(buf[start + it].toInt() and 0xFF) }
     }
+
+    /** SOLO SSE → OpenAI chunk 流，逐帧转换，不整段缓存。 */
+    private class SoloSseToOpenAi(
+        private val events: Iterator<SseParser.Event>,
+        private val model: String,
+        private val source: InputStream,
+    ) : InputStream() {
+
+        private val id = "chatcmpl-trae-" + TimeSource.millis()
+        private val created = TimeSource.millis() / 1000
+        private var buf = ByteArray(0)
+        private var pos = 0
+        private var terminated = false
+        private var completedNormally = false
+        private var finished = false
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            while (pos >= buf.size) {
+                val next = nextFrame() ?: return -1
+                buf = next
+                pos = 0
+            }
+            val n = minOf(len, buf.size - pos)
+            System.arraycopy(buf, pos, b, off, n)
+            pos += n
+            return n
+        }
+
+        override fun close() {
+            source.close()
+        }
+
+        private fun nextFrame(): ByteArray? {
+            while (!terminated && events.hasNext()) {
+                val event = events.next()
+                if (event.isDone) {
+                    terminated = true
+                    completedNormally = true
+                    finished = true
+                    return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+                }
+                val text = transform(event) ?: continue
+                return text.toByteArray(Charsets.UTF_8)
+            }
+            if (completedNormally && !finished) {
+                finished = true
+                return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
+            }
+            return null
+        }
+
+        private fun chunk(delta: JSONObject, finish: String?): String {
+            val o = JSONObject()
+                .put("id", id)
+                .put("object", "chat.completion.chunk")
+                .put("created", created)
+                .put("model", model)
+                .put("choices", JSONArray().put(JSONObject()
+                    .put("index", 0)
+                    .put("delta", delta)
+                    .put("finish_reason", finish ?: JSONObject.NULL)))
+            return "data: $o\n\n"
+        }
+
+        private fun transform(e: SseParser.Event): String? = when (e.type) {
+            "output" -> {
+                val data = runCatching { JSONObject(e.data) }.getOrNull() ?: return null
+                val delta = JSONObject()
+                if (!data.isNull("response")) {
+                    data.optString("response").takeIf { it.isNotEmpty() && it != "null" }
+                        ?.let { delta.put("content", it) }
+                }
+                if (!data.isNull("reasoning_content")) {
+                    data.optString("reasoning_content").takeIf { it.isNotEmpty() && it != "null" }
+                        ?.let { delta.put("reasoning_content", it) }
+                }
+                data.optJSONArray("tool_calls")?.let { arr ->
+                    val outArr = JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val c = arr.optJSONObject(i) ?: continue
+                        val n = JSONObject(c.toString())
+                        c.optJSONObject("function_call")?.let { fc ->
+                            n.remove("function_call")
+                            n.put("function", fc)
+                        }
+                        outArr.put(n)
+                    }
+                    if (outArr.length() > 0) delta.put("tool_calls", outArr)
+                }
+                if (delta.length() > 0) chunk(delta, null) else null
+            }
+            "token_usage" -> {
+                val data = runCatching { JSONObject(e.data) }.getOrNull() ?: return null
+                val usage = JSONObject(data.toString())
+                if (!usage.has("total_tokens") &&
+                    usage.has("prompt_tokens") && usage.has("completion_tokens")) {
+                    usage.put("total_tokens",
+                        usage.optInt("prompt_tokens") + usage.optInt("completion_tokens"))
+                }
+                val o = JSONObject()
+                    .put("id", id).put("object", "chat.completion.chunk")
+                    .put("created", created).put("model", model)
+                    .put("choices", JSONArray())
+                    .put("usage", usage)
+                "data: $o\n\n"
+            }
+            "done" -> {
+                terminated = true
+                completedNormally = true
+                val data = runCatching { JSONObject(e.data) }.getOrNull()
+                val reason = data?.optString("finish_reason", "stop") ?: "stop"
+                chunk(JSONObject(), reason.ifEmpty { "stop" })
+            }
+            "error" -> {
+                terminated = true
+                val data = runCatching { JSONObject(e.data) }.getOrNull()
+                val bizCode = data?.optInt("code", -1) ?: -1
+                val msg = data?.optString("message")?.ifEmpty { data.optString("msg") }
+                    ?.ifEmpty { "trae error" } ?: "trae error"
+                val errorType = when (bizCode) {
+                    4008 -> "insufficient_quota"
+                    4023 -> "model_not_found"
+                    1001 -> "invalid_api_key"
+                    // 4011 文案写限流，实为请求校验不通过（对话身份格式不对时也回它），
+                    // 报 concurrency 会误导排查方向
+                    4011 -> "request_validation_failed"
+                    else -> "upstream_error"
+                }
+                val err = JSONObject().put("error", JSONObject()
+                    .put("message", TraeErrorKind.errorText(bizCode, msg))
+                    .put("type", if (bizCode == 1005) "model_not_found" else errorType)
+                    .put("code", bizCode))
+                "data: $err\n\n"
+            }
+            else -> null
+        }
+    }
+
 }
