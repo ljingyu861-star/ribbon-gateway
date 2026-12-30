@@ -37,6 +37,10 @@ internal object TraeErrorKind {
             4001 -> ErrorKind.ParamError
             4023 -> ErrorKind.ModelGone
             1001 -> ErrorKind.AuthInvalid
+            // 4011 access_rejected [U002]：上游网关校验未通过（协议/请求构造问题），
+            // **不是账号风控**。归 Unknown：只记录错误、不写冷却也不标风控——
+            // 归 PolicyBlocked 会给账号写 5 分钟冷却，协议修好后这些号仍被排除出选号。
+            4011 -> ErrorKind.Unknown
             else -> ErrorClassifier.classify(httpCode, text)
         }
     }
