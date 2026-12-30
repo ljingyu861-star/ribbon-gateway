@@ -567,10 +567,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .headers(TraeV5.headers(uid, account.accessToken).toHeaders())
             .post(reqBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        // 诊断用：只记模型名与上下文长度，不含任何凭据
+        // 诊断用：只记模型名、上下文长度与身份头键名，不含任何凭据值
         RLog.i("TRAE", "v5 请求 uid=${account.uid.take(8)} " +
             "config=${resolved.configName} 发送=${resolved.configName.lowercase()} " +
-            "ctxBytes=${reqBody.toString().toByteArray().size}")
+            "ctxBytes=${reqBody.toString().toByteArray().size} " +
+            "tokenLen=${account.accessToken.length} " +
+            "headerKeys=${TraeV5.headers(uid, account.accessToken).keys.joinToString(",")}")
         try {
             val resp = Http.chatClient.newCall(req).executeCancellable()
             if (!resp.isSuccessful) {
