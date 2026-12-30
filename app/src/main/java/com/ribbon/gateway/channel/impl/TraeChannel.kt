@@ -617,10 +617,15 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 return@withContext fail(
                     "建会话 HTTP 401: ${createText.take(200)}", ErrorKind.AuthInvalid)
             }
-            val err = body?.optJSONObject("error")
-            val retryAfterSec = err?.optInt("retry_after_seconds", 0) ?: 0
-            if (httpCode == 409 && retryAfterSec in 1..5 && attempt < 3) {
-                runCatching { Thread.sleep(retryAfterSec * 1000L) }
+            // 409 operation_in_progress / 429 solo_agent_parallel_limit = 该账号的并发会话占满。
+            // 名额是被**历史残留会话**占着的（网关重启后内存清空，上游侧的会话还在），
+            // 只删自己新建的会话不够——实测账号上曾有 20 个残留。
+            // 所以列出该账号全部会话并删除，再重试。
+            if ((httpCode == 409 || httpCode == 429) && attempt < 3) {
+                val err = body?.optJSONObject("error")
+                val retryAfterSec = err?.optInt("retry_after_seconds", 0) ?: 0
+                purgeSessions(account)
+                if (retryAfterSec in 1..5) runCatching { Thread.sleep(retryAfterSec * 1000L) }
                 continue
             }
             if (!resp.isSuccessful) {
@@ -678,6 +683,37 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             contentType = "text/event-stream",
             headers = emptyMap(),
         )
+    }
+
+    /**
+     * 清掉该账号在上游的全部残留会话。
+     *
+     * 实测：账号上曾累积 20 个残留会话（网关重启后内存清空，上游侧的会话还在），
+     * 全部删除后立刻能建新会话。建会话遇 409/429 时调用。
+     */
+    private fun purgeSessions(account: Account) {
+        runCatching {
+            val listReq = Request.Builder()
+                .url(TraeRemoteSession.BASE + "/chat_sessions")
+                .headers(TraeRemoteSession.endHeaders(account.uid, account.accessToken).toHeaders())
+                .get()
+                .build()
+            val listResp = Http.client.newCall(listReq).execute()
+            val listJson = runCatching { JSONObject(listResp.body?.string().orEmpty()) }.getOrNull()
+            listResp.close()
+            val items = listJson?.optJSONObject("data")?.optJSONArray("items") ?: return@runCatching
+            for (i in 0 until items.length()) {
+                val sid = items.optJSONObject(i)?.optString("chat_session_id").orEmpty()
+                if (sid.isEmpty()) continue
+                val delReq = Request.Builder()
+                    .url(TraeRemoteSession.BASE + "/chat_sessions/" + sid)
+                    .headers(TraeRemoteSession.endHeaders(account.uid, account.accessToken).toHeaders())
+                    .delete()
+                    .build()
+                runCatching { Http.client.newCall(delReq).execute().use { } }
+            }
+            RLog.w("TRAE", "已清理该账号 ${items.length()} 个残留会话")
+        }
     }
 
     /**
