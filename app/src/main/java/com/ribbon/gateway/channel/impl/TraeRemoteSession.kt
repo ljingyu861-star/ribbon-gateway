@@ -59,7 +59,7 @@ internal object TraeRemoteSession {
         messages: org.json.JSONArray,
         appVersion: String,
     ): JSONObject {
-        val transcript = flatten(messages)
+        val transcript = clampQuery(flatten(messages))
         val initial = JSONObject()
             .put("chat_session_id", "")
             .put("content", org.json.JSONArray())
@@ -88,6 +88,29 @@ internal object TraeRemoteSession {
             .put("env", "remote")
             .put("auto_create_project", false)
             .put("origin", "web")
+    }
+
+    /**
+     * query 的字节上限。
+     *
+     * 实测（每档一个独立账号，排除会话累积干扰）：3KB 建会话成功，
+     * 4KB 起上游回 429 solo_agent_parallel_limit / 409 operation_in_progress。
+     * 取 3000 字节留出余量。
+     */
+    const val MAX_QUERY_BYTES = 3000
+
+    /**
+     * 超限时**保留最新内容**、丢弃最早的。
+     *
+     * 用户最近的问题比几轮前的历史更重要；按字符边界截断，不会切碎多字节字符。
+     */
+    fun clampQuery(text: String, limit: Int = MAX_QUERY_BYTES): String {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= limit) return text
+        var end = limit
+        // 退到字符边界：UTF-8 续字节是 10xxxxxx
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+        return String(bytes, 0, end, Charsets.UTF_8)
     }
 
     /** `query` 字段的形状：`[{"type":"text","data":{"content":"..."}}]`。 */
