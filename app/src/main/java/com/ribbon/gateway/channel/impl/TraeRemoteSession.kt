@@ -18,6 +18,33 @@ internal object TraeRemoteSession {
     const val BASE = "https://trae-api-cn.mchost.guru/api/remote/v1"
 
     /**
+     * 每个账号的并发会话上限。
+     *
+     * 上游按账号限制并发会话：实测同一账号连发 3 个后第 4 个就回
+     * 429 solo_agent_parallel_limit；会话不读完会一直占着名额，占满后
+     * 后续请求一律 409 operation_in_progress / 429。
+     * 协议只有「建会话」和「读事件」两个端点，**没有关闭端点**——
+     * 会话靠读事件流到 done 自然结束。所以这里限制并发并在流关闭时释放名额。
+     *
+     * 取 2 而不是 3：留一个余量，避免与上一条请求的收尾重叠时被判超限。
+     */
+    const val MAX_SESSIONS_PER_ACCOUNT = 2
+
+    private val inflight = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Semaphore>()
+
+    /** 取该账号的会话名额；拿不到就返回 null（让调用方换号，而不是排队拖住 worker）。 */
+    fun tryAcquire(uid: String): java.util.concurrent.Semaphore? {
+        val sem = inflight.computeIfAbsent(uid) {
+            java.util.concurrent.Semaphore(MAX_SESSIONS_PER_ACCOUNT)
+        }
+        return if (sem.tryAcquire()) sem else null
+    }
+
+    fun release(sem: java.util.concurrent.Semaphore?) {
+        sem?.release()
+    }
+
+    /**
      * 建会话的请求体。
      *
      * `query` 是**字符串化的** JSON 数组；`common_params` 也是字符串化 JSON。

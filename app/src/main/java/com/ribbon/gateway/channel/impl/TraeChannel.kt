@@ -576,6 +576,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             messages = body.optJSONArray("messages") ?: org.json.JSONArray(),
             appVersion = REMOTE_APP_VERSION,
         )
+        // 上游按账号限制并发会话（实测第 4 个就 429），拿不到名额直接失败让网关换号，
+        // 不排队——排队会拖住 worker，而换个账号立刻就能发。
+        val slot = TraeRemoteSession.tryAcquire(account.uid)
+            ?: return@withContext ChatResult.Failed(
+                code = -1, kind = ErrorKind.RateLimited,
+                message = "该账号并发会话已满（上游限制 ${TraeRemoteSession.MAX_SESSIONS_PER_ACCOUNT} 个）")
+
         val createReq = Request.Builder()
             .url(TraeRemoteSession.BASE + "/chat_sessions")
             .headers(remoteHeaders(account).toHeaders())
@@ -583,8 +590,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .build()
         // 失败一律报出真实原因：原来全部 return null，调用方只能显示
         // 「远程会话建立失败」这种笼统错误，定位不到是哪一步。
-        fun fail(why: String, kind: ErrorKind = ErrorKind.Unknown, retryAfter: String? = null): ChatResult =
-            ChatResult.Failed(code = -1, kind = kind, message = why, retryAfter = retryAfter)
+        // 失败一律释放会话名额：协议没有关闭端点，名额只能靠这里还，
+        // 漏一处就会永久少一个名额。
+        fun fail(why: String, kind: ErrorKind = ErrorKind.Unknown, retryAfter: String? = null): ChatResult {
+            TraeRemoteSession.release(slot)
+            return ChatResult.Failed(code = -1, kind = kind, message = why, retryAfter = retryAfter)
+        }
 
         // 建会话最多试 3 次：上游在同一个账号上一条请求还没收尾时会回
         // 409 operation_in_progress + retry_after_seconds，等它说的时间再试就能过。
@@ -649,9 +660,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val respBody = eventsResp.body
             ?: run { eventsResp.close(); return@withContext fail("事件流响应体为空") }
         val stream = respBody.byteStream()
+        // 名额交给流的 close 释放：会话要读事件流到 done 才算结束，
+        // 中途关流（客户端断开 / 换号）也要还名额，否则该账号很快被占满。
+        val held = slot
         ChatResult.Streaming(
             stream = SoloSseToOpenAi(
                 remoteEventsToSolo(stream, configName), configName, stream,
+                onClose = { TraeRemoteSession.release(held) },
             ),
             contentType = "text/event-stream",
             headers = emptyMap(),
@@ -1158,6 +1173,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         private val events: Iterator<SseParser.Event>,
         private val model: String,
         private val source: InputStream,
+        private val onClose: () -> Unit = {},
     ) : InputStream() {
 
         private val id = "chatcmpl-trae-" + TimeSource.millis()
@@ -1186,8 +1202,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             return n
         }
 
+        private var closed = false
+
         override fun close() {
-            source.close()
+            if (closed) return
+            closed = true
+            runCatching { source.close() }
+            onClose()
         }
 
         private fun nextFrame(): ByteArray? {
