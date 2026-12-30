@@ -47,23 +47,16 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     override val capabilities = ChannelCapabilities(
         checkin = CheckinCapability(daily = true),
-        // oneShot = true：TRAE 是**轮换式令牌**，每次续期都返回新的 refresh_token，
-        // 旧的随之作废（实测：连续续期 3 次，每次都返回新的 Token 与 RefreshToken）。
+        // token 寿命 14 天（TokenExpireDuration=1209600 秒）；refresh_token 可复用。
+        // renewAtPercent=96：只在到期前约 24 小时才续期。
         //
-        // AccountStore 只对 oneShot 的渠道「续期后立刻落盘」：
-        //     if (policyOf(acc.provider)?.oneShot == true) pool.save()
-        // 标 false 时续期结果只在内存里——新 refresh_token 没落盘、旧的已作废，
-        // 进程重启后账号凭据永久损坏，后续请求全部 4011 / 空流。
-        // 这是 175 个账号里 100+ 个不可用的根因。
-        //
-        // 之前误标 false，依据是「refresh_token 可复用」——可复用的是**当前那一个**，
-        // 续期拿到新的后旧的就不认了。参考 trae2api-hub 的原话：
-        // 「换出来的 refreshToken 已轮换，必须立即落盘 —— 落盘失败等于该令牌作废」。
-        //
-        // renewAtPercent=96：只在到期前约 24 小时才续期，减少轮换次数。
+        // TRAE 是**轮换式令牌**，每次续期都返回新的 refresh_token，频繁打
+        // ExchangeToken 会触发上游风控（4011 / 空流）。原先 50 表示寿命过半就续，
+        // 等于每 7 天把全部账号刷一遍。参考 trae2api-hub 的纪律：
+        // 「只有进入 24h 窗口才刷；冷却中的号不再触发刷新」。
         refresh = com.ribbon.gateway.channel.RefreshCapability(
             supported = true,
-            oneShot = true,
+            oneShot = false,
             lifespanMs = 14L * 24 * 60 * 60 * 1000,
             renewAtPercent = 96,
         ),
