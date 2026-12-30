@@ -362,6 +362,12 @@ class DebugApi(
      * 脱敏的账号 JSON：[Account.toJson] 含 access_token / refresh_token，
      * 调试接口绝不能把凭据原文吐出来（即便是本机回环）。
      */
+    /** token 的不可逆指纹：SHA-256 前 12 位十六进制。 */
+    private fun tokenFingerprint(token: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(token.toByteArray(Charsets.UTF_8))
+            .take(6).joinToString("") { "%02x".format(it) }
+
     private fun safeJson(acc: Account): JSONObject {
         val j = acc.toJson()
         val hasAt = acc.accessToken.isNotEmpty()
@@ -370,6 +376,9 @@ class DebugApi(
         j.remove("refresh_token")
         return j
             .put("hasAccessToken", hasAt)
+            // token 指纹：SHA-256 前 12 位，不可逆。用于核对网关持有的 token
+            // 是否与导入源一致（排查「同一账号脚本成功、网关 4011」时不泄露凭据）。
+            .put("accessTokenFp", if (hasAt) tokenFingerprint(acc.accessToken) else "")
             .put("hasRefreshToken", hasRt)
             .put("expiresAtMs", acc.expiresAtMs)
             .put("refreshExpiresAtMs", acc.refreshExpiresAtMs)
