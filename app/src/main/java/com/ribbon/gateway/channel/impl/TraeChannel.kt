@@ -562,9 +562,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     private suspend fun chatViaRemoteSession(
         account: Account, body: JSONObject, model0: String,
     ): ChatResult? = withContext(Dispatchers.IO) {
-        val configName = model0
-        val modelName = resolveBinding(account, body).modelName
-        val agentType = resolveBinding(account, body).function.ifEmpty { "solo_agent_remote" }
+        // config_name / model_name 必须用绑定表的规范写法：上游大小写敏感
+        // （客户端写 MiniMax-M4，上游是 minimax-m4，直接发请求名会被拒）。
+        val resolved = resolveBinding(account, body)
+        val configName = resolved.configName
+        val modelName = resolved.modelName
+        // agent_type 固定 solo_agent_remote：这是实测能出字的组合。
+        // 之前用 resolved.function，MiniMax-M4 这类模型会解析到别的分组，与验证过的不符。
+        val agentType = "solo_agent_remote"
         val createBody = TraeRemoteSession.createBody(
             uid = account.uid.ifEmpty { account.extra.optString("uid") },
             configName = configName, modelName = modelName, agentType = agentType,
@@ -576,19 +581,31 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .headers(remoteHeaders(account).toHeaders())
             .post(createBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
+        // 失败一律报出真实原因：原来全部 return null，调用方只能显示
+        // 「远程会话建立失败」这种笼统错误，定位不到是哪一步。
+        fun fail(why: String): ChatResult =
+            ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = why)
+
         val createResp = Http.chatClient.newCall(createReq).executeCancellable()
-        if (!createResp.isSuccessful) {
-            createResp.close()
-            return@withContext null
-        }
         val createText = createResp.readTextCancellable()
         createResp.close()
-        val createJson = runCatching { JSONObject(createText) }.getOrNull() ?: return@withContext null
-        if (createJson.optInt("code", -1) != 0) return@withContext null
-        val data = createJson.optJSONObject("data") ?: return@withContext null
+        if (!createResp.isSuccessful) {
+            return@withContext fail("建会话 HTTP ${createResp.code}: ${createText.take(200)}")
+        }
+        val createJson = runCatching { JSONObject(createText) }.getOrNull()
+            ?: return@withContext fail("建会话响应非 JSON: ${createText.take(200)}")
+        val biz = createJson.optInt("code", -1)
+        if (biz != 0) {
+            return@withContext fail(
+                "建会话业务码 $biz: ${createJson.optString("message").take(200)}")
+        }
+        val data = createJson.optJSONObject("data")
+            ?: return@withContext fail("建会话响应缺少 data: ${createText.take(200)}")
         val sessionId = data.optString("chat_session_id")
         val messageId = data.optString("message_id")
-        if (sessionId.isEmpty() || messageId.isEmpty()) return@withContext null
+        if (sessionId.isEmpty() || messageId.isEmpty()) {
+            return@withContext fail("建会话未返回 session/message id: ${createText.take(200)}")
+        }
 
         val eventsReq = Request.Builder()
             .url(TraeRemoteSession.BASE + "/chat_sessions/" + sessionId +
@@ -598,10 +615,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .build()
         val eventsResp = Http.chatClient.newCall(eventsReq).executeCancellable()
         if (!eventsResp.isSuccessful) {
+            val errText = eventsResp.readTextCancellable()
             eventsResp.close()
-            return@withContext null
+            return@withContext fail("事件流 HTTP ${eventsResp.code}: ${errText.take(200)}")
         }
-        val respBody = eventsResp.body ?: run { eventsResp.close(); return@withContext null }
+        val respBody = eventsResp.body
+            ?: run { eventsResp.close(); return@withContext fail("事件流响应体为空") }
         val stream = respBody.byteStream()
         ChatResult.Streaming(
             stream = SoloSseToOpenAi(
