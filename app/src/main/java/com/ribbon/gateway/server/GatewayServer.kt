@@ -1109,6 +1109,13 @@ class GatewayServer(
                     if (!modelVisible(key)) continue
                     arr.put(JSONObject().put("id", key).put("object", "model"))
                 }
+                // 路由组也是一个可请求的模型（group/<组名>），必须列出来——
+                // 否则客户端的模型下拉里看不到路由组，只能手打名字。
+                // 停用或没有成员的组不列：它们本来就会在解析时报「组内无可用号」。
+                for (g in com.ribbon.gateway.data.RoutingGroups.all()) {
+                    if (!g.enabled || g.members.isEmpty()) continue
+                    arr.put(JSONObject().put("id", g.exposedId).put("object", "model"))
+                }
                 writeJson(out, 200, JSONObject().put("object", "list").put("data", arr))
             }
             path.startsWith("/v1/models/") && method == "GET" -> {
@@ -1116,9 +1123,16 @@ class GatewayServer(
                     java.net.URLDecoder.decode(
                         path.removePrefix("/v1/models/").replace("+", "%2B"), "UTF-8")
                 }.getOrNull()
+                // 路由组与目录里的模型一样可单查（group/<组名>）
+                val groupHit = id?.let { raw ->
+                    com.ribbon.gateway.data.RoutingGroups.all()
+                        .firstOrNull { it.enabled && it.members.isNotEmpty() && it.exposedId == raw }
+                }
                 if (id.isNullOrEmpty()) {
                     writeJson(out, 400, errorJson("invalid_request", "模型路径编码非法"))
-                } else if (com.ribbon.gateway.data.ModelCatalog.allKeys().contains(id)) {
+                } else if (groupHit != null ||
+                    com.ribbon.gateway.data.ModelCatalog.allKeys().contains(id)
+                ) {
                     writeJson(out, 200, JSONObject().put("id", id).put("object", "model"))
                 } else {
                     writeJson(out, 404, errorJson("not_found", "模型不存在: $id"))
