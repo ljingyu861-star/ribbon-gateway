@@ -435,13 +435,6 @@ class GatewayServer(
                 // 单次尝试的上游首帧上限：一个号静默不吃数据时，最多等这么久就判死换号。
                 // 不设上限的话（原来直接传剩余总时限），第一个静默的号会把整段预算耗光，
                 // 循环回到 while 头就撞上 deadlineAt，客户端等满总时限也换不到号。
-                val attemptFirstFrameCapMs =
-                    com.ribbon.gateway.data.StrategyPrefs.attemptFirstFrameMs
-                fun attemptFirstFrameMs(atMs: Long): Long {
-                    val left = if (budgetMs > 0L) (deadlineAt - atMs).coerceAtLeast(1L)
-                        else Long.MAX_VALUE
-                    return minOf(left, attemptFirstFrameCapMs).coerceAtLeast(1L)
-                }
                 // 空等预算：排队等槽位、等冷却到期、等串行锁的累计上限。
                 // 没有立即可用的号时立刻 503（带上最早可用时间），而不是把整个总时限
                 // 睡完——那会让本该秒回的请求占住 worker 120 秒，64 个 worker 占满后
@@ -823,20 +816,18 @@ class GatewayServer(
                         // 转发到上游（Forwarder 是 suspend，在线程里用 runBlocking 桥接）。
                         // 流式预算只限首帧前；非流式保留整段总时限。
                         val startedAt = com.ribbon.gateway.core.TimeSource.millis()
-                        // 单次尝试的上游首帧上限 = min(剩余总时限, 单次上限)：
-                        // 一个静默的号最多耗掉一个单次上限，剩下的预算留给后面的号。
-                        val attemptFirstMs = attemptFirstFrameMs(startedAt)
+                        // 不设单次尝试的首帧上限：上游起沙箱、深度思考这类正常慢响应
+                        // 首帧可能要十几秒，按首帧限时会误判成故障并换号重试。
+                        // 上游是否还活着由 Forwarder 的静默看门狗判定。
                         val outcome = if (streaming) {
                             runBlocking {
-                                forwarder.forward(channel, account, json, out,
-                                    firstFrameTimeoutMs = attemptFirstMs, socket = socket)
+                                forwarder.forward(channel, account, json, out, socket = socket)
                             }
                         } else if (budgetMs > 0L) {
                             val left = (deadlineAt - startedAt).coerceAtLeast(1L)
                             val r = runBlocking {
                                 kotlinx.coroutines.withTimeoutOrNull(left) {
-                                    forwarder.forward(channel, account, json, out,
-                                        headerTimeoutMs = attemptFirstMs, socket = socket)
+                                    forwarder.forward(channel, account, json, out, socket = socket)
                                 }
                             }
                             r ?: Forwarder.ForwardOutcome(
@@ -844,8 +835,7 @@ class GatewayServer(
                                 reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
                         } else {
                             runBlocking {
-                                forwarder.forward(channel, account, json, out,
-                                    headerTimeoutMs = attemptFirstMs)
+                                forwarder.forward(channel, account, json, out, socket = socket)
                             }
                         }
                         val elapsed = com.ribbon.gateway.core.TimeSource.millis() - startedAt

@@ -619,36 +619,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .headers(remoteHeaders(account).toHeaders())
             .get()
             .build()
-        // 事件流的响应头要等上游起沙箱，实测约 16.7 秒才到——而调用方给单次尝试的
-        // 首帧上限（attemptFirstFrameMs，默认 25s、实测被总时限压到 5s）包住了整个
-        // channel.chat()，同步等响应头就会超时回退旧路径（旧路径恒回 4011）。
-        // 所以在后台线程建连，主流程立刻返回流对象：headerMs 只约束建会话（实测 0.9s），
-        // 事件流的等待交给下游既有的空闲看门狗（streamIdleTimeoutMs）。
-        val stream = object : InputStream() {
-            private val pipe = java.io.PipedInputStream(1 shl 16)
-            private val pump = java.io.PipedOutputStream(pipe)
-            private val worker = Thread({
-                try {
-                    val resp = Http.chatClient.newCall(eventsReq).execute()
-                    if (!resp.isSuccessful) { resp.close(); return@Thread }
-                    val body = resp.body?.byteStream() ?: run { resp.close(); return@Thread }
-                    body.use { src -> src.copyTo(pump) }
-                    resp.close()
-                } catch (_: Exception) {
-                    // 上游断流/超时：直接关管道，下游按「上游未返回内容」收口
-                } finally {
-                    runCatching { pump.close() }
-                }
-            }, "trae-remote-events").apply { isDaemon = true; start() }
-
-            override fun read(): Int = pipe.read()
-            override fun read(b: ByteArray, off: Int, len: Int): Int = pipe.read(b, off, len)
-            override fun close() {
-                runCatching { pipe.close() }
-                runCatching { pump.close() }
-                worker.interrupt()
-            }
+        val eventsResp = Http.chatClient.newCall(eventsReq).executeCancellable()
+        if (!eventsResp.isSuccessful) {
+            eventsResp.close()
+            return@withContext null
         }
+        val respBody = eventsResp.body ?: run { eventsResp.close(); return@withContext null }
+        val stream = respBody.byteStream()
         ChatResult.Streaming(
             stream = SoloSseToOpenAi(
                 remoteEventsToSolo(stream, configName), configName, stream,
@@ -671,19 +648,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val upstream = SseParser().parse(stream).iterator()
         return object : Iterator<SseParser.Event> {
             private var pending: SseParser.Event? = null
-            // 远程会话建流后要先起沙箱：实测首个可转换事件（plan_item）要 5.7~6.8 秒才到，
-            // 而上游更早发的 status_changed / platform_timing 等被转换器丢弃——
-            // 调用方等不到首帧就会按「上游首帧超时」判死。
-            // 所以流一建立就立刻吐一个开流标记（转成 role-only chunk，标准 OpenAI 行为），
-            // 首帧不再等内容；后续真实内容由空闲看门狗兜底。
-            private var opened = false
             private fun advance() {
-                if (!opened) {
-                    opened = true
-                    // Event 的构造是 (data, type, id)
-                    pending = SseParser.Event(data = "", type = "remote_open", id = "")
-                    return
-                }
                 while (pending == null && upstream.hasNext()) {
                     val ev = upstream.next()
                     val frame = translator.transform(ev.type, ev.data) ?: continue
@@ -862,8 +827,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
 
         private fun transform(e: SseParser.Event): String? = when (e.type) {
-            // 远程会话的开流标记：产出 role-only 首帧（见 remoteEventsToSolo 的说明）
-            "remote_open" -> chunk(JSONObject().put("role", "assistant"), null)
             "output" -> {
                 val data = runCatching { JSONObject(e.data) }.getOrNull() ?: return null
                 val delta = JSONObject()

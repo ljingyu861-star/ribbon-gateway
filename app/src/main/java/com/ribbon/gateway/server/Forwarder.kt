@@ -159,19 +159,16 @@ class Forwarder {
      * 转发一次对话请求。
      *
      * 成功路径把响应写进 [out]；失败路径不写 [out]，由调用方决定重试或写错误。
-     * [firstFrameTimeoutMs] 限制上游响应头与首帧等待；传 0 时退回静默超时
-     * （[com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs]），不会被关掉。
-     * [headerTimeoutMs] 只限制「拿到响应头」这一段；传 0 时沿用 [firstFrameTimeoutMs]。
-     * 非流式请求用它给响应头阶段单独设上限，响应体读取仍走 [firstFrameTimeoutMs]，
-     * 这样单次尝试的上游无响应能被快速判死并换号，长响应体却不会被误杀。
+     *
+     * 上游是否还活着只按「静默多久」判定（[com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs]），
+     * **不设首帧超时**：上游起沙箱、深度思考这类正常慢响应首帧可能要十几秒，
+     * 按首帧限时会把它们误判成上游故障并换号重试。
      */
     suspend fun forward(
         channel: ChatChannel,
         account: Account,
         body: JSONObject,
         out: BufferedOutputStream,
-        firstFrameTimeoutMs: Long = 0L,
-        headerTimeoutMs: Long = 0L,
         socket: java.net.Socket? = null,
     ): ForwardOutcome {
         val wantStream = body.optBoolean("stream", false)
@@ -179,22 +176,14 @@ class Forwarder {
         // 静默兜底：总时限设成不限时（0）时也必须有上限。否则上游接受连接后
         // 不回数据会永久占住 worker，客户端什么都收不到——连接池被耗干后
         // 整个网关表现为「没有任何反应」。
+        // 静默兜底：上游接受连接后一直不回数据会永久占住 worker，
+        // 客户端什么都收不到——连接池被耗干后整个网关表现为「没有任何反应」。
+        // 只保留这一条：按「静默多久」判定，不按「首帧必须多久到」判定，
+        // 后者会把上游起沙箱、深度思考这类正常慢响应误判成故障。
         val idleMs = runCatching {
             com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs
         }.getOrNull() ?: 120_000L
-        val firstFrameMs = if (firstFrameTimeoutMs > 0L) firstFrameTimeoutMs else idleMs
-        val headerMs = if (headerTimeoutMs > 0L) headerTimeoutMs else firstFrameMs
-        val result = kotlinx.coroutines.withTimeoutOrNull(headerMs) {
-            channel.chat(account, body)
-        }
-        if (result == null) {
-            return ForwardOutcome(
-                false, 504,
-                // 剩余预算很少时「0 秒无数据」会让人以为网关没等，把原因说清楚
-                reason = if (headerMs < 5_000L) "单请求总时限将尽，上游未在剩余 ${headerMs / 1000.0} 秒内响应"
-                else "上游响应头超时（${headerMs / 1000} 秒无数据）",
-                upstreamSilent = true)
-        }
+        val result = channel.chat(account, body)
         // 登记上游流：落败的那一路要靠它被真正取消（关流解除阻塞读）。
         // 登记必须在任何读取之前——对冲仲裁可能在响应头刚到时就已判出胜负。
         // 非流式读取受外层总时限控制：Job 结束时关闭上游流，读完后解绑
@@ -218,10 +207,9 @@ class Forwarder {
                 // 上游可能回非流式 JSON（contentType 不是 event-stream），按普通 JSON 处理
                 val isSse = result.contentType?.contains("event-stream", ignoreCase = true) == true
                 if (!isSse) {
-                    val left = firstFrameMs - (TimeSource.millis() - startedAt)
-                    val closeTask = scheduleStreamClose(result.stream, left.coerceAtLeast(1L))
+                    val closeTask = scheduleStreamClose(result.stream, idleMs)
                     val text = try {
-                        kotlinx.coroutines.withTimeoutOrNull(left.coerceAtLeast(1L)) {
+                        kotlinx.coroutines.withTimeoutOrNull(idleMs) {
                             readBounded(result.stream, maxAggregateBytes).toString(Charsets.UTF_8)
                         }
                     } catch (e: ResponseTooLarge) {
@@ -230,16 +218,13 @@ class Forwarder {
                         return ForwardOutcome(false, 502, reason = "上游响应超过大小上限（32MB），已中止")
                     } catch (e: Exception) {
                         runCatching { result.stream.close() }
-                        if (TimeSource.millis() - startedAt >= firstFrameMs) {
-                            return ForwardOutcome(false, 504, reason = "上游首帧超时")
-                        }
                         RLog.e("Forwarder", "读取非流式响应失败", e)
                         return ForwardOutcome(false, 502, reason = "读取上游响应失败")
                     }
                     closeTask?.cancel(false)
                     if (text == null) {
                         runCatching { result.stream.close() }
-                        return ForwardOutcome(false, 504, reason = "上游首帧超时")
+                        return ForwardOutcome(false, 504, reason = "上游静默超时（${idleMs / 1000} 秒无数据）")
                     }
                     runCatching { result.stream.close() }
                     val parsed = runCatching { JSONObject(text) }.getOrNull()
@@ -297,36 +282,9 @@ class Forwarder {
                 val events = parser.parse(result.stream) {
                     lastActivity.set(TimeSource.millis())
                 }.iterator()
-                val firstLeft = firstFrameMs - (TimeSource.millis() - startedAt)
-                val firstCloseTask = scheduleStreamClose(result.stream, firstLeft.coerceAtLeast(1L))
-                val firstEvent = try {
-                    kotlinx.coroutines.withTimeoutOrNull(firstLeft.coerceAtLeast(1L)) {
-                        while (events.hasNext()) {
-                            val e = events.next()
-                            if (e.isDone || !e.isEmpty) return@withTimeoutOrNull e
-                        }
-                        null
-                    }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    runCatching { result.stream.close() }
-                    throw e
-                } catch (e: Exception) {
-                    runCatching { result.stream.close() }
-                    if (TimeSource.millis() - startedAt >= firstFrameMs) {
-                        return ForwardOutcome(false, 504, reason = "上游首帧超时")
-                    }
-                    RLog.e("Forwarder", "读取上游首帧失败", e)
-                    return ForwardOutcome(false, 502, reason = "读取上游首帧失败")
-                }
-                firstCloseTask?.cancel(false)
-                if (firstEvent == null) {
-                    runCatching { result.stream.close() }
-                    return ForwardOutcome(
-                        false, 504,
-                        // 按**实际等待时长**报：firstLeft 是扣掉响应头耗时后的剩余，
-                        // 响应头慢 24 秒就只剩 1 秒，报「25 秒无数据」会让人以为网关等了 25 秒。
-                        reason = "上游首帧超时（响应头已到，${firstLeft.coerceAtLeast(0L) / 1000} 秒内无首帧）")
-                }
+                // 不再预等首帧：上游起沙箱、深度思考等场景下首帧可能要十几秒，
+                // 预等首帧会把正常的长思考误判成上游故障。
+                // 上游是否还活着交给下面的空闲看门狗（streamIdleTimeoutMs）判定。
                 var interrupted = false
                 // 跨线程可见：心跳线程与客户端写看门狗都在别的线程读这两个值，
                 // 普通局部 var 没有 happens-before 边，理论上会一直读到旧值
@@ -398,11 +356,7 @@ class Forwarder {
                     java.util.concurrent.TimeUnit.MILLISECONDS,
                 ) else null
                 try {
-                    val eventSequence = sequence {
-                        if (firstEvent != null) yield(firstEvent)
-                        while (events.hasNext()) yield(events.next())
-                    }
-                    for (event in eventSequence) {
+                    for (event in events) {
                         lastActivity.set(TimeSource.millis())
                         if (event.isDone) {
                             doneSeen = true
