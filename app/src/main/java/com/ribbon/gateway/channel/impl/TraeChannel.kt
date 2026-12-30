@@ -554,9 +554,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     ): ChatResult = withContext(Dispatchers.IO) {
         val resolved = resolveBinding(account, body)
         val uid = account.uid.ifEmpty { account.extra.optString("uid") }
+        // v5 端点对 config_name 大小写敏感：上游模型表里是 `MiniMax-M4`（大写），
+        // 直接发会回 4023 / 4011；小写 `minimax-m4` 才通过（实测）。
+        // 所以这里取小写，model_name 也去掉 `__dev` 后缀（v5 不认后缀）。
         val reqBody = TraeV5.body(
             body.optJSONArray("messages") ?: org.json.JSONArray(),
-            resolved.configName, resolved.modelName,
+            resolved.configName.lowercase(),
+            resolved.configName.lowercase(),
         )
         val req = Request.Builder()
             .url(TraeV5.URL)
