@@ -35,7 +35,8 @@ import org.json.JSONObject
 import java.io.InputStream
 
 /**
- * TRAE（字节跳动）。对话走 trae-api-cn.mchost.guru 的 llm_raw_chat。
+ * TRAE（字节跳动）。对话走 trae-api-cn.mchost.guru 的 v5 主通道
+ * （`/api/agent/v5/generate`，见 [TraeV5]）。
  * 鉴权用 Authorization: Cloud-IDE-JWT + 一整套 SOLO 头（对话身份按 uid 派生：
  * X-Device-Id 15 位数字、X-Machine-Id 64 位 hex）；function 分组走 X-App-Function 头；
  * 请求体用 model_name（取该分组下的真名）+ conversation_id/session_id；
@@ -71,8 +72,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     /** 对话网关。 */
     private const val BASE = "https://trae-api-cn.mchost.guru"
 
-    /** 对话端点。旧 llm_utils_chat 在新协议下恒回 4011，已停用。 */
-    private const val EP_CHAT = "/api/ide/v2/llm_raw_chat"
 
 
     /** 用户成长接口域名（签到/额度在 api.trae.cn，与对话网关不同域）。 */
@@ -643,8 +642,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * 逐帧转换、不整段缓存；转换结果直接喂给既有的 [SoloSseToOpenAi]，
      * OpenAI 转换层不用动（两套转换逻辑不分叉）。
      */
-
-    /** 远程会话的身份头（抓包 3.4.38 口径，与旧 llm_raw_chat 的头不同）。 */
 
     /**
      * 错误分类：TRAE 业务码优先，其余走通用。
