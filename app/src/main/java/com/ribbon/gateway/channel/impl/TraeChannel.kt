@@ -408,14 +408,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     nm.put("content", textParts(contentToText(m.opt("content")).ifEmpty { "(no output)" }))
                 }
                 else -> {
-                    // user 消息的 content 必须是**字符串**。实测：数组形式（哪怕只有
-                    // {"text": "..."}）上游一律回 4011，字符串形式正常；system /
-                    // assistant / tool 用数组不受影响。
-                    // 图片放消息对象的 image_url 字段（content 字符串 + image_url 对象
-                    // 实测可用；把图片塞进 content 数组同样回 4011）。
-                    val (text, image) = splitUserContent(m.opt("content")) ?: continue
-                    nm.put("content", text)
-                    if (image != null) nm.put("image_url", image)
+                    // user content：文本合并 + image_url 块保留（数组形式）。
+                    //
+                    // 这里曾经改成字符串形式，依据是「数组回 4011、字符串正常」——
+                    // 那是**读错了脚本输出列**：400 空体里没有 code 字段，
+                    // 脚本就显示 ok，被我误当成了成功。实测字符串形式一律 HTTP 400 空体，
+                    // 反而比数组形式（HTTP 200 + 4011）更糟，所以撤回。
+                    val c = buildUserContent(m.opt("content")) ?: continue
+                    nm.put("content", c)
                 }
             }
             out.put(nm)
@@ -490,28 +490,25 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
-    /**
-     * 拆 user content：返回 (文本, 图片) 或 null。
-     *
-     * 文本是字符串（上游要求）；图片取第一张 `image_url` 块，原样放在消息对象上。
-     * 多张图片上游不校验数量，这里只带第一张，其余丢弃（与上游 4011 相比，取舍偏向能用）。
-     */
-    private fun splitUserContent(raw: Any?): Pair<String, Any?>? {
-        // 空串直接判不可用（与数组分支「文本与图片都空」同口径）
-        if (raw is String) return if (raw.isEmpty()) null else (raw to null)
+    /** user content：文本合并 + image_url 块保留。 */
+    private fun buildUserContent(raw: Any?): JSONArray? {
+        if (raw is String) return textParts(raw)
         if (raw !is JSONArray) return null
         val text = StringBuilder()
-        var image: Any? = null
+        val images = JSONArray()
         for (i in 0 until raw.length()) {
             val b = raw.optJSONObject(i) ?: continue
             when (b.optString("type")) {
                 "text" -> text.append(b.optString("text", ""))
-                "image_url" -> if (image == null) image = b.opt("image_url")
+                "image_url" -> images.put(JSONObject()
+                    .put("type", "image_url").put("image_url", b.opt("image_url")))
             }
         }
-        val t = text.toString()
-        if (t.isEmpty() && image == null) return null
-        return t to image
+        val base = textParts(text.toString())
+        if (images.length() == 0) return base
+        val out = base ?: JSONArray()
+        for (i in 0 until images.length()) out.put(images.get(i))
+        return out
     }
 
     /**
