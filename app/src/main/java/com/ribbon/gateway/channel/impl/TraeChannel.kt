@@ -74,14 +74,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     /** 对话端点。旧 llm_utils_chat 在新协议下恒回 4011，已停用。 */
     private const val EP_CHAT = "/api/ide/v2/llm_raw_chat"
 
-    /**
-     * 远程会话的版本标识（抓包 3.4.38 口径）。
-     *
-     * 与下面 SOLO 路径的 0.1.52 / 20260811 是两套：远程会话的头必须按抓包值写，
-     * 混用会过不了上游校验。
-     */
-    private const val REMOTE_APP_VERSION = "3.4.38"
-    private const val REMOTE_VERSION_CODE = "20261124"
 
     /** 用户成长接口域名（签到/额度在 api.trae.cn，与对话网关不同域）。 */
     private const val UG_HOST = "https://api.trae.cn"
@@ -545,216 +537,71 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     override suspend fun chat(account: Account, body: JSONObject): ChatResult {
         val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
-        // 上游已把对话从 llm_raw_chat 换成「远程会话」（POST /chat_sessions → GET /events）。
-        // 旧端点对**所有账号**一律回 code=4011（已实测 10 个维度），所以不走回退——
-        // 回退过去只是换个错误码，掩盖真实失败。
-        return chatViaRemoteSession(account, body, model0)
-            ?: ChatResult.Failed(
-                code = -1, kind = ErrorKind.Unknown,
-                message = "远程会话建立失败（上游协议已变更）")
+        // 上游在 12 月底把对话通道换成了 v5（POST /api/agent/v5/generate）。
+        // 旧通道 llm_raw_chat（v2）/ llm_utils_chat（v3）已被封严，对所有账号
+        // 一律回 4011 access_rejected [U002]（官方维护者在 Agent2API issue #1178 确认）。
+        // v5 是单请求、无会话、没有并发名额限制。
+        return chatViaV5(account, body, model0)
     }
 
     /**
-     * 远程会话对话：建会话 → 读事件流 → 转成 SOLO 帧交由既有 OpenAI 转换层。
+     * v5 单请求对话。
      *
-     * 任何一步失败都返回 null，由调用方回退旧路径。
+     * 一次 POST 直接拿到完整 SSE 流：output_text_delta（正文）/ reasoning_delta（思考）/
+     * token_usage / request_completion。事件转成 SOLO 帧后交给既有的 OpenAI 转换层。
      */
-    private suspend fun chatViaRemoteSession(
+    private suspend fun chatViaV5(
         account: Account, body: JSONObject, model0: String,
-    ): ChatResult? = withContext(Dispatchers.IO) {
-        // config_name / model_name 必须用绑定表的规范写法：上游大小写敏感
-        // （客户端写 MiniMax-M4，上游是 minimax-m4，直接发请求名会被拒）。
+    ): ChatResult = withContext(Dispatchers.IO) {
         val resolved = resolveBinding(account, body)
-        val configName = resolved.configName
-        val modelName = resolved.modelName
-        // agent_type 固定 solo_agent_remote：这是实测能出字的组合。
-        // 之前用 resolved.function，MiniMax-M4 这类模型会解析到别的分组，与验证过的不符。
-        val agentType = "solo_agent_remote"
-        val createBody = TraeRemoteSession.createBody(
-            uid = account.uid.ifEmpty { account.extra.optString("uid") },
-            configName = configName, modelName = modelName, agentType = agentType,
-            messages = body.optJSONArray("messages") ?: org.json.JSONArray(),
-            appVersion = REMOTE_APP_VERSION,
+        val uid = account.uid.ifEmpty { account.extra.optString("uid") }
+        val reqBody = TraeV5.body(
+            body.optJSONArray("messages") ?: org.json.JSONArray(),
+            resolved.configName, resolved.modelName,
         )
-        // 上游按账号限制并发会话（实测第 4 个就 429），拿不到名额直接失败让网关换号，
-        // 不排队——排队会拖住 worker，而换个账号立刻就能发。
-        val slot = TraeRemoteSession.tryAcquire(account.uid)
-            ?: return@withContext ChatResult.Failed(
-                code = -1, kind = ErrorKind.RateLimited,
-                message = "该账号并发会话已满（上游限制 ${TraeRemoteSession.MAX_SESSIONS_PER_ACCOUNT} 个）")
-
-        val createReq = Request.Builder()
-            .url(TraeRemoteSession.BASE + "/chat_sessions")
-            .headers(remoteHeaders(account).toHeaders())
-            .post(createBody.toString().toRequestBody("application/json".toMediaType()))
+        val req = Request.Builder()
+            .url(TraeV5.URL)
+            .headers(TraeV5.headers(uid, account.accessToken).toHeaders())
+            .post(reqBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        // 失败一律报出真实原因：原来全部 return null，调用方只能显示
-        // 「远程会话建立失败」这种笼统错误，定位不到是哪一步。
-        // 失败一律释放会话名额：协议没有关闭端点，名额只能靠这里还，
-        // 漏一处就会永久少一个名额。
-        fun fail(why: String, kind: ErrorKind = ErrorKind.Unknown, retryAfter: String? = null): ChatResult {
-            TraeRemoteSession.release(slot)
-            return ChatResult.Failed(code = -1, kind = kind, message = why, retryAfter = retryAfter)
-        }
-
-        // 建会话最多试 3 次：上游在同一个账号上一条请求还没收尾时会回
-        // 409 operation_in_progress + retry_after_seconds，等它说的时间再试就能过。
-        // 不重试的话这个错会被当成账号故障，11 个账号挨个撞一遍。
-        var createText = ""
-        var createJson: JSONObject? = null
-        for (attempt in 1..3) {
-            val resp = Http.chatClient.newCall(createReq).executeCancellable()
-            createText = resp.readTextCancellable()
-            val httpCode = resp.code
-            resp.close()
-            val body = runCatching { JSONObject(createText) }.getOrNull()
-            if (resp.isSuccessful && body != null && body.optInt("code", -1) == 0) {
-                createJson = body
-                break
-            }
-            if (httpCode == 401) {
-                // 凭据失效：标 AuthInvalid，网关会当场续期后再试
-                return@withContext fail(
-                    "建会话 HTTP 401: ${createText.take(200)}", ErrorKind.AuthInvalid)
-            }
-            // 409 operation_in_progress / 429 solo_agent_parallel_limit = 该账号的并发会话占满。
-            // 名额是被**历史残留会话**占着的（网关重启后内存清空，上游侧的会话还在），
-            // 只删自己新建的会话不够——实测账号上曾有 20 个残留。
-            // 所以列出该账号全部会话并删除，再重试。
-            if ((httpCode == 409 || httpCode == 429) && attempt < 3) {
-                val err = body?.optJSONObject("error")
-                val retryAfterSec = err?.optInt("retry_after_seconds", 0) ?: 0
-                purgeSessions(account)
-                if (retryAfterSec in 1..5) runCatching { Thread.sleep(retryAfterSec * 1000L) }
-                continue
-            }
+        try {
+            val resp = Http.chatClient.newCall(req).executeCancellable()
             if (!resp.isSuccessful) {
-                return@withContext fail("建会话 HTTP $httpCode: ${createText.take(200)}")
+                val text = resp.readTextCancellable()
+                resp.close()
+                return@withContext ChatResult.Failed(
+                    code = resp.code,
+                    kind = if (resp.code == 401) ErrorKind.AuthInvalid else classifyTrae(resp.code, text),
+                    message = "HTTP ${resp.code}: ${text.take(200)}",
+                    raw = text,
+                )
             }
-            val biz = body?.optInt("code", -1) ?: -1
-            return@withContext fail(
-                "建会话业务码 $biz: ${(body?.optString("message") ?: createText).take(200)}")
-        }
-        val json = createJson
-            ?: return@withContext fail("建会话连续失败: ${createText.take(200)}")
-        createJson = null
-        val data = json.optJSONObject("data")
-            ?: return@withContext fail("建会话响应缺少 data: ${createText.take(200)}")
-        val sessionId = data.optString("chat_session_id")
-        val messageId = data.optString("message_id")
-        if (sessionId.isEmpty() || messageId.isEmpty()) {
-            return@withContext fail("建会话未返回 session/message id: ${createText.take(200)}")
-        }
-
-        val eventsReq = Request.Builder()
-            .url(TraeRemoteSession.BASE + "/chat_sessions/" + sessionId +
-                "/events?reply_to_message_id=" + messageId)
-            .headers(remoteHeaders(account).toHeaders())
-            .get()
-            .build()
-        val eventsResp = Http.chatClient.newCall(eventsReq).executeCancellable()
-        if (!eventsResp.isSuccessful) {
-            val errText = eventsResp.readTextCancellable()
-            val code = eventsResp.code
-            eventsResp.close()
-            // 401 标 AuthInvalid，让网关当场续期后再试
-            return@withContext fail(
-                "事件流 HTTP $code: ${errText.take(200)}",
-                if (code == 401) ErrorKind.AuthInvalid else ErrorKind.Unknown)
-        }
-        val respBody = eventsResp.body
-            ?: run { eventsResp.close(); return@withContext fail("事件流响应体为空") }
-        val stream = respBody.byteStream()
-        // 流关闭时：结束上游会话 + 还本地名额。
-        // 上游按账号限制并发会话（实测 2 个），会话不结束就一直占着名额，
-        // 占满后该账号后续请求全部 409/429——所以关流时必须 DELETE 掉上游会话。
-        val held = slot
-        val sid = sessionId
-        val tok = account.accessToken
-        val uid = account.uid
-        ChatResult.Streaming(
-            stream = SoloSseToOpenAi(
-                remoteEventsToSolo(stream, configName), configName, stream,
-                onClose = {
-                    TraeRemoteSession.release(held)
-                    endRemoteSession(uid, sid, tok)
-                },
-            ),
-            contentType = "text/event-stream",
-            headers = emptyMap(),
-        )
-    }
-
-    /**
-     * 清掉该账号在上游的全部残留会话。
-     *
-     * 实测：账号上曾累积 20 个残留会话（网关重启后内存清空，上游侧的会话还在），
-     * 全部删除后立刻能建新会话。建会话遇 409/429 时调用。
-     */
-    private fun purgeSessions(account: Account) {
-        runCatching {
-            val listReq = Request.Builder()
-                .url(TraeRemoteSession.BASE + "/chat_sessions")
-                .headers(TraeRemoteSession.endHeaders(account.uid, account.accessToken).toHeaders())
-                .get()
-                .build()
-            val listResp = Http.client.newCall(listReq).execute()
-            val listJson = runCatching { JSONObject(listResp.body?.string().orEmpty()) }.getOrNull()
-            listResp.close()
-            val items = listJson?.optJSONObject("data")?.optJSONArray("items") ?: return@runCatching
-            for (i in 0 until items.length()) {
-                val sid = items.optJSONObject(i)?.optString("chat_session_id").orEmpty()
-                if (sid.isEmpty()) continue
-                val delReq = Request.Builder()
-                    .url(TraeRemoteSession.BASE + "/chat_sessions/" + sid)
-                    .headers(TraeRemoteSession.endHeaders(account.uid, account.accessToken).toHeaders())
-                    .delete()
-                    .build()
-                runCatching { Http.client.newCall(delReq).execute().use { } }
-            }
-            RLog.w("TRAE", "已清理该账号 ${items.length()} 个残留会话")
+            val respBody = resp.body
+                ?: run { resp.close(); return@withContext ChatResult.Failed(
+                    code = -1, kind = ErrorKind.Unknown, message = "上游返回空响应体") }
+            val stream = respBody.byteStream()
+            ChatResult.Streaming(
+                stream = SoloSseToOpenAi(
+                    v5EventsToSolo(stream), resolved.configName, stream,
+                ),
+                contentType = "text/event-stream",
+                headers = resp.headers.toMap(),
+            )
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            RLog.e("TRAE", "v5 请求失败", e)
+            ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
         }
     }
 
-    /**
-     * 结束上游会话：DELETE /chat_sessions/{sid}。
-     *
-     * close() 是同步的，不能在里面跑网络调用，用独立守护线程，不阻塞调用方
-     * （与 refreshModelsInBackground 同一做法）。失败不影响主流程——
-     * 残留会话会自然超时。
-     */
-    private fun endRemoteSession(uid: String, sessionId: String, token: String) {
-        if (sessionId.isEmpty()) return
-        Thread({
-            runCatching {
-                val req = Request.Builder()
-                    .url(TraeRemoteSession.BASE + "/chat_sessions/" + sessionId)
-                    .headers(TraeRemoteSession.endHeaders(uid, token).toHeaders())
-                    .delete()
-                    .build()
-                Http.client.newCall(req).execute().use { }
-            }
-        }, "trae-end-session").apply { isDaemon = true; start() }
-    }
-
-    /**
-     * 远程事件流 → SOLO 事件迭代器。
-     *
-     * 逐帧转换、不整段缓存；转换结果直接喂给既有的 [SoloSseToOpenAi]，
-     * OpenAI 转换层不用动（两套转换逻辑不分叉）。
-     */
-    private fun remoteEventsToSolo(
-        stream: InputStream, model: String,
-    ): Iterator<SseParser.Event> {
-        val translator = TraeRemoteSession.Translator(model)
+    /** v5 事件流 → SOLO 事件迭代器，逐帧转换、不整段缓存。 */
+    private fun v5EventsToSolo(stream: InputStream): Iterator<SseParser.Event> {
         val upstream = SseParser().parse(stream).iterator()
         return object : Iterator<SseParser.Event> {
             private var pending: SseParser.Event? = null
             private fun advance() {
                 while (pending == null && upstream.hasNext()) {
                     val ev = upstream.next()
-                    val frame = translator.transform(ev.type, ev.data) ?: continue
-                    // 把 SOLO 帧解析回事件，保持与既有转换层的接口一致
+                    val frame = TraeV5.Translator.transform(ev.type, ev.data) ?: continue
                     val parsed = SseParser().parse(frame.byteInputStream(Charsets.UTF_8)).iterator()
                     if (parsed.hasNext()) pending = parsed.next()
                 }
@@ -769,22 +616,35 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
+    /**
+     * 远程会话对话：建会话 → 读事件流 → 转成 SOLO 帧交由既有 OpenAI 转换层。
+     *
+     * 任何一步失败都返回 null，由调用方回退旧路径。
+     */
+
+    /**
+     * 清掉该账号在上游的全部残留会话。
+     *
+     * 实测：账号上曾累积 20 个残留会话（网关重启后内存清空，上游侧的会话还在），
+     * 全部删除后立刻能建新会话。建会话遇 409/429 时调用。
+     */
+
+    /**
+     * 结束上游会话：DELETE /chat_sessions/{sid}。
+     *
+     * close() 是同步的，不能在里面跑网络调用，用独立守护线程，不阻塞调用方
+     * （与 refreshModelsInBackground 同一做法）。失败不影响主流程——
+     * 残留会话会自然超时。
+     */
+
+    /**
+     * 远程事件流 → SOLO 事件迭代器。
+     *
+     * 逐帧转换、不整段缓存；转换结果直接喂给既有的 [SoloSseToOpenAi]，
+     * OpenAI 转换层不用动（两套转换逻辑不分叉）。
+     */
+
     /** 远程会话的身份头（抓包 3.4.38 口径，与旧 llm_raw_chat 的头不同）。 */
-    private fun remoteHeaders(account: Account): Map<String, String> = buildMap {
-        put("Authorization", "Cloud-IDE-JWT ${account.accessToken}")
-        put("X-Ide-Token", account.accessToken)
-        put("Content-Type", "application/json")
-        put("Accept", "text/event-stream")
-        put("X-User-Region", "CN")
-        put("X-Device-Id", chatDeviceId(account))
-        put("X-Machine-Id", chatMachineId(account))
-        put("X-App-Version", REMOTE_APP_VERSION)
-        put("X-Ide-Version", REMOTE_APP_VERSION)
-        put("X-Ide-Version-Code", REMOTE_VERSION_CODE)
-        put("Package-Type", "stable_cn")
-        put("X-Request-Id", "req_" + uuidV4())
-        put("User-Agent", "TraeClient/TTNet")
-    }
 
     /**
      * 错误分类：TRAE 业务码优先，其余走通用。
