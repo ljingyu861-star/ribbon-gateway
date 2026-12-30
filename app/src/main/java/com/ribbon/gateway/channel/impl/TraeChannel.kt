@@ -583,23 +583,46 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .build()
         // 失败一律报出真实原因：原来全部 return null，调用方只能显示
         // 「远程会话建立失败」这种笼统错误，定位不到是哪一步。
-        fun fail(why: String): ChatResult =
-            ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = why)
+        fun fail(why: String, kind: ErrorKind = ErrorKind.Unknown, retryAfter: String? = null): ChatResult =
+            ChatResult.Failed(code = -1, kind = kind, message = why, retryAfter = retryAfter)
 
-        val createResp = Http.chatClient.newCall(createReq).executeCancellable()
-        val createText = createResp.readTextCancellable()
-        createResp.close()
-        if (!createResp.isSuccessful) {
-            return@withContext fail("建会话 HTTP ${createResp.code}: ${createText.take(200)}")
-        }
-        val createJson = runCatching { JSONObject(createText) }.getOrNull()
-            ?: return@withContext fail("建会话响应非 JSON: ${createText.take(200)}")
-        val biz = createJson.optInt("code", -1)
-        if (biz != 0) {
+        // 建会话最多试 3 次：上游在同一个账号上一条请求还没收尾时会回
+        // 409 operation_in_progress + retry_after_seconds，等它说的时间再试就能过。
+        // 不重试的话这个错会被当成账号故障，11 个账号挨个撞一遍。
+        var createText = ""
+        var createJson: JSONObject? = null
+        for (attempt in 1..3) {
+            val resp = Http.chatClient.newCall(createReq).executeCancellable()
+            createText = resp.readTextCancellable()
+            val httpCode = resp.code
+            resp.close()
+            val body = runCatching { JSONObject(createText) }.getOrNull()
+            if (resp.isSuccessful && body != null && body.optInt("code", -1) == 0) {
+                createJson = body
+                break
+            }
+            if (httpCode == 401) {
+                // 凭据失效：标 AuthInvalid，网关会当场续期后再试
+                return@withContext fail(
+                    "建会话 HTTP 401: ${createText.take(200)}", ErrorKind.AuthInvalid)
+            }
+            val err = body?.optJSONObject("error")
+            val retryAfterSec = err?.optInt("retry_after_seconds", 0) ?: 0
+            if (httpCode == 409 && retryAfterSec in 1..5 && attempt < 3) {
+                runCatching { Thread.sleep(retryAfterSec * 1000L) }
+                continue
+            }
+            if (!resp.isSuccessful) {
+                return@withContext fail("建会话 HTTP $httpCode: ${createText.take(200)}")
+            }
+            val biz = body?.optInt("code", -1) ?: -1
             return@withContext fail(
-                "建会话业务码 $biz: ${createJson.optString("message").take(200)}")
+                "建会话业务码 $biz: ${(body?.optString("message") ?: createText).take(200)}")
         }
-        val data = createJson.optJSONObject("data")
+        val json = createJson
+            ?: return@withContext fail("建会话连续失败: ${createText.take(200)}")
+        createJson = null
+        val data = json.optJSONObject("data")
             ?: return@withContext fail("建会话响应缺少 data: ${createText.take(200)}")
         val sessionId = data.optString("chat_session_id")
         val messageId = data.optString("message_id")
@@ -616,8 +639,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val eventsResp = Http.chatClient.newCall(eventsReq).executeCancellable()
         if (!eventsResp.isSuccessful) {
             val errText = eventsResp.readTextCancellable()
+            val code = eventsResp.code
             eventsResp.close()
-            return@withContext fail("事件流 HTTP ${eventsResp.code}: ${errText.take(200)}")
+            // 401 标 AuthInvalid，让网关当场续期后再试
+            return@withContext fail(
+                "事件流 HTTP $code: ${errText.take(200)}",
+                if (code == 401) ErrorKind.AuthInvalid else ErrorKind.Unknown)
         }
         val respBody = eventsResp.body
             ?: run { eventsResp.close(); return@withContext fail("事件流响应体为空") }
