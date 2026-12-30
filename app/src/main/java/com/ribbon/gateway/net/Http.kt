@@ -31,6 +31,11 @@ object Http {
     /** 流式对话专用：读超时不限，长思考（数分钟静默推理）不被掐断。 */
     val chatClient: OkHttpClient = client.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        // 固定 HTTP/1.1：与 TRAE 官方客户端一致，避开 h2 协商。
+        // 注：上游是否拒绝 h2 未能证实——本机测试环境不支持 h2 出站
+        // （对照组 www.baidu.com 同样回 ERR_HTTP2_ERROR），所以这一条是保守取值，
+        // 不是已验证的修复。
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
         .build()
 }
 
