@@ -350,28 +350,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     /** 一次对话请求的模型绑定：config_name + 实际使用的分组 + 该分组下的真模型名。 */
     private typealias Binding = TraeModelBinding.Binding
 
-    private fun transformBody(body: JSONObject, binding: Binding): JSONObject {
-        val out = JSONObject()
-        out.put("config_name", binding.configName)
-        out.put("model_name", binding.modelName)
-        val sid = uuidV4()
-        out.put("conversation_id", sid)
-        out.put("session_id", sid)
-        out.put("stream", true)
-        out.put("config_source", 1)
-        out.put("messages", buildTraeMessages(body.optJSONArray("messages")))
-        buildTraeTools(body.optJSONArray("tools"))?.let { out.put("tools", it) }
-        applyTraeToolChoice(out, body)
-        for (k in listOf("temperature", "stop", "reasoning_effort")) {
-            if (body.has(k)) out.put(k, body.opt(k))
-        }
-        // max_completion_tokens 是 max_tokens 的新名字：两个都认，max_tokens 优先。
-        // 只认 max_tokens 会把客户端显式设的上限静默丢掉（上游按自己的默认值回）。
-        val maxT = if (body.has("max_tokens")) body.optInt("max_tokens")
-            else body.optInt("max_completion_tokens")
-        if (maxT > 0) out.put("max_tokens", maxT)
-        return out
-    }
 
     /**
      * 解析这次请求该用哪个分组、哪个真模型名。
@@ -568,13 +546,12 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     override suspend fun chat(account: Account, body: JSONObject): ChatResult {
         val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
         // 上游已把对话从 llm_raw_chat 换成「远程会话」（POST /chat_sessions → GET /events）。
-        // 旧端点对**所有账号**一律回 code=4011，改请求格式无解（已实测 10 个维度）。
-        // 远程会话实测可出字：先建会话拿 chat_session_id / message_id，再读事件流。
-        // 失败时回退旧路径，保持既有行为不变。
-        runCatching { chatViaRemoteSession(account, body, model0) }
-            .getOrNull()?.let { return it }
-        RLog.w("TRAE", "远程会话不可用，回退 llm_raw_chat")
-        return chatViaRawChat(account, body, model0)
+        // 旧端点对**所有账号**一律回 code=4011（已实测 10 个维度），所以不走回退——
+        // 回退过去只是换个错误码，掩盖真实失败。
+        return chatViaRemoteSession(account, body, model0)
+            ?: ChatResult.Failed(
+                code = -1, kind = ErrorKind.Unknown,
+                message = "远程会话建立失败（上游协议已变更）")
     }
 
     /**
@@ -684,57 +661,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         put("User-Agent", "TraeClient/TTNet")
     }
 
-    private suspend fun chatViaRawChat(
-        account: Account, body: JSONObject, model0: String,
-    ): ChatResult {
-        val url = "$BASE$EP_CHAT"
-        // 缓存冷启动时**不阻塞首帧**：模型列表端点实测返回 3.4MB，放在对话热路径上
-        // 会拖慢每一次请求。改成后台补拉，resolveBinding 最多等它 6 秒（只影响第一个账号的第一次请求，之后有全局表兜底）。
-        if (body.optString("function").isEmpty() &&
-            binding.primary(account.uid, model0) == null) {
-            refreshModelsInBackground(account)
-        }
-        val binding = resolveBinding(account, body)
-        val soloBody = transformBody(body, binding)
-        val raw = soloBody.toString().toByteArray(Charsets.UTF_8)
-        val req = Request.Builder()
-            .url(url)
-            .headers(soloHeaders(account, function = binding.function).toHeaders())
-            .post(raw.toRequestBody("application/json".toMediaType()))
-            .build()
-
-        return withContext(Dispatchers.IO) {
-            try {
-                val resp = Http.chatClient.newCall(req).executeCancellable()
-                if (!resp.isSuccessful) {
-                    val text = resp.readTextCancellable()
-                    return@withContext ChatResult.Failed(
-                        code = resp.code,
-                        kind = classifyTrae(resp.code, text),
-                        message = "HTTP ${resp.code}: ${text.take(200)}",
-                        raw = text,
-                    )
-                }
-                val respBody = resp.body
-                if (respBody == null) {
-                    resp.close()
-                    return@withContext ChatResult.Failed(
-                        code = resp.code, kind = ErrorKind.Unknown, message = "上游返回空响应体")
-                }
-                // TRAE 返回私有 SSE，需要转成 OpenAI 格式再交出
-                val openAiStream = convertSoloToOpenAi(respBody.byteStream(), soloBody.optString("config_name"))
-                ChatResult.Streaming(
-                    stream = openAiStream,
-                    contentType = "text/event-stream",
-                    headers = resp.headers.toMap(),
-                )
-            } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                RLog.e("TRAE", "请求失败", e)
-                ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
-            }
-        }
-    }
-
     /**
      * 错误分类：TRAE 业务码优先，其余走通用。
      *
@@ -754,151 +680,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      * - event:done data:{"finish_reason":"stop"}
      * - event:error data:{"code":4008,"message":"..."}
      */
-    private fun convertSoloToOpenAi(stream: InputStream, model: String): InputStream =
-        SoloSseToOpenAi(SseParser().parse(stream).iterator(), model, stream)
-
-    /** SOLO SSE → OpenAI chunk 流，逐帧转换，不整段缓存。 */
-    private class SoloSseToOpenAi(
-        private val events: Iterator<SseParser.Event>,
-        private val model: String,
-        private val source: InputStream,
-    ) : InputStream() {
-
-        private val id = "chatcmpl-trae-" + TimeSource.millis()
-        private val created = TimeSource.millis() / 1000
-        private var buf = ByteArray(0)
-        private var pos = 0
-        private var terminated = false
-        private var completedNormally = false
-        private var finished = false
-
-        override fun read(): Int {
-            val one = ByteArray(1)
-            return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            if (len == 0) return 0
-            while (pos >= buf.size) {
-                val next = nextFrame() ?: return -1
-                buf = next
-                pos = 0
-            }
-            val n = minOf(len, buf.size - pos)
-            System.arraycopy(buf, pos, b, off, n)
-            pos += n
-            return n
-        }
-
-        override fun close() {
-            source.close()
-        }
-
-        private fun nextFrame(): ByteArray? {
-            while (!terminated && events.hasNext()) {
-                val event = events.next()
-                if (event.isDone) {
-                    terminated = true
-                    completedNormally = true
-                    finished = true
-                    return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
-                }
-                val text = transform(event) ?: continue
-                return text.toByteArray(Charsets.UTF_8)
-            }
-            if (completedNormally && !finished) {
-                finished = true
-                return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
-            }
-            return null
-        }
-
-        private fun chunk(delta: JSONObject, finish: String?): String {
-            val o = JSONObject()
-                .put("id", id)
-                .put("object", "chat.completion.chunk")
-                .put("created", created)
-                .put("model", model)
-                .put("choices", JSONArray().put(JSONObject()
-                    .put("index", 0)
-                    .put("delta", delta)
-                    .put("finish_reason", finish ?: JSONObject.NULL)))
-            return "data: $o\n\n"
-        }
-
-        private fun transform(e: SseParser.Event): String? = when (e.type) {
-            "output" -> {
-                val data = runCatching { JSONObject(e.data) }.getOrNull() ?: return null
-                val delta = JSONObject()
-                if (!data.isNull("response")) {
-                    data.optString("response").takeIf { it.isNotEmpty() && it != "null" }
-                        ?.let { delta.put("content", it) }
-                }
-                if (!data.isNull("reasoning_content")) {
-                    data.optString("reasoning_content").takeIf { it.isNotEmpty() && it != "null" }
-                        ?.let { delta.put("reasoning_content", it) }
-                }
-                data.optJSONArray("tool_calls")?.let { arr ->
-                    val outArr = JSONArray()
-                    for (i in 0 until arr.length()) {
-                        val c = arr.optJSONObject(i) ?: continue
-                        val n = JSONObject(c.toString())
-                        c.optJSONObject("function_call")?.let { fc ->
-                            n.remove("function_call")
-                            n.put("function", fc)
-                        }
-                        outArr.put(n)
-                    }
-                    if (outArr.length() > 0) delta.put("tool_calls", outArr)
-                }
-                if (delta.length() > 0) chunk(delta, null) else null
-            }
-            "token_usage" -> {
-                val data = runCatching { JSONObject(e.data) }.getOrNull() ?: return null
-                val usage = JSONObject(data.toString())
-                if (!usage.has("total_tokens") &&
-                    usage.has("prompt_tokens") && usage.has("completion_tokens")) {
-                    usage.put("total_tokens",
-                        usage.optInt("prompt_tokens") + usage.optInt("completion_tokens"))
-                }
-                val o = JSONObject()
-                    .put("id", id).put("object", "chat.completion.chunk")
-                    .put("created", created).put("model", model)
-                    .put("choices", JSONArray())
-                    .put("usage", usage)
-                "data: $o\n\n"
-            }
-            "done" -> {
-                terminated = true
-                completedNormally = true
-                val data = runCatching { JSONObject(e.data) }.getOrNull()
-                val reason = data?.optString("finish_reason", "stop") ?: "stop"
-                chunk(JSONObject(), reason.ifEmpty { "stop" })
-            }
-            "error" -> {
-                terminated = true
-                val data = runCatching { JSONObject(e.data) }.getOrNull()
-                val bizCode = data?.optInt("code", -1) ?: -1
-                val msg = data?.optString("message")?.ifEmpty { data.optString("msg") }
-                    ?.ifEmpty { "trae error" } ?: "trae error"
-                val errorType = when (bizCode) {
-                    4008 -> "insufficient_quota"
-                    4023 -> "model_not_found"
-                    1001 -> "invalid_api_key"
-                    // 4011 文案写限流，实为请求校验不通过（对话身份格式不对时也回它），
-                    // 报 concurrency 会误导排查方向
-                    4011 -> "request_validation_failed"
-                    else -> "upstream_error"
-                }
-                val err = JSONObject().put("error", JSONObject()
-                    .put("message", TraeErrorKind.errorText(bizCode, msg))
-                    .put("type", if (bizCode == 1005) "model_not_found" else errorType)
-                    .put("code", bizCode))
-                "data: $err\n\n"
-            }
-            else -> null
-        }
-    }
 
     /**
      * 续期：POST api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken
