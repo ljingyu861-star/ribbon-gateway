@@ -52,25 +52,30 @@ class BatchThrottleTest {
     }
 
     @Test
-    fun `setLanes 后同渠道按路数并发`() = runBlocking {
+    fun `setLanes 后同渠道按路数并发且多余请求不报闸门占用`() = runBlocking {
         val provider = "unit-test-lanes"
         BatchThrottle.setLanes(4)
         val inFlight = AtomicInteger(0)
         val maxInFlight = AtomicInteger(0)
+        var busy = 0
+        // 8 个请求、4 路：多出的 4 个要排队等到路，不能抛 GateBusy
         coroutineScope {
             (1..8).map {
                 async(Dispatchers.Default) {
-                    BatchThrottle.run(provider) {
-                        val now = inFlight.incrementAndGet()
-                        maxInFlight.updateAndGet { prev -> maxOf(prev, now) }
-                        delay(60)
-                        inFlight.decrementAndGet()
-                    }
+                    try {
+                        BatchThrottle.run(provider) {
+                            val now = inFlight.incrementAndGet()
+                            maxInFlight.updateAndGet { prev -> maxOf(prev, now) }
+                            delay(60)
+                            inFlight.decrementAndGet()
+                        }
+                    } catch (e: BatchThrottle.GateBusy) { busy++ }
                 }
             }.awaitAll()
         }
         BatchThrottle.setLanes(1)
         assertTrue("4 路应能同时在跑，实测 ${maxInFlight.get()}", maxInFlight.get() in 2..4)
+        assertEquals("排队的请求应等到路而不是被拒", 0, busy)
     }
 
     @Test

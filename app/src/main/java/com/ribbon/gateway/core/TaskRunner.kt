@@ -62,7 +62,8 @@ object TaskRunner {
     private val runs = LinkedHashMap<String, Run>()
     private val activeTypes = HashMap<String, String>()
     private val listeners = HashMap<String, MutableSet<(TaskProgress) -> Unit>>()
-    private val crossChannelPermits = Semaphore(4)
+    // 与 CONCURRENCY_PER_PROVIDER 对齐：许可比并发少时，多出的协程只是空等
+    private val crossChannelPermits = Semaphore(CONCURRENCY_PER_PROVIDER)
 
     /** 单账号动作的硬超时：到点放弃等待，批次继续跑下一个号。 */
     const val ACCOUNT_TIMEOUT_MS = 60_000L
@@ -76,7 +77,7 @@ object TaskRunner {
      *
      * 调大前注意上游风控：间隔保护仍在，每一路各自按 gapMs 排队。
      */
-    const val CONCURRENCY_PER_PROVIDER = 8
+    const val CONCURRENCY_PER_PROVIDER = 4
 
     /**
      * 单账号动作跑在独立作用域里：批次超时或被取消时，
