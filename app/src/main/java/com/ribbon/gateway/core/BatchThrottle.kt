@@ -40,16 +40,14 @@ object BatchThrottle {
     /** 该渠道当前的最小请求间隔（毫秒）。 */
     fun gapMs(provider: String): Long = StrategyPrefs.batchGapMs(provider)
 
-    /** 取一路空闲闸门及其编号；全被占就返回 null，由调用方让出后重试。 */
-    private fun gateOf(provider: String): Pair<Mutex, Int>? {
+    /** 轮转取号：每来一个请求领一个路号，满了就排队等号（不抢锁，避免竞态）。 */
+    private val laneCursor = HashMap<String, Int>()
+
+    private fun gateOf(provider: String): Pair<Mutex, Int> = synchronized(lock) {
         val n = lanes
-        synchronized(lock) {
-            for (i in 0 until n) {
-                val g = gates.getOrPut("$provider#$i") { Mutex() }
-                if (!g.isLocked) return g to i
-            }
-        }
-        return null
+        val idx = laneCursor.getOrPut(provider) { 0 } % n
+        laneCursor[provider] = idx + 1
+        gates.getOrPut("$provider#$idx") { Mutex() } to idx
     }
 
     // 间隔按「路」各算各的：8 路共用一个 lastDone 会互相挤，
@@ -69,15 +67,8 @@ object BatchThrottle {
     class GateBusy(provider: String) : IllegalStateException("渠道 $provider 的批量闸门被占用")
 
     suspend fun <T> run(provider: String, block: suspend () -> T): T {
-        // 取一路闸门：并发时所有路都被占就先让出，等下一轮再取。
-        var slot = gateOf(provider)
-        if (slot == null) {
-            kotlinx.coroutines.yield()
-            slot = gateOf(provider)
-        }
-        if (slot == null) throw GateBusy(provider)
-        val gate = slot.first
-        val lane = slot.second
+        // 轮转领一路闸门：领到就排队等它，满了自然排队，不会有抢锁竞态。
+        val (gate, lane) = gateOf(provider)
         // 上一个账号超时后，它的孤儿请求可能还卡在阻塞 IO 里占着闸门（协程取消对
         // 阻塞 execute 无效）。这里不无限等：超过上限就抛 GateBusy，让调用方把
         // 这个号标成「稍后重排」而不是再白等一个单号超时。
