@@ -13,10 +13,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -61,7 +62,6 @@ object TaskRunner {
     private val runs = LinkedHashMap<String, Run>()
     private val activeTypes = HashMap<String, String>()
     private val listeners = HashMap<String, MutableSet<(TaskProgress) -> Unit>>()
-    private val providerLocks = HashMap<String, Mutex>()
     private val crossChannelPermits = Semaphore(4)
 
     /** 单账号动作的硬超时：到点放弃等待，批次继续跑下一个号。 */
@@ -442,10 +442,6 @@ object TaskRunner {
             active = run.active,
             perAccount = states,
         )
-    }
-
-    private fun providerMutex(provider: String): Mutex = synchronized(lock) {
-        providerLocks.getOrPut(provider) { Mutex() }
     }
 
     private fun typeKey(provider: String, kind: String): String = "$provider/$kind"
