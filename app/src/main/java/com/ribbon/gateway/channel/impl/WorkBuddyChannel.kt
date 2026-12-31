@@ -669,12 +669,18 @@ open class WorkBuddyBase(
                 val active = !isExpiredStatus &&
                     !(expiredAt > 0 && TimeSource.millis() >= expiredAt) &&
                     !(deductionEnd > 0 && TimeSource.millis() >= deductionEnd)
-                // 周期口径优先，回退总量口径。实测有效包 CycleCapacityRemain=0 而
-                // CapacityRemain=500（周期内已用满但总量未耗），只读 Cycle 会算出 0，
-                // 界面误报「额度用尽」。
+                // 剩余量按「周期口径优先，缺失时才回退总量口径」。
+                //
+                // 旧写法 `cycleRemain > 0 ? cycleRemain : capRemain` 把「周期已用满」和
+                // 「没有周期字段」混在一起：赠送包用完时 CycleCapacityRemain=0、
+                // CapacityRemain=500，旧写法回退到 500 把用光的包算进可用积分，
+                // 账号显示 509 实际只剩 9。
+                //
+                // 现在只在该包**没有**周期字段时才回退；字段存在（哪怕是 0）就以它为准。
+                val hasCycle = item.has("CycleCapacityRemain")
                 val cycleRemain = preciseNum(item, "CycleCapacityRemain")
                 val capRemain = preciseNum(item, "CapacityRemain")
-                val remaining = if (cycleRemain > 0) cycleRemain else capRemain
+                val remaining = if (hasCycle) cycleRemain else capRemain
                 sawRemaining = sawRemaining ||
                     item.has("CycleCapacityRemain") || item.has("CapacityRemain")
                 val cycleSize = preciseNum(item, "CycleCapacitySize")
