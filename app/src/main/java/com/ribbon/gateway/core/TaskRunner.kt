@@ -68,6 +68,17 @@ object TaskRunner {
     const val ACCOUNT_TIMEOUT_MS = 60_000L
 
     /**
+     * 单渠道批量任务的并发路数（对所有渠道生效）。
+     *
+     * 原先同渠道完全串行：单号请求约 373ms + 间隔 300ms，
+     * 号多的渠道（如 TRAE 175 个）一次刷新要 2 分钟，慢账号每个再等满
+     * 60 秒单号超时。现在约 1/CONCURRENCY_PER_PROVIDER 的时间。
+     *
+     * 调大前注意上游风控：间隔保护仍在，每一路各自按 gapMs 排队。
+     */
+    const val CONCURRENCY_PER_PROVIDER = 8
+
+    /**
      * 单账号动作跑在独立作用域里：批次超时或被取消时，
      * 卡在网络里的孤儿请求自行收口（OkHttp 自带超时），不占住批次。
      */
@@ -266,44 +277,25 @@ object TaskRunner {
 
     private suspend fun execute(run: Run) {
         try {
-            for (account in run.accounts) {
-                if (run.cancelled) break
-                transition(run, account.uid, TaskStatus.running, "执行中")
-                val result = try {
-                    crossChannelPermits.withPermit {
-                        providerMutex(run.provider).withLock {
-                            if (run.cancelled) {
-                                TaskStatus.cancelled to "已取消"
-                            } else {
-                                val awaited = awaitAction(run, account)
-                                if (awaited == null) {
-                                    // 超时：不阻塞整批，记失败后继续下一个号
-                                    TaskStatus.failed to
-                                        "单号超时（" + (ACCOUNT_TIMEOUT_MS / 1000) + " 秒），已跳过"
-                                } else {
-                                    val outcome = awaited.getOrElse { throw it }
-                                    outcomeOf(outcome)
-                                }
-                            }
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    TaskStatus.cancelled to "已取消"
-                } catch (e: com.ribbon.gateway.channel.RefreshFailure.TokenExpired) {
-                    TaskStatus.invalid to realMessage(e, "凭据已失效，请重新登录")
-                } catch (e: IOException) {
-                    TaskStatus.failed to realMessage(e, "网络错误")
-                } catch (e: BatchThrottle.GateBusy) {
-                    // 上一个号的孤儿请求还占着闸门：这个号没发请求，不是它的失败
-                    TaskStatus.failed to "渠道闸门被上一个请求占用，本轮跳过"
-                } catch (e: Throwable) {
-                    RLog.e("TaskRunner", "${run.provider}/${run.kind} 账号任务失败", e)
-                    TaskStatus.failed to realMessage(e, e.javaClass.simpleName)
+            // 分块并发：每块 CONCURRENCY_PER_PROVIDER 个号同时跑，块内 awaitAll。
+            // 对所有渠道生效。
+            //
+            // 原先同渠道完全串行（providerMutex）：单号请求 373ms + 间隔 300ms，
+            // 号多的渠道一次刷新要 2 分钟，慢账号每个还要等满 60 秒单号超时。
+            //
+            // 间隔保护没有丢：每一路仍各自过 BatchThrottle 的闸门，
+            // 同一路内按 gapMs 排队；跨渠道总并发仍受 crossChannelPermits 限制。
+            BatchThrottle.setLanes(CONCURRENCY_PER_PROVIDER)
+            coroutineScope {
+                for (chunk in run.accounts.chunked(CONCURRENCY_PER_PROVIDER)) {
+                    if (run.cancelled) break
+                    chunk.map { account ->
+                        async(Dispatchers.IO) { runOne(run, account) }
+                    }.awaitAll()
                 }
-                transition(run, account.uid, result.first, result.second)
-                if (run.cancelled) break
             }
         } finally {
+            BatchThrottle.setLanes(1)
             synchronized(lock) {
                 run.active = false
                 val left = run.states.values.filter { !it.status.terminal }.map {
@@ -323,9 +315,44 @@ object TaskRunner {
         }
     }
 
+    /** 单账号一轮：状态置执行中 → 跑动作 → 回写结果。可并发调用。 */
+    private suspend fun runOne(run: Run, account: Account) {
+        transition(run, account.uid, TaskStatus.running, "执行中")
+        val result = try {
+            crossChannelPermits.withPermit {
+                if (run.cancelled) {
+                    TaskStatus.cancelled to "已取消"
+                } else {
+                    val awaited = awaitAction(run, account)
+                    if (awaited == null) {
+                        // 超时：不阻塞整批，记失败后继续下一个号
+                        TaskStatus.failed to
+                            "单号超时（" + (ACCOUNT_TIMEOUT_MS / 1000) + " 秒），已跳过"
+                    } else {
+                        val outcome = awaited.getOrElse { throw it }
+                        outcomeOf(outcome)
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            TaskStatus.cancelled to "已取消"
+        } catch (e: com.ribbon.gateway.channel.RefreshFailure.TokenExpired) {
+            TaskStatus.invalid to realMessage(e, "凭据已失效，请重新登录")
+        } catch (e: IOException) {
+            TaskStatus.failed to realMessage(e, "网络错误")
+        } catch (e: BatchThrottle.GateBusy) {
+            // 上一个号的孤儿请求还占着闸门：这个号没发请求，不是它的失败
+            TaskStatus.failed to "渠道闸门被上一个请求占用，本轮跳过"
+        } catch (e: Throwable) {
+            RLog.e("TaskRunner", "${run.provider}/${run.kind} 账号任务失败", e)
+            TaskStatus.failed to realMessage(e, e.javaClass.simpleName)
+        }
+        transition(run, account.uid, result.first, result.second)
+    }
+
     /**
-     * 执行单账号动作：先过共用节流器（同渠道串行 + 最小间隔），再套单号硬超时。
-     * 返回 null = 超时；动作异常原样带回给 [execute] 的分类逻辑。
+     * 执行单账号动作：先过共用节流器（最小间隔），再套单号硬超时。
+     * 返回 null = 超时；动作异常原样带回给 [runOne] 的分类逻辑。
      */
     private suspend fun awaitAction(run: Run, account: Account): Result<TaskOutcome>? {
         val deferred = CompletableDeferred<Result<TaskOutcome>>()

@@ -24,17 +24,41 @@ object BatchThrottle {
     private val gates = HashMap<String, Mutex>()
     private val lastDoneAt = HashMap<String, Long>()
 
+    /**
+     * 每渠道的闸门路数（并发度）。1 = 串行。
+     *
+     * 批量任务改为并发后，一把闸门锁会让 8 路互相阻塞、等于没并发；
+     * 按路数建多把闸门，每一路各自排队，间隔保护仍然生效。
+     * 调用方通过 [setLanes] 在批次开始前设定，跑完归 1。
+     */
+    @Volatile
+    private var lanes: Int = 1
+
+    /** 设定该批次的并发路数（>=1）。 */
+    fun setLanes(n: Int) { lanes = n.coerceAtLeast(1) }
+
     /** 该渠道当前的最小请求间隔（毫秒）。 */
     fun gapMs(provider: String): Long = StrategyPrefs.batchGapMs(provider)
 
-    private fun gate(provider: String): Mutex =
-        synchronized(lock) { gates.getOrPut(provider) { Mutex() } }
+    /** 取一路空闲闸门及其编号；全被占就返回 null，由调用方让出后重试。 */
+    private fun gateOf(provider: String): Pair<Mutex, Int>? {
+        val n = lanes
+        synchronized(lock) {
+            for (i in 0 until n) {
+                val g = gates.getOrPut("$provider#$i") { Mutex() }
+                if (!g.isLocked) return g to i
+            }
+        }
+        return null
+    }
 
-    private fun lastDone(provider: String): Long =
-        synchronized(lock) { lastDoneAt[provider] ?: 0L }
+    // 间隔按「路」各算各的：8 路共用一个 lastDone 会互相挤，
+    // 实际退化成串行等待，等于没有并发。
+    private fun lastDone(provider: String, lane: Int): Long =
+        synchronized(lock) { lastDoneAt["$provider#$lane"] ?: 0L }
 
-    private fun markDone(provider: String) {
-        synchronized(lock) { lastDoneAt[provider] = TimeSource.millis() }
+    private fun markDone(provider: String, lane: Int) {
+        synchronized(lock) { lastDoneAt["$provider#$lane"] = TimeSource.millis() }
     }
 
     /**
@@ -45,7 +69,15 @@ object BatchThrottle {
     class GateBusy(provider: String) : IllegalStateException("渠道 $provider 的批量闸门被占用")
 
     suspend fun <T> run(provider: String, block: suspend () -> T): T {
-        val gate = gate(provider)
+        // 取一路闸门：并发时所有路都被占就先让出，等下一轮再取。
+        var slot = gateOf(provider)
+        if (slot == null) {
+            kotlinx.coroutines.yield()
+            slot = gateOf(provider)
+        }
+        if (slot == null) throw GateBusy(provider)
+        val gate = slot.first
+        val lane = slot.second
         // 上一个账号超时后，它的孤儿请求可能还卡在阻塞 IO 里占着闸门（协程取消对
         // 阻塞 execute 无效）。这里不无限等：超过上限就抛 GateBusy，让调用方把
         // 这个号标成「稍后重排」而不是再白等一个单号超时。
@@ -55,12 +87,12 @@ object BatchThrottle {
         try {
             val gap = gapMs(provider)
             if (gap > 0L) {
-                val wait = lastDone(provider) + gap - TimeSource.millis()
+                val wait = lastDone(provider, lane) + gap - TimeSource.millis()
                 if (wait > 0L) delay(wait)
             }
             return block()
         } finally {
-            markDone(provider)
+            markDone(provider, lane)
             gate.unlock()
         }
     }
