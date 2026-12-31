@@ -31,8 +31,9 @@ class BatchThrottleTest {
     }
 
     @Test
-    fun `同渠道并发为 1`() = runBlocking {
+    fun `默认路数为 1 时同渠道串行`() = runBlocking {
         val provider = "unit-test-serial"
+        BatchThrottle.setLanes(1)
         val inFlight = AtomicInteger(0)
         val maxInFlight = AtomicInteger(0)
         coroutineScope {
@@ -47,7 +48,29 @@ class BatchThrottleTest {
                 }
             }.awaitAll()
         }
-        assertEquals("同渠道必须串行", 1, maxInFlight.get())
+        assertEquals("默认必须串行", 1, maxInFlight.get())
+    }
+
+    @Test
+    fun `setLanes 后同渠道按路数并发`() = runBlocking {
+        val provider = "unit-test-lanes"
+        BatchThrottle.setLanes(4)
+        val inFlight = AtomicInteger(0)
+        val maxInFlight = AtomicInteger(0)
+        coroutineScope {
+            (1..8).map {
+                async(Dispatchers.Default) {
+                    BatchThrottle.run(provider) {
+                        val now = inFlight.incrementAndGet()
+                        maxInFlight.updateAndGet { prev -> maxOf(prev, now) }
+                        delay(60)
+                        inFlight.decrementAndGet()
+                    }
+                }
+            }.awaitAll()
+        }
+        BatchThrottle.setLanes(1)
+        assertTrue("4 路应能同时在跑，实测 ${maxInFlight.get()}", maxInFlight.get() in 2..4)
     }
 
     @Test
