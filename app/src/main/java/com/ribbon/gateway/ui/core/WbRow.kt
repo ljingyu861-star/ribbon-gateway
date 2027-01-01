@@ -37,8 +37,10 @@ fun WbRow(
 ) {
     val colors = WbTheme.colors
     val dimens = WbTheme.dimens
-    // 全局不渲染副标题：行内只保留标题与右侧信息，避免重复说明文字
-    val second: String? = null
+    // 副标题取值规则与 WbRowSwitch / WbRowArrow 统一：hint 优先，其次 subtitle。
+    // 注意：b733940 起全局不渲染副标题，下面的渲染分支保持关闭；要恢复显示把 renderSubtitle 改为 true。
+    val second = hint ?: subtitle
+    val renderSubtitle = false
 
     val base = modifier
         .fillMaxWidth()
@@ -64,7 +66,7 @@ fun WbRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!second.isNullOrEmpty()) {
+            if (renderSubtitle && !second.isNullOrEmpty()) {
                 Spacer(Modifier.height(dimens.xxs))
                 Text(
                     text = second,
@@ -129,7 +131,6 @@ fun WbRowSwitch(
 ) {
     val colors = WbTheme.colors
     val dimens = WbTheme.dimens
-    val second = hint ?: subtitle
     val switchColors = SwitchDefaults.colors(
         checkedThumbColor = colors.onAccent,
         checkedTrackColor = colors.accentSolid,
@@ -143,7 +144,8 @@ fun WbRowSwitch(
 
     WbRow(
         title = title,
-        hint = second,
+        hint = hint,
+        subtitle = subtitle,
         onClick = if (enabled) ({ onCheckedChange(!checked) }) else null,
         modifier = modifier,
         trailing = {

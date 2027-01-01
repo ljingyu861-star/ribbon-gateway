@@ -13,8 +13,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -81,7 +79,11 @@ object TaskRunner {
 
     /**
      * 单账号动作跑在独立作用域里：批次超时或被取消时，
-     * 卡在网络里的孤儿请求自行收口（OkHttp 自带超时），不占住批次。
+     * 卡在网络里的孤儿请求自行收口，不占住批次。
+     *
+     * 协程取消对阻塞 execute 无效，孤儿请求的硬上限只能靠 OkHttp 的 callTimeout。
+     * action 是不接 client 的 suspend lambda，内部各渠道实现直接用 Http.client，
+     * 所以这里的上限就是 Http.client 的 callTimeout（见 net/Http.kt）。
      */
     private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -278,25 +280,33 @@ object TaskRunner {
 
     private suspend fun execute(run: Run) {
         try {
-            // 分块并发：每块 CONCURRENCY_PER_PROVIDER 个号同时跑，块内 awaitAll。
-            // 对所有渠道生效。
+            // 平铺并发：全部账号一次性 launch，用 Semaphore 限同时跑的数量。
             //
-            // 原先同渠道完全串行（providerMutex）：单号请求 373ms + 间隔 300ms，
-            // 号多的渠道一次刷新要 2 分钟，慢账号每个还要等满 60 秒单号超时。
+            // 原先 chunked(4) + 块内 awaitAll：下一块要等本块最慢的那个号
+            // （最坏 60s 单号超时），快的号跑完后路是空着的。改成 Semaphore 后
+            // 任一路空出来立刻补下一个号，慢号只拖自己那一路。
             //
             // 间隔保护没有丢：每一路仍各自过 BatchThrottle 的闸门，
             // 同一路内按 gapMs 排队；跨渠道总并发仍受 crossChannelPermits 限制。
-            BatchThrottle.setLanes(CONCURRENCY_PER_PROVIDER)
+            BatchThrottle.setLanes(run.provider, CONCURRENCY_PER_PROVIDER)
+            val providerPermits = Semaphore(CONCURRENCY_PER_PROVIDER)
             coroutineScope {
-                for (chunk in run.accounts.chunked(CONCURRENCY_PER_PROVIDER)) {
+                for (account in run.accounts) {
                     if (run.cancelled) break
-                    chunk.map { account ->
-                        async(Dispatchers.IO) { runOne(run, account) }
-                    }.awaitAll()
+                    launch(Dispatchers.IO) {
+                        providerPermits.withPermit {
+                            if (run.cancelled) {
+                                // 还没领到许可就被取消：按取消记账，不进 runOne
+                                transition(run, account.uid, TaskStatus.cancelled, "已取消")
+                            } else {
+                                runOne(run, account)
+                            }
+                        }
+                    }
                 }
             }
         } finally {
-            BatchThrottle.setLanes(1)
+            BatchThrottle.setLanes(run.provider, 1)
             synchronized(lock) {
                 run.active = false
                 val left = run.states.values.filter { !it.status.terminal }.map {

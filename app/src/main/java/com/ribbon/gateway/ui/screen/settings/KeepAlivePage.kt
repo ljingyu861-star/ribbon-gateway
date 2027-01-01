@@ -238,13 +238,21 @@ private fun KaSwitchGroup(
                     .onFailure {
                         android.util.Log.e("WBGATEWAY", "定时唤醒：应用开关失败", it)
                     }.getOrDefault(false)
-                if (!applied) {
+                // 关闭分支：applySetting(false) 现在直接 cancel 总闸，返回值只是 cancel 的结果；
+                // 取不到 AlarmManager 时回 false 并不代表「没关掉」，开关必须保持 off，不回滚。
+                if (!on) {
+                    if (!applied) {
+                        android.util.Log.w("WBGATEWAY", "定时唤醒：已关闭，但取消闹钟未确认（下次启动会再清）")
+                    }
+                } else if (!applied) {
+                    // 开启分支：排闹钟失败才回滚成原状
                     KeepAlivePrefs.setBool(context, KeepAlivePrefs.KEY_ALARM_TASK, prev)
                 }
                 onVersionBump()
                 stToast(
                     context,
                     when {
+                        !on -> "已关闭，App 被划掉后不再自动续期"
                         !applied ->
                             "定时唤醒没能排上，开关已恢复原状。请到系统设置里给本应用放行" +
                                 "「闹钟和提醒」与后台运行后重试"
@@ -261,7 +269,7 @@ private fun KaSwitchGroup(
         // 唤醒间隔：ReviveAlarm.ensureScheduled 读同一个键；改后重排闹钟生效
         StRow(
             title = "唤醒间隔",
-            hint = "定时唤醒每隔多久跑一次续期与活动任务",
+            hint = "每隔多久跑一次后台续期",
             value = kaIntervalLabel(com.ribbon.gateway.data.AutoTaskPrefs.intervalMinutes(context)),
             onClick = { intervalDialog = true },
         )

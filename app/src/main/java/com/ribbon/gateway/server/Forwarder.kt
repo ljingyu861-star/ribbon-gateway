@@ -282,6 +282,11 @@ class Forwarder {
                 val events = parser.parse(result.stream) {
                     lastActivity.set(TimeSource.millis())
                 }.iterator()
+                // 流式分支与非流式同口径：总时限到点时协程被取消，但阻塞中的
+                // stream.read() 不会中断；Job 结束回调里关上游流，解除阻塞读，
+                // 否则上游连接一直挂着，泄漏到连接池耗干。
+                val streamCloseOnCancel = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+                    ?.invokeOnCompletion { runCatching { result.stream.close() } }
                 // 不再预等首帧：上游起沙箱、深度思考等场景下首帧可能要十几秒，
                 // 预等首帧会把正常的长思考误判成上游故障。
                 // 上游是否还活着交给下面的空闲看门狗（streamIdleTimeoutMs）判定。
@@ -292,6 +297,9 @@ class Forwarder {
                 val clientGone = java.util.concurrent.atomic.AtomicBoolean(false)
                 val headWritten = java.util.concurrent.atomic.AtomicBoolean(false)
                 var doneSeen = false
+                // 网关补发 [DONE] 时置 true；与上游真正发来的 [DONE]（doneSeen）分开记，
+                // 否则会掩盖「中途错误帧 + finish_reason 但上游没发 DONE」这种半截流。
+                var doneSynthesized = false
                 // 上游给过的 finish_reason：有些渠道（如千问办公）发完它就直接关流、
                 // 从不发 [DONE]。只认 [DONE] 会把完整回答判成截断。
                 var finishReason = ""
@@ -429,6 +437,7 @@ class Forwarder {
                     heartbeatThread.interrupt()
                     idleWatchdog?.cancel(false)
                     writeWatchdog?.cancel(false)
+                    streamCloseOnCancel?.dispose()
                     runCatching { result.stream.close() }
                 }
                 // 客户端断开优先于「上游未返回内容」：首帧写客户端就抛 IOException 时
@@ -462,7 +471,7 @@ class Forwarder {
                             out.flush()
                         }
                         lastClientWrite.set(TimeSource.millis())
-                        doneSeen = true
+                        doneSynthesized = true
                         RLog.i("Forwarder", "上游给了 finish_reason=$finishReason 未发 [DONE]，已补发")
                     } catch (io: java.io.IOException) {
                         RLog.w("Forwarder", "补发 [DONE] 失败，客户端已断开")
@@ -508,7 +517,8 @@ class Forwarder {
                     }
                 }
                 // 中途错误但后续有正常内容并正常结束：视为恢复，不写账号健康
-                if (doneSeen && contentAfterError) {
+                // 只认上游真正发来的 [DONE]；网关补发的不算，否则半截流会被当成功
+                if (doneSeen && !doneSynthesized && contentAfterError) {
                     failKind = null
                     failReason = ""
                 }

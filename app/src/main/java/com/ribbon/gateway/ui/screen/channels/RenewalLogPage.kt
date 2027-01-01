@@ -517,8 +517,14 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                             } else {
                                 chToast(
                                     appContext,
-                                    if (on) "已开启后台唤醒续期"
-                                    else "已关闭后台唤醒续期",
+                                    when {
+                                        // 总闸关着时 ensureScheduled 只会 cancel 并回 true，不能报「已排程」
+                                        on && !KeepAlivePrefs.getBool(
+                                            appContext, KeepAlivePrefs.KEY_ALARM_TASK, false,
+                                        ) -> "总开关未开，请先在设置页打开定时唤醒"
+                                        on -> "已开启后台唤醒续期"
+                                        else -> "已关闭后台唤醒续期"
+                                    },
                                 )
                             }
                         },

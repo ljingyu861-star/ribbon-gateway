@@ -45,4 +45,12 @@ class RefreshVerdictTest {
         assertEquals(RefreshVerdict.Verdict.EXPIRED,
             RefreshVerdict.of(400, """{"code":"200003"}"""))
     }
+
+    @Test
+    fun `业务码右侧有边界：1000021 不命中 100002`() {
+        assertEquals(RefreshVerdict.Verdict.TRANSIENT,
+            RefreshVerdict.of(400, """{"code":1000021}"""))
+        assertEquals(RefreshVerdict.Verdict.TRANSIENT,
+            RefreshVerdict.of(400, """{"code":"1000021"}"""))
+    }
 }

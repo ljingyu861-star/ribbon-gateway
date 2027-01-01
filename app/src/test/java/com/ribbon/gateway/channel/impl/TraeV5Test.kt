@@ -77,6 +77,14 @@ class TraeV5Test {
     }
 
     @Test
+    fun `request_completion 带失败状态转 error 帧而非 done`() {
+        val ok = TraeV5.Translator.transform("request_completion", """{"status":"ok"}""")
+        assertTrue(ok!!.startsWith("event: done"))
+        val failed = TraeV5.Translator.transform("request_completion", """{"status":"failed","finish_reason":"error"}""")
+        assertTrue(failed!!.startsWith("event: error"))
+    }
+
+    @Test
     fun `未知事件与空增量不产出帧`() {
         assertNull(TraeV5.Translator.transform("context_config", """{"context_id":"x"}"""))
         assertNull(TraeV5.Translator.transform("tool_schema_snapshot", "{}"))

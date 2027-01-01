@@ -283,8 +283,10 @@ class DebugApi(
             }
             "credits" -> {
                 val r = kotlinx.coroutines.runBlocking { ops.refreshCredits(acc) }
+                // 只输出标量；Credits 这类对象原先走 toString() 把整个 data class
+                // （含子包明细）摊进响应，形状随实现变。对象只报类名。
                 ok(JSONObject().put("op", op).put("provider", provider).put("uid", uid)
-                    .put("result", r?.toString() ?: JSONObject.NULL))
+                    .put("result", scalarOrTypeName(r)))
             }
             else -> err(400, "unknown_op", "未知操作 $op")
         }
@@ -374,6 +376,18 @@ class DebugApi(
         val hasRt = acc.refreshToken.isNotEmpty()
         j.remove("access_token")
         j.remove("refresh_token")
+        // extra 是各渠道自由写入的杂物箱，里面混着 refresh_token、sid、email、
+        // 手机号等凭据/个人信息（TraeLogin 的 putUserInfo、BuddyLogin 的 JWT claims）。
+        // 调试接口只放行排查用的非凭据键，其余一律丢弃。
+        (j.optJSONObject("extra") ?: JSONObject()).let { raw ->
+            val safe = JSONObject()
+            for (k in raw.keys()) {
+                if (!EXTRA_SAFE_KEYS.contains(k) && !k.startsWith("organization_")) continue
+                val v = raw.opt(k)
+                if (v is Boolean || v is Number || v is String) safe.put(k, v)
+            }
+            j.put("extra", safe)
+        }
         return j
             .put("hasAccessToken", hasAt)
             // token 指纹：SHA-256 前 12 位，不可逆。用于核对网关持有的 token
@@ -388,6 +402,20 @@ class DebugApi(
             .put("rateLimitedUntilMs", acc.rateLimitedUntilMs)
             .put("riskFlagged", acc.riskFlagged)
             .put("riskClearAt", acc.riskClearAt)
+    }
+
+    /** extra 里允许经调试接口输出的非凭据键（organization_* 前缀另行放行）。 */
+    private val EXTRA_SAFE_KEYS: Set<String> = setOf(
+        "login_via", "user_id", "account_type", "device_id", "machine_id", "uid", "tenant_id",
+    )
+
+    /** 只放行 JSON 标量；其它类型只报类名，不展开内部结构。 */
+    private fun scalarOrTypeName(v: Any?): Any = when (v) {
+        null -> JSONObject.NULL
+        is Boolean -> v
+        is Number -> v
+        is String -> v
+        else -> v.javaClass.simpleName.ifEmpty { v.javaClass.name }
     }
 
     private fun ok(data: JSONObject) = JSONObject().put("ok", true).put("data", data)

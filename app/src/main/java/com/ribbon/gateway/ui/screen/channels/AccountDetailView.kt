@@ -128,12 +128,17 @@ private fun AccountWorkbench(
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(provider, uid, modelReload) {
-        modelLoading = true
-        val target = store.snapshot().firstOrNull {
+        // 进页只补拉缺失的模型列表；已有缓存不重复请求 /models，手动「同步模型」仍强制刷新
+        val cached = store.snapshot().firstOrNull {
             it.uid == uid && (provider.isEmpty() || it.provider == provider)
         } ?: return@LaunchedEffect
+        if (modelReload == 0 && cached.knownModels.isNotEmpty()) {
+            modelCount = cached.knownModels.size
+            return@LaunchedEffect
+        }
+        modelLoading = true
         val result = withContext(Dispatchers.IO) {
-            store.fetchAndCacheModels(target)
+            store.fetchAndCacheModels(cached)
         }
         if (result.isNotEmpty() && store.snapshot().any {
             it.uid == uid && (provider.isEmpty() || it.provider == provider)
@@ -364,19 +369,10 @@ private fun AccountWorkbench(
                                     creditBusy = true
                                     creditState = com.ribbon.gateway.ui.core.components.WbRefreshState.Refreshing
                                     store.fetchCredits(acc) { info ->
-                                        val latest = store.snapshot().firstOrNull {
-                                            it.provider == acc.provider && it.uid == acc.uid
-                                        } ?: acc
-                                        val kind = com.ribbon.gateway.channel.ChannelErrorText
-                                            .kindOf(latest.lastErrorKind)
                                         creditState = when {
+                                            // fetchCredits 回调的 Credits? 就是 CreditsResult 的折叠：
+                                            // 非 null = Ok；null = Failed/NotSupported（原因已由 store 落进渠道错误）
                                             info != null -> com.ribbon.gateway.ui.core.components.WbRefreshState.Success
-                                            isCredentialDead(latest, System.currentTimeMillis()) ->
-                                                com.ribbon.gateway.ui.core.components.WbRefreshState.Invalid
-                                            latest.rateLimitedUntilMs > System.currentTimeMillis() ||
-                                                kind == com.ribbon.gateway.channel.ErrorKind.RateLimited ||
-                                                kind == com.ribbon.gateway.channel.ErrorKind.ModelRateLimited ->
-                                                com.ribbon.gateway.ui.core.components.WbRefreshState.RateLimited
                                             else -> com.ribbon.gateway.ui.core.components.WbRefreshState.Failed
                                         }
                                         creditBusy = false
@@ -403,36 +399,10 @@ private fun AccountWorkbench(
                                 busy = checkinBusy,
                                 enabled = !checkinBusy,
                                 onClick = {
-                                    val credential = ch as? com.ribbon.gateway.channel.CredentialChannel
-                                        ?: return@ChTextButton
                                     checkinBusy = true
                                     scope.launch {
-                                        val result = runCatching { credential.checkin(acc) }.getOrNull()
-                                        val previous = acc.checkinInfo
-                                        val status = when (result) {
-                                            is com.ribbon.gateway.channel.CheckinResult.Claimed,
-                                            com.ribbon.gateway.channel.CheckinResult.AlreadyClaimed ->
-                                                com.ribbon.gateway.store.CheckinStatus(
-                                                    active = true,
-                                                    todayCheckedIn = true,
-                                                    atMs = System.currentTimeMillis(),
-                                                )
-                                            is com.ribbon.gateway.channel.CheckinResult.NotEligible ->
-                                                com.ribbon.gateway.store.CheckinStatus(
-                                                    active = false,
-                                                    todayCheckedIn = false,
-                                                    atMs = System.currentTimeMillis(),
-                                                )
-                                            else -> com.ribbon.gateway.store.CheckinStatus(
-                                                active = previous?.active ?: true,
-                                                todayCheckedIn = previous?.todayCheckedIn ?: false,
-                                                atMs = System.currentTimeMillis(),
-                                                stale = true,
-                                            )
-                                        }
-                                        store.pool.update(acc.provider, acc.uid) {
-                                            it.copy(checkinInfo = status)
-                                        }
+                                        // 走 store 唯一实现：锁内复查当日缓存、写回池子、落渠道错误
+                                        val result = store.checkinOneSuspend(acc)
                                         checkinBusy = false
                                         refresh()
                                         chToast(

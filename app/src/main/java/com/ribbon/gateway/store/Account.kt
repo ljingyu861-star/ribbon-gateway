@@ -138,11 +138,11 @@ data class Account(
         return if (live.size == modelCooldown.size) this else copy(modelCooldown = live)
     }
 
-    /** 现在是否处于风控中：标记为真且清除时间未到（未设清除时间则一直有效）。 */
+    /** 现在是否处于风控中：标记为真且清除时间未到。无时间的旧数据在 [fromJson] 加载时已补一小时，这里不再兜底。 */
     fun riskActive(nowMs: Long = TimeSource.millis()): Boolean =
-        riskFlagged && (riskClearAt <= 0 || nowMs < riskClearAt)
+        riskFlagged && riskClearAt > 0 && nowMs < riskClearAt
 
-    /** 风控解除时间；有标记但未设时间时按「现在 + 1 小时」兜底。 */
+    /** 风控解除时间；有标记但未设时间时按「现在 + 1 小时」兜底（仅用于显示，判定见 [riskActive]）。 */
     fun riskClearAtMs(nowMs: Long = TimeSource.millis()): Long =
         if (riskClearAt > 0) riskClearAt else if (riskFlagged) nowMs + 3_600_000L else 0L
 
@@ -212,14 +212,31 @@ data class Account(
                 "qoder" -> "qodercn"
                 else -> p
             }
+            // 空 access 时是否用 refresh 回填：只有 cookie 型渠道可以——它们两份同值，
+            // 旧包可能只存了 refresh_token。OAuth 渠道两份是不同的票，把 RT 当 AT 会
+            // 拿去请求上游直接 401。已注册渠道看它是否支持续期（不支持 = cookie 型）；
+            // 未注册渠道（已删渠道的孤儿账号）一律不回填：它们本来就不会被路由，
+            // 回填只会让界面误显示为「可用」。
+            val cookieStyle = com.ribbon.gateway.channel.ChannelRegistry.byId(provider)
+                ?.refreshPolicy()?.supported == false
+            // 旧版把 policy_blocked=true 直接落成风控，没带清除时间；这里只认带时间的
+            // policy_blocked，否则旧数据会永久风控。
+            val riskClearAtRaw = o.optLongCompat("risk_clear_at", o.optLongCompat("risk_until", 0L))
+            val policyBlocked = o.optBoolean("policy_blocked", false) && riskClearAtRaw > 0L
+            val riskActiveFlag = o.optBoolean("risk_active", policyBlocked)
+            // 旧数据风控条目可能没有清除时间：界面文案按「60 分钟后解除」显示，
+            // 这里在加载时补上 now+1h 作为锚点，否则 riskActive 永不过期、文案也对不上。
+            val riskClearAtResolved = if (riskActiveFlag && riskClearAtRaw <= 0L)
+                TimeSource.millis() + 3_600_000L else riskClearAtRaw
+            val rawCredits = o.optDouble("credits", -1.0)
             return Account(
                 uid = uid,
                 provider = provider,
                 // 空昵称兜底：provider + uid 末 6 位
                 nickname = o.optString("nickname").trim().ifEmpty { "$provider " + uid.takeLast(6) },
-                // 旧包 cookie 型账号可能只存 refresh_token；本项目 isUsable 以 accessToken 非空为准，
-                // 空 access 时回填 refresh 使号可用（Meoo 等 cookie 渠道两份同值）。
-                accessToken = o.optString("access_token").ifEmpty { o.optString("refresh_token") },
+                accessToken = o.optString("access_token").ifEmpty {
+                    if (cookieStyle) o.optString("refresh_token") else ""
+                },
                 refreshToken = o.optString("refresh_token"),
                 expiresAtMs = o.optLongCompat("expires_at", 0L),
                 issuedAtMs = o.optLongCompat("issued_at", 0L),
@@ -228,7 +245,10 @@ data class Account(
                 } ?: emptyList(),
                 enabled = o.optBoolean("enabled", true),
                 authInvalid = o.optBoolean("auth_invalid", false),
-                credits = o.optDouble("credits", -1.0),
+                // 旧版额度查询失败会写成 credits=0 且从未记查询时间、也无明细：
+                // 按「未知」(-1) 处理，否则会被判成无额度而永不路由。
+                credits = if (o.optJSONObject("credit_detail") == null && rawCredits == 0.0 &&
+                    o.optLongCompat("credits_checked_at", 0L) == 0L) -1.0 else rawCredits,
                 creditsCheckedAtMs = o.optLongCompat("credits_checked_at", 0L),
                 priority = o.optInt("priority", 100),
                 label = o.optString("label"),
@@ -236,8 +256,8 @@ data class Account(
                 lastErrorKind = o.optString("last_error_kind"),
                 creditDetail = o.optJSONObject("credit_detail")?.let { CreditSummary.fromJson(it) },
                 refreshExpiresAtMs = o.optLongCompat("refresh_expires_at", 0L),
-                riskFlagged = o.optBoolean("risk_active", o.optBoolean("policy_blocked", false)),
-                riskClearAt = o.optLongCompat("risk_clear_at", o.optLongCompat("risk_until", 0L)),
+                riskFlagged = riskActiveFlag,
+                riskClearAt = riskClearAtResolved,
                 rateLimitedUntilMs = o.optLongCompat("rate_limited_until", 0L),
                 checkinInfo = o.optJSONObject("checkin_info")?.let { CheckinStatus.fromJson(it) },
                 modelCooldown = parseModelCooldown(o),

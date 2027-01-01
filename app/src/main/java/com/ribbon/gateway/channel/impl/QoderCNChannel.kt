@@ -101,7 +101,8 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     private fun session(acc: Account): Session {
         sessions.keys.removeIf { it.startsWith(acc.uid + "@") && it != acc.uid + "@" + acc.accessToken }
         val key = acc.uid + "@" + acc.accessToken
-        return sessions.getOrPut(key) {
+        // computeIfAbsent 对同一 key 原子，避免 getOrPut 的「先查后放」让两个协程各建一份临时密钥。
+        return sessions.computeIfAbsent(key) {
             val tk = QoderCosy.tempKey()
             val identity = mapOf<String, Any?>(
                 "name" to acc.nickname,
@@ -223,7 +224,9 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             biz in setOf(418, 500, 502, 503, 504) ||
                 httpCode in setOf(418, 500, 502, 503, 504) -> ErrorKind.Unknown
             biz == 429 || httpCode == 429 -> ErrorKind.ModelRateLimited
-            biz == 403 || httpCode == 403 -> ErrorKind.RateLimited
+            // 403：模型级（无该模型权限）交给 ErrorClassifier 判 ModelGone；其余是签名/限流类拒绝。
+            (biz == 403 || httpCode == 403) && "model" !in text.lowercase() -> ErrorKind.RateLimited
+            httpCode == 403 -> ErrorClassifier.classify(httpCode, text)
             httpCode == 401 -> ErrorKind.AuthInvalid
             else -> ErrorClassifier.classify(httpCode, text)
         }
@@ -418,6 +421,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (len == 0) return 0
             while (pos >= buf.size) {
+                if (finished) return -1
                 val next = nextFrame() ?: return -1
                 buf = next; pos = 0
             }
@@ -427,11 +431,44 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             return n
         }
 
-        override fun close() { source.close() }
+        /** 关闭转换流时同时关闭上游网络流；之后的 read() 一律返回 -1。 */
+        override fun close() {
+            finished = true
+            runCatching { source.close() }
+            super.close()
+        }
+
+        /** 上游断流：下游收到一帧明确的错误 chunk，而不是干净的 EOF。 */
+        private fun errorFrame(message: String): ByteArray {
+            val o = JSONObject()
+                .put("id", "chatcmpl-qodercn-" + TimeSource.millis())
+                .put("object", "chat.completion.chunk")
+                .put("created", TimeSource.millis() / 1000)
+                .put("model", "")
+                .put("choices", JSONArray().put(JSONObject()
+                    .put("index", 0)
+                    .put("delta", JSONObject())
+                    .put("finish_reason", JSONObject.NULL)))
+                .put("error", JSONObject()
+                    .put("message", message)
+                    .put("type", "upstream_error"))
+            return ("data: $o\n\n").toByteArray(Charsets.UTF_8)
+        }
 
         private fun nextFrame(): ByteArray? {
-            while (!finished && events.hasNext()) {
-                val e = events.next()
+            while (!finished) {
+                val e = try {
+                    if (!events.hasNext()) return null
+                    events.next()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Sequence 迭代器会把底层 IOException 包成 RuntimeException 一并冒出。
+                    RLog.e("QoderCN", "上游断流", e)
+                    finished = true
+                    runCatching { source.close() }
+                    return errorFrame("上游断流")
+                }
                 if (e.isDone) {
                     finished = true
                     return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
@@ -594,18 +631,29 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
         val flow = pendingFlow ?: error("登录态丢失，请重新发起")
+        // 连续 IOException 计数：网络断了不能无限当 Pending 等到超时。
+        var ioStreak = 0
         val deadline = TimeSource.millis() + 300_000L
         var clientId = flow.clientId
         var triedFallback = false
         while (TimeSource.millis() < deadline) {
             when (val r = pollOnce(flow.nonce, flow.verifier, clientId, flow.machineId)) {
-                is Poll.Ok -> { pendingFlow = null; return@withContext r.account }
-                is Poll.Pending -> Unit
+                is Poll.Ok -> {
+                    // 只清理本次会话的 flow；期间若有新 start()，不动新会话。
+                    if (pendingFlow === flow) pendingFlow = null
+                    return@withContext r.account
+                }
+                is Poll.Pending -> ioStreak = 0
                 is Poll.Fail -> {
+                    ioStreak = 0
                     if (!triedFallback && r.message.contains("client", ignoreCase = true)) {
                         triedFallback = true; clientId = CLIENT_ID_FALLBACK; continue
                     }
                     error(r.message)
+                }
+                is Poll.IoError -> {
+                    ioStreak++
+                    if (ioStreak >= 3) error("网络错误")
                 }
             }
             delay(5000L)
@@ -617,18 +665,24 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         data class Ok(val account: Account) : Poll()
         data object Pending : Poll()
         data class Fail(val message: String) : Poll()
+        /** 网络层异常（DNS / 连接 / 读失败），与「上游说还没授权」的 Pending 区分。 */
+        data object IoError : Poll()
     }
 
-    private fun pollOnce(nonce: String, verifier: String, clientId: String, machineId: String): Poll {
+    private suspend fun pollOnce(nonce: String, verifier: String, clientId: String, machineId: String): Poll {
         val url = "$OPENAPI$EP_DEVICE_POLL?nonce=${enc(nonce)}&verifier=${enc(verifier)}" +
             "&challenge_method=$CHALLENGE_METHOD"
         val req = Request.Builder().url(url)
             .headers(Headers.Builder().add("Accept", "application/json").add("User-Agent", QoderCosy.CLIENT_UA).build())
             .get().build()
         return try {
-            Http.client.newCall(req).execute().use { resp ->
+            Http.client.newCall(req).executeCancellable().use { resp ->
                 if (resp.code == 202 || resp.code == 404) return Poll.Pending
-                if (!resp.isSuccessful) return Poll.Fail("clientId 轮询失败 HTTP ${resp.code}")
+                // 只有 400 / 401 才可能是 clientId 不被接受；其它非 2xx 按普通失败报，不触发 clientId 回退。
+                if (resp.code == 400 || resp.code == 401) {
+                    return Poll.Fail("clientId 轮询失败 HTTP ${resp.code}")
+                }
+                if (!resp.isSuccessful) return Poll.Fail("轮询失败 HTTP ${resp.code}")
                 val root = JSONObject(resp.body?.string().orEmpty())
                 val token = root.optString("token").ifEmpty { root.optString("device_token") }
                     .ifEmpty { root.optString("access_token") }
@@ -670,7 +724,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 ))
             }
         } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
-            Poll.Pending
+            Poll.IoError
         } catch (e: Exception) {
             Poll.Fail(e.message ?: "网络错误")
         }
@@ -751,7 +805,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .headers(openApiHeaders(account, skipAuth = true, ua = QoderCosy.REFRESH_UA))
             .post(body.toString().toRequestBody(JSON)).build()
         val resp = try {
-            Http.client.newCall(req).execute()
+            Http.client.newCall(req).executeCancellable()
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }
@@ -802,7 +856,11 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 }
                 val root = JSONObject(resp.body?.string().orEmpty())
                 val data = root.optJSONObject("data") ?: root
-                if (data.optString("displayMode") == "enterprise") return@withContext CreditsResult.Failed(ErrorKind.Unknown, "额度查询未返回数据")
+                // 企业账号不计积分：返回 -1 表示「不适用」，不当作失败常驻红标。
+                if (data.optString("displayMode") == "enterprise") {
+                    ChannelErrors.clearFor(id, account.uid, ChannelErrors.CREDITS)
+                    return@withContext CreditsResult.Ok(Credits(total = -1.0, unit = "积分"))
+                }
                 var cycle = 0.0
                 val pkgs = mutableListOf<CreditPackage>()
                 for ((key, label) in listOf("userQuota" to "基础额度", "addOnQuota" to "赠送额度")) {

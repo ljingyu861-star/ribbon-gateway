@@ -53,7 +53,8 @@ data class RoutingGroup(
             id = o.optString("id"),
             name = o.optString("name"),
             enabled = o.optBoolean("enabled", true),
-            strategy = runCatching { Strategy.valueOf(o.optString("strategy")) }
+            // 策略名大小写不敏感：手改配置写成 failover/round_robin 时不能静默回退
+            strategy = runCatching { Strategy.valueOf(o.optString("strategy").uppercase()) }
                 .getOrDefault(Strategy.FAILOVER),
             maxOutputTokens = o.optInt("max_output_tokens", 0),
             members = o.optJSONArray("members")?.let { arr ->

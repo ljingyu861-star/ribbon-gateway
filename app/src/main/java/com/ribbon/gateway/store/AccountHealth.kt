@@ -63,7 +63,22 @@ fun isCredentialStale(
 fun isProblemAccount(
     acc: Account,
     now: Long = com.ribbon.gateway.core.TimeSource.millis(),
-): Boolean = isCredentialDead(acc, now) || acc.riskActive(now) || isCredentialExpired(acc, now)
+    channelSupportsRefresh: Boolean = true,
+): Boolean = isCredentialDead(acc, now) || acc.riskActive(now) ||
+    isCredentialExpired(acc, now, channelSupportsRefresh)
+
+/**
+ * 按渠道真实续期能力判问题账号（与状态页同口径）：渠道未注册（孤儿）视为不支持续期。
+ * store 层调用方用这个，避免 [isProblemAccount] 的默认值把过期孤儿判成「待续期」。
+ */
+fun isProblemAccountFor(
+    acc: Account,
+    now: Long = com.ribbon.gateway.core.TimeSource.millis(),
+): Boolean = isProblemAccount(
+    acc, now,
+    com.ribbon.gateway.channel.ChannelRegistry.of(acc)
+        ?.let { com.ribbon.gateway.channel.capabilitiesOf(it).supportsRefresh } ?: false,
+)
 
 /** 额度排序键：有额度按额度排，无额度排最后，未查询（-1）排在其前。 */
 fun creditsSortKey(a: Account): Double = when {

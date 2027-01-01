@@ -178,13 +178,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             for (i in 0 until msgs.length()) withSystem.put(msgs.get(i))
             payload.put("messages", withSystem)
         }
-        val mt = payload.opt("max_tokens")
-        val mtVal = when (mt) {
-            is Number -> mt.toLong()
-            is String -> mt.toLongOrNull()
-            else -> null
-        }
-        if (mtVal != null && mtVal < 10_000L) payload.put("max_tokens", 10_000)
+        // 客户端给了 max_tokens 就原样透传，不静默抬升；只有缺失时才补默认值。
+        if (!payload.has("max_tokens") || payload.isNull("max_tokens")) payload.put("max_tokens", 10_000)
 
         val raw = payload.toString().toByteArray(Charsets.UTF_8)
         val headers = chatHeaders() + mapOf(
@@ -651,7 +646,10 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     .put("login_via", "sms")
                     .put("device_id", deviceId)
                     .put("user_id", data.optString("user_id").ifEmpty { data.optString("uid") }),
-            )
+            ).also {
+                // 登录成功，这次发码的 device_id 已消费，不再保留（避免只增不删）。
+                pendingDeviceIds.remove(p)
+            }
         }
 
     /** POST 一个 JSON 体，返回 (HTTP 码, 响应文本, Location 头)。 */

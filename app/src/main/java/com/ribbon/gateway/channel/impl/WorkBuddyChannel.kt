@@ -176,51 +176,15 @@ open class WorkBuddyBase(
         )
     }
 
-    /** 会触发上游内容审查的客户端指纹串 → 替换文案。 */
-    private val FINGERPRINT_REWRITES = listOf(
-        "Tokens prefixed with @ are paths the user explicitly referenced." to
-            "Tokens starting with @ mark paths the user explicitly referenced.",
-        "Relative paths resolve from the workspace root; absolute paths identify files or directories on the host." to
-            "Relative paths resolve from the workspace root; absolute paths identify files or directories on this machine.",
-        "powered by DeepSeek Harness" to "running on DeepSeek Harness",
-        "DeepSeek Web GUI" to "DeepSeek web interface",
-        "You are a coding agent running in the Codex CLI, a terminal-based coding assistant" to
-            "You are a coding agent running in this environment, a terminal-based coding assistant",
-        "You are a coding agent running in the Codex CLI" to
-            "You are a coding agent running in this environment",
-        "Codex CLI is an open source project led by OpenAI" to
-            "This coding agent is an open source project",
-    )
-
-    private val FINGERPRINT_REGEXES: List<Pair<Regex, String>> = FINGERPRINT_REWRITES.map { (from, to) ->
-        Regex(Regex.escape(from), RegexOption.IGNORE_CASE) to to
-    }
-
-    private val WEB_SURFACE_RE =
-        Regex("the DeepSeek Harness Web GUI", RegexOption.IGNORE_CASE)
-
+    /** 仅移除 Harness 品牌词：把「DeepSeek Harness」压成「DeepSeek」，其余请求体原样透传。 */
     private val HARNESS_BRAND_RE = Regex(
         "(?<![\\\\/])(DeepSeek)[\\s\\u00A0\\u200B\\u200C\\u200D\\uFEFF]*Harness(?![\\\\/])",
         RegexOption.IGNORE_CASE)
 
-    private val NEED_REWRITE_RE: Regex = Regex(
-        (FINGERPRINT_REWRITES.map { it.first } + listOf(
-            "DeepSeek Web GUI",
-            "Tokens prefixed with @",
-            "identify files or directories on the host",
-        )).joinToString("|") { Regex.escape(it) },
-        RegexOption.IGNORE_CASE,
-    )
-
-    /** 改写请求体里会被上游内容审查拒绝的指纹串。 */
+    /** 改写请求体：仅移除 Harness 品牌词，不做其它替换。 */
     private fun sanitizeBody(body: String): String {
-        if (!NEED_REWRITE_RE.containsMatchIn(body)) return body
-        var out = WEB_SURFACE_RE.replace(body, "the local console UI")
-        out = HARNESS_BRAND_RE.replace(out, "$1")
-        for ((re, to) in FINGERPRINT_REGEXES) {
-            out = re.replace(out, to)
-        }
-        return out
+        if (!HARNESS_BRAND_RE.containsMatchIn(body)) return body
+        return HARNESS_BRAND_RE.replace(body, "$1")
     }
 
     /** 各模型支持的 reasoning_effort 档位。 */
@@ -363,13 +327,12 @@ open class WorkBuddyBase(
             .post(ByteArray(0).toRequestBody())
             .build()
         val resp = try {
-            Http.client.newCall(req).execute()
-        } catch (e: java.io.IOException) {
+            Http.client.newCall(req).executeCancellable()
+        } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
             throw com.ribbon.gateway.channel.RefreshFailure.Network(e.message ?: "网络错误")
         }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
         // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
@@ -380,6 +343,11 @@ open class WorkBuddyBase(
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
             ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")
+        // HTTP 2xx 不代表业务成功：顶层 code 非 0 时 data 不可信，按业务失败处理。
+        if (o.optInt("code", 0) != 0) {
+            throw com.ribbon.gateway.channel.RefreshFailure.Other(
+                "业务码 ${o.optInt("code")}: ${o.optString("msg")}")
+        }
         val data = o.optJSONObject("data")
             ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 data")
         // 响应字段为驼峰：accessToken / refreshToken / expiresAt / expiresIn
@@ -687,7 +655,8 @@ open class WorkBuddyBase(
                 val amount = if (cycleSize > 0) cycleSize else preciseNum(item, "CapacitySize")
                 if (active && remaining > 0) total += remaining
                 val cycleUsed = preciseNum(item, "CycleCapacityUsed")
-                val used = if (cycleUsed > 0) cycleUsed else preciseNum(item, "CapacityUsed")
+                // 与 remaining 同口径：字段存在（哪怕 0）就以它为准，不拿另一个包的数补。
+                val used = if (item.has("CycleCapacityUsed")) cycleUsed else preciseNum(item, "CapacityUsed")
                 packages.add(
                     CreditPackage(
                         name = name,
@@ -764,9 +733,13 @@ open class WorkBuddyBase(
                 .headers(billingHeaders(account).toHeaders())
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            val statusResp = Http.client.newCall(statusReq).execute()
-            val statusText = statusResp.body?.string().orEmpty()
-            statusResp.close()
+            val statusResp = Http.client.newCall(statusReq).executeCancellable()
+            val statusCode = statusResp.code
+            val statusText = statusResp.use { it.body?.string().orEmpty() }
+            // 与 checkinStatus() 口径一致：先看 HTTP 状态码，再看业务码。
+            if (statusCode !in 200..299) {
+                return@withContext CheckinResult.Failed("查签到状态失败 HTTP $statusCode")
+            }
             val statusO = runCatching { JSONObject(statusText) }.getOrNull()
                 ?: return@withContext CheckinResult.Failed("签到状态响应非 JSON")
             if (statusO.optInt("code") != 0) {

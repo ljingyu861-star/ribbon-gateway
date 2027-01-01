@@ -20,6 +20,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import android.view.View
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -392,26 +393,7 @@ object WbTheme {
 
         val view = LocalView.current
         DisposableEffect(view, darkTheme) {
-            val window = (view.context as? android.app.Activity)?.window
-            if (window != null) {
-                runCatching {
-                    // 浅色主题状态栏/导航栏用深色图标；深色主题清除 light appearance 用浅色图标
-                    val lightMask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                        val c = window.insetsController
-                        c?.setSystemBarsAppearance(if (darkTheme) 0 else lightMask, lightMask)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        val flags = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
-                            android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                        @Suppress("DEPRECATION")
-                        window.decorView.systemUiVisibility =
-                            if (darkTheme) window.decorView.systemUiVisibility and flags.inv()
-                            else window.decorView.systemUiVisibility or flags
-                    }
-                }
-            }
+            applySystemBarsAppearance(view, darkTheme)
             onDispose { }
         }
         CompositionLocalProvider(
@@ -512,4 +494,28 @@ private fun readAnimatorScale(context: android.content.Context): Float = try {
     )
 } catch (_: Throwable) {
     1f
+}
+
+/**
+ * 状态栏 / 导航栏图标颜色与主题对齐：浅色主题用深色图标，深色主题用浅色图标。
+ * WbTheme 与 WbAppRoot 共用这一份；API<30 统一走 decorView.systemUiVisibility，
+ * 避免两边对「改哪个 View 的 flags」各写一套。
+ */
+internal fun applySystemBarsAppearance(view: View, darkTheme: Boolean) {
+    val window = (view.context as? android.app.Activity)?.window ?: return
+    runCatching {
+        val lightMask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+            android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            window.insetsController?.setSystemBarsAppearance(if (darkTheme) 0 else lightMask, lightMask)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                if (darkTheme) window.decorView.systemUiVisibility and flags.inv()
+                else window.decorView.systemUiVisibility or flags
+        }
+    }
 }

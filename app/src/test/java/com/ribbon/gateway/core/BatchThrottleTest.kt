@@ -33,7 +33,7 @@ class BatchThrottleTest {
     @Test
     fun `默认路数为 1 时同渠道串行`() = runBlocking {
         val provider = "unit-test-serial"
-        BatchThrottle.setLanes(1)
+        BatchThrottle.setLanes(provider, 1)
         val inFlight = AtomicInteger(0)
         val maxInFlight = AtomicInteger(0)
         coroutineScope {
@@ -54,7 +54,7 @@ class BatchThrottleTest {
     @Test
     fun `setLanes 后同渠道按路数并发且多余请求不报闸门占用`() = runBlocking {
         val provider = "unit-test-lanes"
-        BatchThrottle.setLanes(4)
+        BatchThrottle.setLanes(provider, 4)
         val inFlight = AtomicInteger(0)
         val maxInFlight = AtomicInteger(0)
         var busy = 0
@@ -73,9 +73,77 @@ class BatchThrottleTest {
                 }
             }.awaitAll()
         }
-        BatchThrottle.setLanes(1)
+        BatchThrottle.setLanes(provider, 1)
         assertTrue("4 路应能同时在跑，实测 ${maxInFlight.get()}", maxInFlight.get() in 2..4)
         assertEquals("排队的请求应等到路而不是被拒", 0, busy)
+    }
+
+    @Test
+    fun `路数按渠道独立，A 渠道归 1 不影响 B 渠道并发`() = runBlocking {
+        val a = "unit-test-lanes-a"
+        val b = "unit-test-lanes-b"
+        BatchThrottle.setLanes(a, 4)
+        BatchThrottle.setLanes(b, 4)
+        val inFlight = AtomicInteger(0)
+        val maxInFlight = AtomicInteger(0)
+        coroutineScope {
+            (1..4).map {
+                async(Dispatchers.Default) {
+                    BatchThrottle.run(b) {
+                        val now = inFlight.incrementAndGet()
+                        maxInFlight.updateAndGet { prev -> maxOf(prev, now) }
+                        delay(80)
+                        inFlight.decrementAndGet()
+                    }
+                }
+            }.awaitAll()
+        }
+        // A 渠道批次收尾把自己的路数归 1 —— 不能把 B 的 4 路一起压回串行
+        BatchThrottle.setLanes(a, 1)
+        val maxAfter = AtomicInteger(0)
+        coroutineScope {
+            (1..4).map {
+                async(Dispatchers.Default) {
+                    BatchThrottle.run(b) {
+                        val now = inFlight.incrementAndGet()
+                        maxAfter.updateAndGet { prev -> maxOf(prev, now) }
+                        delay(80)
+                        inFlight.decrementAndGet()
+                    }
+                }
+            }.awaitAll()
+        }
+        BatchThrottle.setLanes(b, 1)
+        assertTrue(
+            "A 归 1 后 B 仍应能多路并发，实测 ${maxAfter.get()}",
+            maxAfter.get() >= 2,
+        )
+    }
+
+    @Test
+    fun `等间隔期间被取消的请求不留下完成时间戳`() = runBlocking {
+        val provider = "unit-test-cancel-before-block"
+        val gap = BatchThrottle.gapMs(provider)
+        // 1) 先跑一次真实请求，让这条路有「上次完成时间」
+        BatchThrottle.run(provider) { }
+        // 2) 紧接着再进一次：会卡在等间隔的 delay 里，此时取消 —— block 没跑
+        val cancelled = runCatching {
+            kotlinx.coroutines.withTimeout(1) {
+                BatchThrottle.run(provider) { error("不该跑到 block") }
+            }
+        }
+        assertTrue("等待期间取消应抛超时", cancelled.isFailure)
+        // 3) 等过 gap 后，步骤 1 的时间戳已过期。此时再跑真实请求：
+        //    若步骤 2 的取消被打上了时间戳，这里就得再等一个完整 gap；
+        //    没打时间戳的话应该立刻进去
+        delay(gap + 20L)
+        val start = TimeSource.millis()
+        BatchThrottle.run(provider) { }
+        val elapsed = TimeSource.millis() - start
+        assertTrue(
+            "被取消的等待不该留时间戳：真实请求应立刻放行，实际等了 $elapsed ms",
+            elapsed < gap - 20L,
+        )
     }
 
     @Test

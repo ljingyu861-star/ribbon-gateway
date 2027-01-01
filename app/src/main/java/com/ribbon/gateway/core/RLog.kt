@@ -41,6 +41,8 @@ object RLog {
     private const val MAX_FILE_BYTES = 2L * 1024 * 1024
 
     private val memory = ConcurrentLinkedDeque<Entry>()
+    /** 内存条数计数：ConcurrentLinkedDeque.size 是 O(n)，环形裁剪走这条 O(1) 计数。 */
+    private val memorySize = java.util.concurrent.atomic.AtomicInteger(0)
     private val writerLock = Any()
     private var file: File? = null
     private var out: java.io.BufferedWriter? = null
@@ -71,10 +73,14 @@ object RLog {
                 closeLocked()
                 runCatching {
                     dir.mkdirs()
-                    file = File(dir, name)
-                    // 追加模式：不覆盖旧日志，崩溃前的记录保留
-                    out = file!!.outputStream().bufferedWriter(Charsets.UTF_8)
-                    bytesWritten = file!!.length()
+                    val f = File(dir, name)
+                    // 追加模式：不覆盖旧日志，崩溃前的记录保留。
+                    // 大小先取再开：FileOutputStream(file, true) 不会截断，但长度要在打开前读，
+                    // 与 rotateLocked 的「新文件从 0 起算」口径一致
+                    val existing = if (f.exists()) f.length() else 0L
+                    file = f
+                    out = java.io.FileOutputStream(f, true).bufferedWriter(Charsets.UTF_8)
+                    bytesWritten = existing
                 }.onFailure {
                     // 写不了文件不代表整个 App 不能用。
                     // 只留 logcat，不静默吞 —— 这条本身也要能被看到。
@@ -114,6 +120,7 @@ object RLog {
     /** 清空内存里的记录。文件不动 —— 用户点「清空」是清界面，不是删排障证据。 */
     fun clearMemory() {
         memory.clear()
+        memorySize.set(0)
         revisionCounter.incrementAndGet()
     }
 
@@ -122,7 +129,10 @@ object RLog {
         // 三个出口都从这一个点产生，不会出现「内存有、文件没有」。
         val entry = Entry(now, level, tag, msg)
         memory.addFirst(entry)
-        while (memory.size > MAX_MEMORY) memory.pollLast()
+        // 条数用原子计数维护：size 每次 O(n) 遍历整条队列，日志高频时这里最贵
+        if (memorySize.incrementAndGet() > MAX_MEMORY) {
+            if (memory.pollLast() != null) memorySize.decrementAndGet()
+        }
         revisionCounter.incrementAndGet()
 
         // logcat 的 tag 与界面一致，方便在两边搜索同一串内容。

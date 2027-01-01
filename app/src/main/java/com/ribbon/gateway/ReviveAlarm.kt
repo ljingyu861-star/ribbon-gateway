@@ -28,28 +28,25 @@ object ReviveAlarm {
     private val running = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
-     * 开启/关闭「定时唤醒活动任务」。
-     * 关时若还有渠道需要唤醒续期，闹钟保留（只跑续期不跑活动）。
+     * 开启/关闭「定时唤醒后台续期」。
+     * KEY_ALARM_TASK 是总闸：关了就直接取消闹钟，不看渠道级 wake_renew；
+     * 渠道开关只在总闸开着时决定哪些渠道续期。
      *
      * @return 是否真的生效（权限不足时返回 false）
      */
     fun applySetting(ctx: Context, enabled: Boolean): Boolean {
         if (enabled) return ensureScheduled(ctx)
-        val needWakeRenew = runCatching {
-            KeepAlivePrefs.anyChannelWakeRenewOn(ctx)
-        }.getOrDefault(false)
-        if (needWakeRenew) return ensureScheduled(ctx)
         return cancel(ctx)
     }
 
     /**
-     * 按需排闹钟：活动任务或任一渠道唤醒续期需要时才排，都不需要则取消。
+     * 按需排闹钟：总闸开且任一渠道唤醒续期开着才排，否则取消。
      * 间隔读 AutoTaskPrefs.intervalMinutes。已排过会重排（覆盖旧闹钟）。
      */
     fun ensureScheduled(ctx: Context): Boolean {
         if (!needAnything(ctx)) {
             cancel(ctx)
-            RLog.i("ReviveAlarm", "活动任务与唤醒续期都不需要，闹钟已取消")
+            RLog.i("ReviveAlarm", "后台续期总闸关闭或没有渠道需要唤醒续期，闹钟已取消")
             return true
         }
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -78,11 +75,10 @@ object ReviveAlarm {
         }
     }
 
-    /** 启动/开机恢复：闹钟开关或任一渠道唤醒续期开着就重排。 */
+    /** 启动/开机恢复：总闸开着才重排（是否真排由 ensureScheduled 再按渠道开关判）。 */
     fun restoreIfEnabled(ctx: Context) {
         val alarmOn = KeepAlivePrefs.getBool(ctx, KeepAlivePrefs.KEY_ALARM_TASK, false)
-        val wakeRenewOn = runCatching { KeepAlivePrefs.anyChannelWakeRenewOn(ctx) }.getOrDefault(false)
-        if (alarmOn || wakeRenewOn) ensureScheduled(ctx)
+        if (alarmOn) ensureScheduled(ctx)
     }
 
     /** 取消保活闹钟。 */
@@ -101,8 +97,10 @@ object ReviveAlarm {
     fun isScheduled(ctx: Context): Boolean =
         AutoTaskPrefs.nextWakeAt(ctx) > System.currentTimeMillis()
 
+    /** 总闸 KEY_ALARM_TASK && 任一渠道 wake_renew 开着；任一读失败按「不需要」处理，不误排闹钟。 */
     private fun needAnything(ctx: Context): Boolean = runCatching {
-        KeepAlivePrefs.anyChannelWakeRenewOn(ctx)
+        KeepAlivePrefs.getBool(ctx, KeepAlivePrefs.KEY_ALARM_TASK, false) &&
+            KeepAlivePrefs.anyChannelWakeRenewOn(ctx)
     }.getOrDefault(false)
 
     private fun pendingIntent(ctx: Context): PendingIntent {
@@ -145,17 +143,25 @@ object ReviveAlarm {
         RLog.i("ReviveAlarm", "闹钟触发")
 
         // 只做后台续期。自动签到已按用户要求整条删除，签到只保留手动触发。
-        val needWakeRenew = runCatching {
-            KeepAlivePrefs.anyChannelWakeRenewOn(app)
-        }.getOrDefault(false)
+        // 与 needAnything 同一口径：总闸关了就算渠道开关还亮着，也不跑
+        val needWakeRenew = needAnything(app)
         if (!needWakeRenew) {
-            // 开关全关：停链，不再重排
+            // 总闸关或渠道全关：停链，不再重排
             cancel(app)
             runCatching { pending?.finish() }
             return
         }
         // 先排下一次：工作线程执行期间进程被杀，闹钟链也不断
         runCatching { ensureScheduled(app) }
+
+        // 先占 running，再拉起网关：start 失败/抛异常时本轮直接收口，
+        // 不会出现「网关拉了、running 没占上、下一轮又并发跑一遍」
+        if (!running.compareAndSet(false, true)) {
+            RLog.w("ReviveAlarm", "上一轮仍在执行，本轮跳过")
+            ensureScheduled(app)
+            runCatching { pending?.finish() }
+            return
+        }
 
         // 拉起网关。lateinit 未注入时直接读会抛，闹钟可能在 App.onCreate 之前就响
         val gatewayRunning = runCatching {
@@ -164,13 +170,6 @@ object ReviveAlarm {
         if (!gatewayRunning) {
             runCatching { GatewayService.start(app, manual = false) }
                 .onFailure { RLog.e("ReviveAlarm", "拉活失败", it) }
-        }
-
-        if (!running.compareAndSet(false, true)) {
-            RLog.w("ReviveAlarm", "上一轮仍在执行，本轮跳过")
-            ensureScheduled(app)
-            runCatching { pending?.finish() }
-            return
         }
 
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)

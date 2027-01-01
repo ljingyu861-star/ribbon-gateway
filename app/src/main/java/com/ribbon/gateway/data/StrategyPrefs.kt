@@ -284,7 +284,6 @@ object KeepAlivePrefs {
         setBool(ctx, channelKey(channelId, "wake_renew"), on)
     }
 
-    /** 是否有任何渠道开着唤醒续期（避免每次唤醒都遍历全部 prefs）。 */
     /** 是否有渠道开着唤醒续期：默认开，只有显式关掉的才算关。 */
     fun anyChannelWakeRenewOn(ctx: Context): Boolean {
         val all = sp(ctx).all

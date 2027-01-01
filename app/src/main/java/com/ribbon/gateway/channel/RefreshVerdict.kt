@@ -52,8 +52,9 @@ object RefreshVerdict {
         if ("token expired" in t || "token_expired" in t) return true
         if ("invalid_refresh_token" in t) return true
         // 业务码：形如 "code":100002 / "code": 200003
+        // 右侧加数字边界：1000021 这类更长业务码不能命中 100002。
         for (biz in EXPIRED_BIZ) {
-            if (Regex("\"(?:code|status|err_code)\"\\s*:\\s*\"?$biz\"?").containsMatchIn(t)) return true
+            if (Regex("\"(?:code|status|err_code)\"\\s*:\\s*\"?$biz(?![0-9])").containsMatchIn(t)) return true
         }
         return false
     }

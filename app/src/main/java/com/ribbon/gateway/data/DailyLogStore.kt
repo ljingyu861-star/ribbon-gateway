@@ -2,10 +2,8 @@ package com.ribbon.gateway.data
 
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
+import java.util.Calendar
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import org.json.JSONObject
 
 /** 每日请求统计的存储与查询；打点由网关在请求完成时调 [record]。 */
@@ -59,6 +57,9 @@ object DailyLogStore {
     /** 失败原因桶上限：超出归入「其他」。 */
     private const val FAIL_REASON_CAP = 50
 
+    /** 失败原因明细保留天数：与统计页/调试接口的「最近 30 天」口径对齐，更早的清。 */
+    private const val FAIL_REASON_KEEP_DAYS = 30
+
     /** 统计主文件（daily_stats.json）占用字节数；未 attach 或不存在返回 0。 */
     fun statsBytes(): Long {
         val f = file ?: return 0L
@@ -78,17 +79,26 @@ object DailyLogStore {
         return String.format(java.util.Locale.US, "%.1f %s", v, units[i])
     }
 
-    /** 清空小时桶与失败原因明细，保留按天汇总。先落盘成功再清内存，失败不清。 */
+    /**
+     * 清空小时桶（日志窗口）与 30 天前的失败原因明细，保留按天汇总与最近 30 天的失败原因。
+     * 先落盘成功再清内存，失败不清。
+     */
     fun cleanDetail(): Boolean {
         // 当前内存数据先成功落盘，失败直接中止（内存不动）
         if (!flush()) return false
+        // 小时桶只服务「今日分布」，整窗清；失败原因要留给 30 天统计用，
+        // 只清今天之前、且已不在最近 30 天窗口里的那些天
+        val cutoff = dayKey(TimeSource.millis() - (FAIL_REASON_KEEP_DAYS - 1) * 86_400_000L)
         synchronized(lock) {
             hourBuckets.clear()
             hourOkBuckets.clear()
             hourWarnBuckets.clear()
             hourSeqBuckets.clear()
             days.keys.toList().forEach { k ->
-                days[k] = days[k]?.copy(failReasons = emptyMap()) ?: return@forEach
+                if (k >= cutoff) return@forEach
+                val d = days[k] ?: return@forEach
+                if (d.failReasons.isEmpty()) return@forEach
+                days[k] = d.copy(failReasons = emptyMap())
             }
             changeVersion++
             dirty = true
@@ -364,9 +374,9 @@ object DailyLogStore {
     }
 
     private fun hourOf(ms: Long): Int {
-        val cal = java.util.Calendar.getInstance()
+        val cal = Calendar.getInstance()
         cal.timeInMillis = ms
-        return cal.get(java.util.Calendar.HOUR_OF_DAY)
+        return cal.get(Calendar.HOUR_OF_DAY)
     }
 
     /** 最近 n 天的汇总，今天在前，按日历天切分。 */
@@ -404,8 +414,15 @@ object DailyLogStore {
     /** 今日逐小时 (起始毫秒, 总数, 成功数, 警告数)，趋势柱按三段上色。 */
     fun todayHourQuads(nowMs: Long = TimeSource.millis()): List<HourStat> {
         val today = dayKey(nowMs)
+        // 当天 00:00：用 Calendar 算，不再 new SimpleDateFormat 再 parse 回去
         val startOfDay = runCatching {
-            SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(today)?.time ?: 0L
+            Calendar.getInstance().apply {
+                timeInMillis = nowMs
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
         }.getOrDefault(0L)
         synchronized(lock) {
             val buckets = hourBuckets[today]
@@ -424,8 +441,8 @@ object DailyLogStore {
         }
     }
 
-    private fun dayKey(ms: Long): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
+    /** 日期键复用 StrategyPrefs.kt 里线程安全的 DayKey，不再每次 new SimpleDateFormat。 */
+    private fun dayKey(ms: Long): String = DayKey.of(ms)
 }
 
 /** 一个时间桶的成败拆分；seq 是按发生顺序的状态码（0成功 1警告 2失败），趋势柱按时间从下往上堆色。 */

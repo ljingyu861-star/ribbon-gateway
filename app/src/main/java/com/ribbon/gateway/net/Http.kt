@@ -22,8 +22,9 @@ object Http {
         .readTimeout(25, TimeUnit.SECONDS)
         // 写超时 120 秒：500K 上下文请求体约 2MB，慢网络上传需要时间
         .writeTimeout(120, TimeUnit.SECONDS)
-        // 调用超时 0 = 不限。流式响应的读超时单独控制
-        .callTimeout(0, TimeUnit.MILLISECONDS)
+        // 调用总时限 120 秒：非流式请求（登录/签到/额度/续期）没有理由跑这么久；
+        // 协程取消对阻塞 execute 无效，这是孤儿请求唯一的硬上限
+        .callTimeout(120, TimeUnit.SECONDS)
         // 失败重连：连接抖动时 OkHttp 内部先重试一次，减少无谓换号
         .retryOnConnectionFailure(true)
         .build()
@@ -31,6 +32,8 @@ object Http {
     /** 流式对话专用：读超时不限，长思考（数分钟静默推理）不被掐断。 */
     val chatClient: OkHttpClient = client.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        // newBuilder 会继承 120s 总时限，流式对话必须显式覆盖回 0
+        .callTimeout(0, TimeUnit.MILLISECONDS)
         // 固定 HTTP/1.1：与 TRAE 官方客户端一致，避开 h2 协商。
         // 注：上游是否拒绝 h2 未能证实——本机测试环境不支持 h2 出站
         // （对照组 www.baidu.com 同样回 ERR_HTTP2_ERROR），所以这一条是保守取值，

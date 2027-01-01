@@ -30,7 +30,6 @@ class WebLoginActivity : android.app.Activity() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_CALLBACK_PREFIX = "callback_prefix"
         const val EXTRA_CALLBACK_URL = "callback_url"
-        const val EXTRA_KEEP_OPEN = "keep_open"
         const val EXTRA_REAL_UA = "real_ua"
         const val EXTRA_SKIP_ENV_INJECT = "skip_env_inject"
         const val EXTRA_POLL_ONLY = "poll_only"
@@ -51,7 +50,6 @@ class WebLoginActivity : android.app.Activity() {
         const val EXTRA_SSO_TICKET_KEYS = "sso_ticket_keys"
 
         const val EXTRA_COOKIE_EVIDENCE_HOST = "cookie_evidence_host"
-        const val EXTRA_CALLER_LISTENS = "caller_listens"
 
         const val COOKIE_EVIDENCE_PREFIX = "trae-cookie:"
 
@@ -87,14 +85,6 @@ class WebLoginActivity : android.app.Activity() {
         @Volatile private var pendingResult: ((String?) -> Unit)? = null
         private val resultClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile private var pendingCaptured: ((String?) -> Unit)? = null
-
-        fun flushPending() {
-            pendingResult = null
-            resultClaimed.set(false)
-            pendingCaptured = null
-            cookieValidator = null
-            clearEvidenceValidators()
-        }
 
         private fun clearEvidenceValidators() {
             evidenceValidator = null
@@ -192,7 +182,6 @@ class WebLoginActivity : android.app.Activity() {
         fun start(
             host: Activity, url: String, title: String,
             callbackPrefix: String,
-            keepOpenOnCallback: Boolean = false,
             realUserAgent: Boolean = true,
             desktopUa: Boolean = false,
             expectState: String = "",
@@ -201,7 +190,6 @@ class WebLoginActivity : android.app.Activity() {
             ssoHopHost: String = "",
             ssoTicketKeys: String = "",
             cookieEvidenceHost: String = "",
-            callerListens: Boolean = false,
             pollOnly: Boolean = false,
             onResult: (String?) -> Unit
         ) {
@@ -229,9 +217,8 @@ class WebLoginActivity : android.app.Activity() {
                 pendingResult = onResult
             }
             runCatching {
-            host.startActivity(
-                intent(host, url, title, callbackPrefix)
-                    .putExtra(EXTRA_KEEP_OPEN, keepOpenOnCallback)
+                host.startActivity(
+                    intent(host, url, title, callbackPrefix)
                     .putExtra(EXTRA_REAL_UA, realUserAgent)
                     .putExtra(EXTRA_DESKTOP_UA, desktopUa)
                     .putExtra(EXTRA_EXPECT_STATE, expectState)
@@ -240,22 +227,11 @@ class WebLoginActivity : android.app.Activity() {
                     .putExtra(EXTRA_SSO_HOP_HOST, ssoHopHost)
                     .putExtra(EXTRA_SSO_TICKET_KEYS, ssoTicketKeys)
                     .putExtra(EXTRA_COOKIE_EVIDENCE_HOST, cookieEvidenceHost)
-                    .putExtra(EXTRA_CALLER_LISTENS, callerListens)
                     .putExtra(EXTRA_POLL_ONLY, pollOnly))
             }.onFailure { deliver(null) }
         }
 
         @Volatile private var current: WebLoginActivity? = null
-
-        fun closeCurrent() {
-            val a = current
-            if (a == null || a.isFinishing || a.isDestroyed) {
-                // 授权页已不在：复位单飞锁，避免下次登录被「已有一个登录在进行中」拒绝
-                flushPending()
-                return
-            }
-            runCatching { a.finish() }
-        }
 
         fun isAlive(): Boolean = runCatching {
             val a = current ?: return false
@@ -451,8 +427,6 @@ class WebLoginActivity : android.app.Activity() {
     private var startUrl = ""
     private var callbackPrefix = ""
 
-    private var keepOpenOnCallback = false
-
     private var realUa = true
 
     /** 跳过环境一致性注入：风控检测 defineProperty 痕迹的渠道用。 */
@@ -592,60 +566,11 @@ class WebLoginActivity : android.app.Activity() {
 
     @Volatile private var capturedBody: String? = null
 
-    private var callerListens: Boolean = false
-
     private val navLog = ArrayList<String>()
 
     private val apiCalls = ArrayList<String>()
 
     private val diag = StringBuilder()
-
-    private var callbackServer: java.net.ServerSocket? = null
-    private var callbackServerThread: Thread? = null
-
-    private fun startCallbackServer(port: Int) {
-        if (callbackServer != null) return
-        if (port <= 0) return
-        // bind 与挑端口之间有时间窗：失败换临时端口重试，最多 3 次。
-        // 换了端口后 loopback 拦截按路径放行（isLoopbackCallback 只比路径），
-        // 但授权 URL 里的端口已固定，所以只在 bind 失败时才换。
-        var ss: java.net.ServerSocket? = null
-        var boundPort = port
-        for (attempt in 1..3) {
-            val r = runCatching {
-                java.net.ServerSocket().apply {
-                    reuseAddress = true
-                    bind(java.net.InetSocketAddress(
-                        java.net.InetAddress.getByName("127.0.0.1"), boundPort))
-                }
-            }
-            if (r.isSuccess) { ss = r.getOrNull(); break }
-            appendDiag("LOCAL 回调服务 bind 失败（第 $attempt 次）：" +
-                r.exceptionOrNull()?.javaClass?.simpleName)
-            if (attempt < 3) {
-                // 换系统临时端口再试；仍失败则下轮继续换
-                boundPort = runCatching {
-                    java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
-                        .use { it.localPort }
-                }.getOrDefault(0)
-                if (boundPort <= 0) break
-            }
-        }
-        val server = ss
-        if (server == null) {
-            appendDiag("LOCAL 回调服务启动失败（已重试 3 次），本次登录只能走 cookie 兜底")
-            return
-        }
-        callbackServer = server
-        callbackServerThread = Thread({
-            while (callbackServer?.isClosed == false) {
-                val sock = try { server.accept() } catch (e: Exception) { break }
-                runCatching { handleCallbackSocket(sock) }
-            }
-        }, "wb-callback-http").apply { isDaemon = true; start() }
-        appendDiag("LOCAL 回调服务已启动 127.0.0.1:$boundPort" +
-            if (expectState.isNotEmpty() || expectTrace.isNotEmpty()) " · 会话绑定已启用" else "")
-    }
 
     /** 回调归属校验：state 或 trace 必须与本次登录会话一致。 */
     private fun callbackBindingOk(uri: android.net.Uri): Boolean {
@@ -660,134 +585,9 @@ class WebLoginActivity : android.app.Activity() {
         return false
     }
 
-    private fun writeHttp(sock: java.net.Socket, code: Int, body: String, cors: String = "") {
-        val bytes = body.toByteArray(Charsets.UTF_8)
-        val reason = when (code) {
-            204 -> "No Content"
-            200 -> "OK"
-            403 -> "Forbidden"
-            405 -> "Method Not Allowed"
-            else -> "OK"
-        }
-        val resp = "HTTP/1.1 " + code + " " + reason + "\r\n" +
-            "Content-Type: text/html; charset=utf-8\r\n" +
-            "Content-Length: " + bytes.size + "\r\n" +
-            "Cache-Control: no-store\r\n" +
-            cors +
-            "Connection: close\r\n\r\n"
-        val out = sock.getOutputStream()
-        out.write(resp.toByteArray(Charsets.UTF_8))
-        out.write(bytes)
-        out.flush()
-    }
-
-    private fun stopCallbackServer() {
-        runCatching { callbackServer?.close() }
-        callbackServer = null
-        callbackServerThread = null
-    }
-
-    private fun callbackDoneBody(): String =
-        "<!doctype html><meta charset=utf-8>" +
-            "<title>登录完成</title>" +
-            "<div style=\"font:16px -apple-system,sans-serif;padding:48px 24px;text-align:center\">" +
-            "<h2 style=\"font-size:20px\">登录完成</h2>" +
-            "<p style=\"color:#888\">可以关掉这个页面，回到 App 继续。</p></div>"
-
-    private fun callbackDeniedBody(): String =
-        "<!doctype html><meta charset=utf-8>" +
-            "<title>已拒绝</title>" +
-            "<div style=\"font:16px -apple-system,sans-serif;padding:48px 24px;text-align:center\">" +
-            "<h2 style=\"font-size:20px\">已拒绝这次回调</h2>" +
-            "<p style=\"color:#888\">回调缺少本次登录的会话令牌，请回到 App 重新发起登录。</p></div>"
-
-    private fun corsEchoOrigin(origin: String): String {
-        if (origin.isEmpty()) return ""
-        if (origin.indexOf('\r') >= 0 || origin.indexOf('\n') >= 0 || origin.indexOf(' ') >= 0) return ""
-        val uri = runCatching { java.net.URI(origin) }.getOrNull() ?: return ""
-        val scheme = uri.scheme?.lowercase().orEmpty()
-        val host = uri.host?.lowercase().orEmpty()
-        if (host.isEmpty()) return ""
-        if (host != "127.0.0.1" && host != "localhost" && host != "::1") {
-            if (scheme != "https") return ""
-            val bare = host.removePrefix("www.")
-            val roots = trustedBridgeHosts()
-            if (roots.none { it.isNotEmpty() && (bare == it || host.endsWith("." + it)) }) return ""
-        }
-        val port = uri.port
-        return scheme + "://" + host + if (port > 0) ":" + port else ""
-    }
-
-    private fun corsHeaders(origin: String, requestedHeaders: String = ""): String {
-        val echo = corsEchoOrigin(origin)
-        if (echo.isEmpty()) return ""
-        val asked = requestedHeaders.filter { it != '\r' && it != '\n' }.take(512)
-        val allowHeaders = asked.ifEmpty { "Content-Type, Authorization, X-Requested-With" }
-        return "Access-Control-Allow-Origin: " + echo + "\r\n" +
-            "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
-            "Access-Control-Allow-Headers: " + allowHeaders + "\r\n" +
-            "Access-Control-Allow-Credentials: true\r\n" +
-            "Access-Control-Allow-Private-Network: true\r\n" +
-            "Access-Control-Max-Age: 600\r\n" +
-            "Vary: Origin\r\n"
-    }
-
-    private fun handleCallbackSocket(sock: java.net.Socket) {
-        sock.use { s ->
-            s.soTimeout = 5000
-            val input = s.getInputStream().bufferedReader()
-            val requestLine = input.readLine().orEmpty()
-            val parts = requestLine.split(' ')
-            val method = parts.getOrNull(0).orEmpty().uppercase()
-            val path = parts.getOrNull(1).orEmpty()
-            if (path.isEmpty()) return
-            var origin = ""
-            var wantHeaders = ""
-            while (true) {
-                val line = input.readLine() ?: break
-                if (line.isEmpty()) break
-                val sep = line.indexOf(':')
-                if (sep <= 0) continue
-                val name = line.substring(0, sep).trim()
-                val value = line.substring(sep + 1).trim()
-                if (origin.isEmpty() && name.equals("Origin", true)) origin = value
-                if (wantHeaders.isEmpty() &&
-                    name.equals("Access-Control-Request-Headers", true)
-                ) {
-                    wantHeaders = value
-                }
-            }
-            val pathOnly = path.substringBefore('?').take(120)
-            val full = "http://127.0.0.1:" + (callbackServer?.localPort ?: 0) + path
-            val cors = corsHeaders(origin, wantHeaders)
-            appendDiag("LOCAL 收到 $method $pathOnly")
-            if (origin.isNotEmpty()) appendDiag("LOCAL Origin=$origin")
-            appendDiag("LOCAL CORS=" + if (cors.isEmpty()) "无" else "已回显")
-
-            if (method == "OPTIONS") {
-                runCatching { writeHttp(s, 204, "", cors) }
-                return
-            }
-
-            val uri = runCatching { full.toUri() }.getOrNull()
-            if (uri == null || !callbackBindingOk(uri)) {
-                appendDiag("LOCAL 回调没有本次登录会话的令牌，已拒绝交付")
-                runCatching { writeHttp(s, 403, callbackDeniedBody(), cors) }
-                return
-            }
-
-            runCatching { writeHttp(s, 200, callbackDoneBody(), cors) }
-            runOnUiThread { runCatching { intercept(full) } }
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        current?.let { prev ->
-            if (prev !== this) {
-                runCatching { prev.stopCallbackServer() }
-            }
-        }
         current = this
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
@@ -807,12 +607,10 @@ class WebLoginActivity : android.app.Activity() {
         val extras = intent
         startUrl = extras?.getStringExtra(EXTRA_URL).orEmpty()
         callbackPrefix = extras?.getStringExtra(EXTRA_CALLBACK_PREFIX).orEmpty()
-        keepOpenOnCallback = extras?.getBooleanExtra(EXTRA_KEEP_OPEN, false) == true
         realUa = extras?.getBooleanExtra(EXTRA_REAL_UA, true) != false
         skipEnvInject = extras?.getBooleanExtra(EXTRA_SKIP_ENV_INJECT, false) == true
         pollOnly = extras?.getBooleanExtra(EXTRA_POLL_ONLY, false) == true
         desktopUa = extras?.getBooleanExtra(EXTRA_DESKTOP_UA, false) == true
-        callerListens = extras?.getBooleanExtra(EXTRA_CALLER_LISTENS, false) == true
         expectState = extras?.getStringExtra(EXTRA_EXPECT_STATE).orEmpty()
         expectTrace = extras?.getStringExtra(EXTRA_EXPECT_TRACE).orEmpty()
         mirrorLog = extras?.getBooleanExtra(EXTRA_MIRROR_LOG, false) == true
@@ -873,10 +671,10 @@ class WebLoginActivity : android.app.Activity() {
         v.findViewById<TextView>(R.id.btn_close).setOnClickListener { cancelAndFinish() }
         val btnDone = v.findViewById<TextView>(R.id.btn_done)
         if (pollOnly) {
-            // poll 型：页内完成授权后点「确认登录」交付，换票由渠道自己轮询
+            // poll 型：页内完成授权后点「确认登录」按「已完成」收尾（不是取消），换票由渠道自己轮询
             btnDone.visibility = View.VISIBLE
             btnDone.text = "确认登录"
-            btnDone.setOnClickListener { cancelAndFinish() }
+            btnDone.setOnClickListener { finishWithCaptured("") }
         }
         if (cookieEvidenceHost.isNotEmpty() && !captureMode && cookieDomain.isEmpty()) {
             btnDone.visibility = View.VISIBLE
@@ -977,10 +775,6 @@ class WebLoginActivity : android.app.Activity() {
         if (startUrl.isBlank()) {
             showError("缺少授权地址 · url")
         } else {
-            runCatching {
-                val p = callbackPrefix.toUri().port
-                if (p > 0 && !callerListens) startCallbackServer(p)
-            }
             web.loadUrl(startUrl)
         }
 
@@ -1229,7 +1023,7 @@ class WebLoginActivity : android.app.Activity() {
         }
 
         @JavascriptInterface
-        fun onAuthHeader(nonce: String?, value: String?) {
+        fun onAuthHeader(nonce: String?, value: String?, url: String? = null) {
             if (!nonceOk(nonce)) return
             if (capturedBody != null || value.isNullOrEmpty()) return
             if (!isBridgeCallTrusted()) { appendDiag("onAuthHeader 来源不可信，已忽略"); return }
@@ -1241,10 +1035,20 @@ class WebLoginActivity : android.app.Activity() {
                 appendDiag("onAuthHeader 忽略 · Cookie 模式渠道不自动完成")
                 return
             }
+            // 与 onApiResponse 同口径：先按 interceptApis 过滤来源，再排除访客 token
+            if (interceptApis.isNotEmpty() &&
+                interceptApis.none { url?.contains(it) == true }) return
             val token = value.removePrefix("Bearer ").removePrefix("bearer ").trim()
             if (token.length < 20) return
+            if (isVisitorToken(token)) {
+                runOnUiThread { appendDiag("忽略访客 Authorization · 来源 $url") }
+                return
+            }
             capturedBody = token
-            runOnUiThread { finishWithCaptured("{\"access_token\":\"$token\"}") }
+            runOnUiThread {
+                appendDiag("CAPTURED(Authorization) url=${url?.take(70)} len=${token.length}")
+                finishWithCaptured("{\"access_token\":\"$token\"}")
+            }
         }
 
         @JavascriptInterface
@@ -1310,12 +1114,12 @@ class WebLoginActivity : android.app.Activity() {
   }
   // ⚠ 拦请求头：页面登录后必然发带 Authorization 的请求，
   // 从这里抓 token 不受 httpOnly cookie 限制，最可靠
-  try {
+    try {
     var SRH = XMLHttpRequest.prototype.setRequestHeader;
     XMLHttpRequest.prototype.setRequestHeader = function(k, v){
       try {
         if (k && String(k).toLowerCase() === 'authorization' && v && String(v).length > 24) {
-          AndroidBridge.onAuthHeader(N, String(v));
+          AndroidBridge.onAuthHeader(N, String(v), String(this.__u || ''));
         }
       } catch (e) {}
       return SRH.apply(this, arguments);
@@ -1324,20 +1128,21 @@ class WebLoginActivity : android.app.Activity() {
   try {
     var OFH = window.fetch;
     if (OFH) {
-      window.fetch = function(input, init){
-        try {
-          var h = (init && init.headers) || (input && input.headers);
-          if (h) {
-            if (typeof h.get === 'function') {
-              var av = h.get('authorization') || h.get('Authorization');
-              if (av) AndroidBridge.onAuthHeader(N, String(av));
-            } else if (typeof h === 'object') {
-              for (var kk in h) {
-                if (kk.toLowerCase() === 'authorization' && h[kk]) {
-                  AndroidBridge.onAuthHeader(N, String(h[kk]));
+          window.fetch = function(input, init){
+            try {
+              var h = (init && init.headers) || (input && input.headers);
+              if (h) {
+                var fu = (typeof input === 'string') ? input : (input && input.url) || '';
+                if (typeof h.get === 'function') {
+                  var av = h.get('authorization') || h.get('Authorization');
+                  if (av) AndroidBridge.onAuthHeader(N, String(av), String(fu));
+                } else if (typeof h === 'object') {
+                  for (var kk in h) {
+                    if (kk.toLowerCase() === 'authorization' && h[kk]) {
+                      AndroidBridge.onAuthHeader(N, String(h[kk]), String(fu));
+                    }
+                  }
                 }
-              }
-            }
           }
         } catch (e) {}
         return OFH.apply(this, arguments);
@@ -1553,11 +1358,21 @@ class WebLoginActivity : android.app.Activity() {
     }
 
     private fun logNav(entry: String) {
-        val line = entry.replace("https://xiaohuanxiong.com", "").take(56)
+        // 只记 scheme://host/path：query 里常带 code/state/refreshToken 等一次性票，不进诊断
+        val line = entry.let { e ->
+            val verb = e.substringBefore(' ', "")
+            val url = e.substringAfter(' ', "")
+            val uri = runCatching { android.net.Uri.parse(url) }.getOrNull()
+            val bare = if (uri != null && uri.scheme != null && uri.host != null) {
+                uri.scheme + "://" + uri.host + (uri.port.takeIf { it > 0 }?.let { ":$it" } ?: "") +
+                    (uri.encodedPath ?: "")
+            } else url.substringBefore('?')
+            if (verb.isEmpty()) bare else verb + " " + bare
+        }.replace("https://xiaohuanxiong.com", "").take(56)
         if (navLog.lastOrNull() == line) return
         navLog.add(line)
         while (navLog.size > 8) navLog.removeAt(0)
-        appendDiag("NAV " + entry)
+        appendDiag("NAV " + line)
     }
 
     private fun appendDiag(line: String) {
@@ -1574,6 +1389,11 @@ class WebLoginActivity : android.app.Activity() {
 
     private fun redactSecrets(s: String): String {
         var out = s
+        // 先按查询键脱敏：URL 里的 code/state/ticket/refreshToken 等一次性票，不区分大小写
+        out = Regex(
+            "([?&](?:code|state|ticket|data|userJwt|refreshToken|loginTraceI[dD]|access_token|token)=)[^&\\s]+",
+            RegexOption.IGNORE_CASE,
+        ).replace(out) { m -> m.groupValues[1] + "<redacted>" }
         out = Regex("eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{4,}")
             .replace(out) { "<JWT已脱敏:${it.value.length}>" }
         out = Regex(
@@ -2146,6 +1966,8 @@ class WebLoginActivity : android.app.Activity() {
     }
 
     private fun finishWithCaptured(body: String) {
+        // JS 回调 / 存储转储 / 延时任务都可能在页面销毁后才到达，此时不再 setResult/finish
+        if (isFinishing || isDestroyed) return
         if (delivered) return
         delivered = true
         val withCookie = if (captureCookieDomain.isNotEmpty()) {
@@ -2283,16 +2105,6 @@ class WebLoginActivity : android.app.Activity() {
     private fun intercept(url: String): Boolean {
         if (url.isEmpty()) return false
 
-
-        if (urlCredKeys.isNotEmpty()) {
-            val hit = urlCredKeys.any { url.contains("$it=") }
-            if (hit && !delivered) {
-                appendDiag("URL 凭据命中：${url.take(120)}")
-                finishWithCaptured(url)
-                return true
-            }
-        }
-
         if (classifyCallback(url) == CallbackKind.SSO_HOP) {
             // SSO 中转页两种形态：
             // ① 只带 code：给上游服务端消费的一次性票据，必须放行让中转脚本跳回授权页
@@ -2327,6 +2139,21 @@ class WebLoginActivity : android.app.Activity() {
             statusView.setTextColor(getColor(R.color.text_secondary))
             return false
         }
+
+        // 放在 classifyCallback 之后：SSO 中转的放行/拦下判定优先于通用键匹配，
+        // 否则中转里只带 code 的形态会在这里被当成凭据提前交付
+        if (urlCredKeys.isNotEmpty()) {
+            // 按 [?&]key= 边界匹配，避免 code= 命中 authcode= 之类的子串
+            val hit = urlCredKeys.any { key ->
+                Regex("(?:[?&]|^)" + Regex.escape(key) + "=").containsMatchIn(url)
+            }
+            if (hit && !delivered) {
+                appendDiag("URL 凭据命中：${url.take(120)}")
+                finishWithCaptured(url)
+                return true
+            }
+        }
+
         if (callbackPrefix.isEmpty()) return false
         if (!url.startsWith(callbackPrefix)) return false
         appendDiag("CB 命中 loopback 回调")
@@ -2343,29 +2170,9 @@ class WebLoginActivity : android.app.Activity() {
             delivered = true
             setResult(RESULT_OK, Intent().putExtra(EXTRA_CALLBACK_URL, url))
             deliver(url)
-            if (keepOpenOnCallback) {
-                com.ribbon.gateway.core.RLog.i(
-                    "WebLogin", "登录回调放行给云端: " + redactSecrets(url))
-                showCallbackDone()
-                return false
-            }
             finish()
         }
         return true
-    }
-
-    private fun showCallbackDone() {
-        runCatching {
-            statusView.visibility = View.VISIBLE
-            statusView.text = "授权成功，正在完成登录…"
-            statusView.setTextColor(getColor(R.color.text_secondary))
-        }
-        web.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            statusView.visibility = View.VISIBLE
-            statusView.text = getString(R.string.weblogin_auth_done_not_finished)
-            statusView.setTextColor(getColor(R.color.warn))
-        }, 60_000)
     }
 
     private fun cancelAndFinish() {
@@ -2552,7 +2359,6 @@ class WebLoginActivity : android.app.Activity() {
     }
 
     override fun onDestroy() {
-        stopCallbackServer()
         val wasCurrent = current === this
         if (wasCurrent) current = null
         if (this::web.isInitialized) {

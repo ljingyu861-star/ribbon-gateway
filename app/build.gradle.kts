@@ -11,10 +11,11 @@ plugins {
 //    RIBBON_STORE_FILE / RIBBON_STORE_PASSWORD / RIBBON_KEY_ALIAS / RIBBON_KEY_PASSWORD
 // ═══════════════════════════════════════════════════════════════════════
 
-// 只有真正构建 release 变体的任务才要求 keystore。
+// 只有真正产出 release 包的任务才要求 keystore；lintRelease / testReleaseUnitTest 等
+// 只检查不签名，不能被「名字含 release」误伤成强制 keystore。
 val releaseSigningRequired = gradle.startParameter.taskNames
     .map { it.substringAfterLast(':').lowercase() }
-    .any { it.contains("release") }
+    .any { it in setOf("assemblerelease", "bundlerelease", "packagerelease") }
 
 fun signingValue(key: String): String =
     System.getenv(key)?.takeIf { it.isNotBlank() }

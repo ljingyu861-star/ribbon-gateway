@@ -188,7 +188,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** Cookie 换 Bearer：GET /api/dumate/app/token/get。 */
-    private fun fetchToken(account: Account): DumateToken {
+    private suspend fun fetchToken(account: Account): DumateToken {
         // 登录探测用的临时账号不往错误面板写，避免留下假账号条目
         val reportUid = if (account.uid == "dumate-probe") null else account.uid
         fun report(msg: String) {
@@ -204,26 +204,25 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             .get()
             .build()
         return try {
-            val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
+            val resp = Http.client.newCall(req).executeCancellable()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
-                // 5xx 是上游临时故障；401 是上游明确拒绝（cookie 失效）；
-                // 403/429 是接入层限流/拦截（同一文件 chat 路径把 403 判 PolicyBlocked、
-                // 429 判限流），换票阶段判成「凭据失效」会把好账号标死，且 chatOnce 的
-                // 401 重试救不回来（换票阶段就返回了）。
+                // 只有 401 才是上游明确拒绝（登录态失效）；其余（400 参数 / 404 端点 /
+                // 403、429 接入层限流拦截 / 5xx 临时故障）一律 Transient，
+                // 判成 Rejected 会标死好账号，且 chatOnce 的 401 重试救不回来。
                 val e = "取 token 失败 HTTP " + code + " " + text.take(120)
-                val transientCode = code >= 500 || code == 403 || code == 429
-                return if (transientCode) transient(e) else rejected(e)
+                return if (code == 401) rejected(e) else transient(e)
             }
             val root = runCatching { JSONObject(text) }.getOrNull()
                 ?: return transient("取 token 返回非 JSON：" + text.take(120))
             if (root.has("code") && !root.isNull("code") &&
                 root.optInt("code", OK_CODE) != OK_CODE
             ) {
-                return rejected("取 token 业务码 " + root.optInt("code") + "：" +
-                    root.optString("message").take(80))
+                val biz = root.optInt("code")
+                val e = "取 token 业务码 " + biz + "：" + root.optString("message").take(80)
+                // 业务码只有明确表示登录态失效（10001 / 401 类）才 Rejected，其它归 Transient。
+                return if (biz == 10001 || biz == 401) rejected(e) else transient(e)
             }
             val r = root.optJSONObject("result")
             val token = r?.optString("token").orEmpty()
@@ -255,7 +254,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     private val tokenLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
     /** 取可用的 Bearer：缓存未过期用缓存；换新票后原子写回账号池。 */
-    private fun ensureToken(account: Account, force: Boolean): DumateToken {
+    private suspend fun ensureToken(account: Account, force: Boolean): DumateToken {
         val skew = 5 * 60_000L
         fun fresh(a: Account): Boolean =
             a.accessToken.isNotEmpty() && a.expiresAtMs - skew > TimeSource.millis()
@@ -389,6 +388,8 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             is String -> rawCode.trim().toIntOrNull()
             else -> null
         }
+        // 上游明确说「请求校验不通过」时以它为准（ErrorClassifier → Unknown），HTTP 码短路不得绕过。
+        if (text.lowercase().contains("request_validation")) return ErrorKind.Unknown
         return when {
             strCode == "points_exceeded" || numCode == -1001 -> ErrorKind.Quota
             strCode == "invalid_model" || numCode == -1002 -> ErrorKind.ModelGone
@@ -491,10 +492,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 .get()
                 .build()
             try {
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
+                val resp = Http.client.newCall(req).executeCancellable()
                 val code = resp.code
-                resp.close()
+                val text = resp.use { it.body?.string().orEmpty() }
                 if (code !in 200..299) {
                     ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS,
                         "HTTP " + code + " " + text.take(120))
@@ -555,7 +555,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** 网页接口 GET。失败原因随返回值带回，不走共享变量（并发会串号）。 */
-    private fun webGet(account: Account, url: String, operation: String): DumateWeb {
+    private suspend fun webGet(account: Account, url: String, operation: String): DumateWeb {
         val req = Request.Builder()
             .url(url)
             .headers(webHeaders(account).toHeaders())
@@ -565,7 +565,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** 网页接口 POST。失败原因随返回值带回。 */
-    private fun webPost(
+    private suspend fun webPost(
         account: Account,
         url: String,
         body: JSONObject,
@@ -581,7 +581,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** 发请求并校验 HTTP / 业务码。 */
-    private fun executeWeb(
+    private suspend fun executeWeb(
         account: Account,
         req: Request,
         operation: String,
@@ -591,10 +591,9 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             return DumateWeb.Failed(http, error)
         }
         return try {
-            val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
+            val resp = Http.client.newCall(req).executeCancellable()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) return fail(code, "HTTP " + code + " " + text.take(120))
             val root = runCatching { JSONObject(text) }.getOrNull()
                 ?: return fail(0, "响应不是 JSON：" + text.take(120))

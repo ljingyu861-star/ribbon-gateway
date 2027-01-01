@@ -207,7 +207,11 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     /** 对话：OpenAI 体转 Anthropic Messages 体后发往 mavis 网关，响应流转回 OpenAI chunk。 */    override suspend fun chat(account: Account, body: JSONObject): ChatResult {
         val model = body.optString("model", FALLBACK_MODEL)
-        val anthropic = buildAnthropicBody(body, model)
+        val anthropic = try {
+            buildAnthropicBody(body, model)
+        } catch (e: ParamReject) {
+            return ChatResult.Failed(code = 400, kind = ErrorKind.ParamError, message = e.message ?: "参数错误")
+        }
         val raw = anthropic.toString().toByteArray(Charsets.UTF_8)
         val req = Request.Builder()
             .url(BASE + EP_CHAT)
@@ -254,15 +258,20 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val o = runCatching { JSONObject(text) }.getOrNull()
         val biz = o?.optJSONObject("base_resp")?.optInt("status_code", -1)
             ?.takeIf { it >= 0 } ?: o?.optInt("code", -1)?.takeIf { it >= 0 } ?: -1
-        return when {
-            biz == 402 || http == 402 -> ErrorKind.Quota
-            biz == 2013 -> ErrorKind.ParamError
-            biz == 429 || http == 429 -> ErrorKind.RateLimited
-            biz == 401 || http == 401 -> ErrorKind.AuthInvalid
-            http == 403 -> ErrorKind.RateLimited
-            else -> ErrorClassifier.classify(http, text)
-        }
+            return when {
+                biz == 402 || http == 402 -> ErrorKind.Quota
+                biz == 2013 -> ErrorKind.ParamError
+                biz == 429 || http == 429 -> ErrorKind.RateLimited
+                biz == 401 || http == 401 -> ErrorKind.AuthInvalid
+                // 403：模型级（无该模型权限）交给 ErrorClassifier 判 ModelGone；
+                // 其余裸 403 是接入层限流/拦截，判限流不判凭据失效。
+                http == 403 && "model" !in text.lowercase() -> ErrorKind.RateLimited
+                else -> ErrorClassifier.classify(http, text)
+            }
     }
+
+    /** 请求体无法按协议转换（客户端参数错误），对话直接回 ParamError。 */
+    private class ParamReject(message: String) : RuntimeException(message)
 
     private fun isSse(contentType: String?): Boolean =
         contentType?.lowercase()?.contains("text/event-stream") == true
@@ -317,7 +326,9 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                             val fn = tc.optJSONObject("function") ?: continue
                             val args = fn.optString("arguments")
                             val input = if (args.isEmpty()) JSONObject() else {
-                                runCatching { JSONObject(args) }.getOrDefault(JSONObject())
+                                runCatching { JSONObject(args) }.getOrElse {
+                                    throw ParamReject("tool_calls.arguments 非法 JSON")
+                                }
                             }
                             blocks.put(JSONObject()
                                 .put("type", "tool_use")
@@ -522,7 +533,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
         }
 
-        /** 关闭转换流时同时关闭上游网络流。 */
+        /** 关闭转换流时同时关闭上游网络流；之后的 read() 一律返回 -1。 */
         override fun close() {
             finished = true
             runCatching { source.close() }
@@ -532,6 +543,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (len == 0) return 0
             while (pos >= buf.size) {
+                if (finished) return -1
                 val next = nextFrame() ?: return -1
                 buf = next
                 pos = 0
@@ -542,9 +554,39 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             return n
         }
 
+        /** 上游断流：下游收到一帧明确的错误 chunk，而不是干净的 EOF。 */
+        private fun errorFrame(message: String): ByteArray {
+            val o = JSONObject()
+                .put("id", id)
+                .put("object", "chat.completion.chunk")
+                .put("created", created)
+                .put("model", model)
+                .put("choices", JSONArray().put(JSONObject()
+                    .put("index", 0)
+                    .put("delta", JSONObject())
+                    .put("finish_reason", JSONObject.NULL)))
+                .put("error", JSONObject()
+                    .put("message", message)
+                    .put("type", "upstream_error"))
+            return ("data: $o\n\n").toByteArray(Charsets.UTF_8)
+        }
+
         private fun nextFrame(): ByteArray? {
-            while (!finished && events.hasNext()) {
-                val event = events.next()
+            while (!finished) {
+                val event = try {
+                    if (!events.hasNext()) return null
+                    events.next()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Sequence 迭代器会把底层 IOException 包成 RuntimeException 一并冒出，
+                    // 这里按「上游断流」统一处理。
+                    // 上游读流失败：产出错误帧后结束，让下游看到 upstream_error 而非 EOF。
+                    RLog.e("MiniMax", "上游断流", e)
+                    finished = true
+                    runCatching { source.close() }
+                    return errorFrame("上游断流")
+                }
                 if (event.isDone) {
                     finished = true
                     return "data: [DONE]\n\n".toByteArray(Charsets.UTF_8)
@@ -918,13 +960,12 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .build()
 
         val resp = try {
-            Http.client.newCall(req).execute()
-        } catch (e: java.io.IOException) {
+            Http.client.newCall(req).executeCancellable()
+        } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
             throw RefreshFailure.Network(e.message ?: "网络错误")
         }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
         // 实测：无效 refresh_token 回 400 + invalid_grant（不是 401/403）；
         // 裸 403 是接入层限流/拦截，判成作废会把好账号标死（一次性票渠道尤其致命）。
         if (code !in 200..299) {
@@ -938,7 +979,9 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val o = runCatching { JSONObject(text) }.getOrNull()
             ?: throw RefreshFailure.Other("响应非 JSON")
         val newAccess = o.optString("access_token")
-        if (newAccess.isEmpty()) throw RefreshFailure.Other("响应缺少 access_token")
+        // 2xx 却没给 access_token：一次性 refresh_token 已被本次消费，重试只会再消费一次，
+        // 所以按「票已作废」处理（不可重试），需要用户重新登录。
+        if (newAccess.isEmpty()) throw RefreshFailure.TokenExpired("票已消费但响应缺 access_token")
         val expiresIn = o.optLong("expires_in", 0L)
         val newRefresh = o.optString("refresh_token").ifEmpty { rt }
         // refresh_token 到期：绝对时间优先，其次相对秒；上游不给就沿用旧值
@@ -1000,7 +1043,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      *
      * body（form）：client_id / scope / audience / code_challenge / code_challenge_method=S256
      */
-    private fun startDeviceAuthorization(): DeviceFlow {
+    private suspend fun startDeviceAuthorization(): DeviceFlow {
         val pkce = createPkce()
         val form = formOf(
             "client_id" to CLIENT_ID,
@@ -1016,13 +1059,12 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .build()
 
         val resp = try {
-            Http.client.newCall(req).execute()
+            Http.client.newCall(req).executeCancellable()
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw IllegalStateException("设备码申请失败：" + (e.message ?: e.javaClass.simpleName))
         }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
         if (code !in 200..299) throw IllegalStateException("设备码申请失败（HTTP $code）")
 
         val o = runCatching { JSONObject(text) }.getOrElse {
@@ -1056,7 +1098,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
      * body（form）：grant_type=urn:ietf:params:oauth:grant-type:device_code
      * / device_code / client_id / code_verifier
      */
-    private fun pollDeviceToken(flow: DeviceFlow): Poll {
+    private suspend fun pollDeviceToken(flow: DeviceFlow): Poll {
         val form = formOf(
             "grant_type" to "urn:ietf:params:oauth:grant-type:device_code",
             "device_code" to flow.deviceCode,
@@ -1070,15 +1112,14 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .build()
 
         val resp = try {
-            Http.client.newCall(req).execute()
+            Http.client.newCall(req).executeCancellable()
         } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
             return Poll.Pending
         } catch (e: Exception) {
             return Poll.Fail("网络错误：" + (e.message ?: e.javaClass.simpleName))
         }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
 
         val o = runCatching { JSONObject(text) }.getOrNull() ?: JSONObject()
         val status = o.optString("status")
@@ -1136,7 +1177,9 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     /** 打开授权页：上游不回本机，轮询在 [complete] 里做。 */
     override suspend fun start(): OAuthStart = withContext(Dispatchers.IO) {
-        val flow = runCatching { startDeviceAuthorization() }.getOrElse { e ->
+        val flow = try {
+            startDeviceAuthorization()
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw IllegalStateException(e.message ?: "MiniMax 登录初始化失败")
         }
         OAuthStart(
@@ -1148,6 +1191,8 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
 
     /** 用户在授权页确认后轮询换票，直到拿到账号或超时。 */
     override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
+        // 捕获本次会话的 flow：期间若有新的 start()，pendingFlow 会被覆盖，
+        // 本协程只清理自己的 flow，不动新会话的。
         val flow = pendingFlow ?: throw IllegalStateException("授权流程未启动")
         val waitMs = minOf(flow.expiresInSec * 1000L, LOGIN_DEADLINE_MS)
         val deadline = TimeSource.millis() + (if (waitMs > 0) waitMs else LOGIN_DEADLINE_MS)
@@ -1158,7 +1203,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 is Poll.SlowDown -> intervalSec = (intervalSec + 5).coerceAtMost(120)
                 is Poll.Pending -> Unit
                 is Poll.Ok -> {
-                    pendingFlow = null
+                    if (pendingFlow === flow) pendingFlow = null
                     return@withContext r.account
                 }
             }

@@ -287,7 +287,8 @@ internal fun statusOf(acc: Account, now: Long): StatusView = when {
         ChTone.WARN,
     )
     !acc.enabled -> StatusView("停用", ChTone.NEUTRAL)
-    acc.credits == 0.0 -> StatusView("无额度", ChTone.WARN)
+    // 只认新鲜期内上游明确返回的 0；过期的 0 可能已恢复，不再挂「无额度」
+    acc.noCreditsNow(now) -> StatusView("无额度", ChTone.WARN)
     else -> StatusView("正常", ChTone.OK)
 }
 
@@ -343,7 +344,8 @@ internal data class CreditView(val value: String, val note: String, val tone: Ch
 internal fun creditOf(acc: Account, now: Long): CreditView {
     val d = acc.creditDetail
     // credits 只在上游查询时更新，直接展示 creditDetail；total < 0 是「未知」哨兵
-    if (d != null && d.total >= 0) {
+    // failed 快照没有可信数值（total 可能是上次的旧值），走下面的失败分支
+    if (d != null && !d.failed && d.total >= 0) {
         val usable = d.packages.filter { it.remaining > 0 }
         val poolLeft = d.packages.sumOf { it.remaining }
         // 分项展示：单包或唯一可用包给「名 剩余/总量」，多包给可用数

@@ -241,8 +241,60 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     }
 
     /**
-     * SOLO 头：Cloud-IDE-JWT 而非 Bearer，加一整套设备指纹。
+     * 解析这次请求该用哪个分组、哪个真模型名。
      *
+     * 判定逻辑在 [TraeModelBinding]（纯逻辑，可单独检查）。冷启动时模型列表还在
+     * 后台补拉，这里最多等它 3 秒，避免首帧就因为分组不对回 4001/4023。
+     */
+    private fun resolveBinding(account: Account, body: JSONObject): Binding {
+        val configName = body.optString("model").substringBefore("__").ifBlank { defaultModel }
+        val requested = body.optString("function").ifBlank { null }
+        val cached = binding.resolve(account.uid, configName, requested)
+        // 原判据 `modelName != "${configName}__dev"` 在 canonical 与 configName 大小写不同时
+        // 会误判「已命中」直接用兜底名发出（冷启动首帧必 4001/4023）。
+        // 改看 Binding.isFallback。
+        if (!cached.isFallback) return cached
+        refreshing[id + "/" + account.uid]?.let { latch ->
+            runCatching { latch.await(6, java.util.concurrent.TimeUnit.SECONDS) }
+            return binding.resolve(account.uid, configName, requested)
+        }
+        return cached
+    }
+
+    /**
+     * 后台补拉模型列表，同账号并发只跑一次。
+     *
+     * 失败不抛：冷启动期间靠默认分组 + `__dev` 兜底，对话照常发出。
+     * 完成后 countDown，正在等缓存的请求可以接着用真名。
+     */
+    private fun refreshModelsInBackground(account: Account) {
+        val key = id + "/" + account.uid
+        val latch = java.util.concurrent.CountDownLatch(1)
+        if (refreshing.putIfAbsent(key, latch) != null) return
+        Thread({
+            try {
+                kotlinx.coroutines.runBlocking { fetchModels(account) }
+            } catch (_: Exception) {
+                // 忽略：下一次请求还会再触发
+            } finally {
+                // 先 countDown 再 remove：反过来的话，等在 latch 上的请求醒来后重查能拿到
+                // 真名，但此间隙新来的请求读不到 latch、又只拿到 __dev 兜底名
+                latch.countDown()
+                refreshing.remove(key)
+            }
+        }, "trae-models-refresh").apply { isDaemon = true }.start()
+    }
+
+    override suspend fun chat(account: Account, body: JSONObject): ChatResult {
+        val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
+        // 上游在 12 月底把对话通道换成了 v5（POST /api/agent/v5/generate）。
+        // 旧通道 llm_raw_chat（v2）/ llm_utils_chat（v3）已被封严，对所有账号
+        // 一律回 4011 access_rejected [U002]（官方维护者在 Agent2API issue #1178 确认）。
+        // v5 是单请求、无会话、没有并发名额限制。
+        return chatViaV5(account, body, model0)
+    }
+
+    /**
      * 对话身份必须按 uid 派生（15 位数字 / 64 位 hex），不能原样发凭据里的
      * 32 位 hex —— 上游把这套身份判为非法设备，一律回流内 `code=4011`
      * （文案写的是限流，实为校验不通过；换号换模型换 function 均无效）。
@@ -284,12 +336,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
-    /**
-     * 对话设备号：15 位纯数字。
-     *
-     * 凭据里已是合法形态就原样透传（不二次派生，避免换号时设备身份漂移）；
-     * 否则按 uid 确定性派生，同一账号每次同值。
-     */
     private fun chatDeviceId(account: Account): String {
         val raw = account.extra.optString("device_id").trim()
         if (Regex("^\\d{15}$").matches(raw)) return raw
@@ -337,217 +383,15 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         return out.toByteArray().copyOf(n)
     }
 
-    /**
-     * 请求体变换：raw_chat 契约。
-     *
-     * 与旧 llm_utils_chat 的差异：字段是 `model_name`（不是 `model`），且必须取
-     * 该 function 分组下 `model_detail_list` 里的真名（常带 `__dev` 等后缀），
-     * 直接用 config_name 会回 `4023 the model is unknown`；`function` 改由请求头传。
-     */
     /** 一次对话请求的模型绑定：config_name + 实际使用的分组 + 该分组下的真模型名。 */
     private typealias Binding = TraeModelBinding.Binding
 
-
     /**
-     * 解析这次请求该用哪个分组、哪个真模型名。
+     * 对话设备号：15 位纯数字。
      *
-     * 判定逻辑在 [TraeModelBinding]（纯逻辑，可单独检查）。冷启动时模型列表还在
-     * 后台补拉，这里最多等它 3 秒，避免首帧就因为分组不对回 4001/4023。
+     * 凭据里已是合法形态就原样透传（不二次派生，避免换号时设备身份漂移）；
+     * 否则按 uid 确定性派生，同一账号每次同值。
      */
-    private fun resolveBinding(account: Account, body: JSONObject): Binding {
-        val configName = body.optString("model").substringBefore("__").ifBlank { defaultModel }
-        val requested = body.optString("function").ifBlank { null }
-        val cached = binding.resolve(account.uid, configName, requested)
-        if (cached.modelName != "${configName}__dev") return cached
-        refreshing[id + "/" + account.uid]?.let { latch ->
-            runCatching { latch.await(6, java.util.concurrent.TimeUnit.SECONDS) }
-            return binding.resolve(account.uid, configName, requested)
-        }
-        return cached
-    }
-
-    /** OpenAI messages → SOLO messages（system/user/assistant/tool 四角色）。 */
-    private fun buildTraeMessages(src: JSONArray?): JSONArray {
-        val out = JSONArray()
-        if (src == null) return out
-        for (i in 0 until src.length()) {
-            val m = src.optJSONObject(i) ?: continue
-            val role = m.optString("role", "user").lowercase()
-            if (role != "system" && role != "user" && role != "assistant" && role != "tool") continue
-            val nm = JSONObject().put("role", role)
-            when (role) {
-                "assistant" -> {
-                    val calls = buildAssistantToolCalls(m.optJSONArray("tool_calls"))
-                    val text = contentToText(m.opt("content"))
-                    if (text.isEmpty() && calls == null) continue
-                    nm.put("content", if (text.isEmpty()) JSONObject.NULL else textParts(text))
-                    if (calls != null) nm.put("tool_calls", calls)
-                }
-                "system" -> nm.put("content",
-                    textParts(contentToText(m.opt("content"))) ?: JSONArray())
-                "tool" -> {
-                    val id = m.optString("tool_call_id", "")
-                    if (id.isEmpty()) continue
-                    nm.put("tool_call_id", id)
-                    nm.put("content", textParts(contentToText(m.opt("content")).ifEmpty { "(no output)" }))
-                }
-                else -> {
-                    // user content：文本合并 + image_url 块保留（数组形式）。
-                    //
-                    // 这里曾经改成字符串形式，依据是「数组回 4011、字符串正常」——
-                    // 那是**读错了脚本输出列**：400 空体里没有 code 字段，
-                    // 脚本就显示 ok，被我误当成了成功。实测字符串形式一律 HTTP 400 空体，
-                    // 反而比数组形式（HTTP 200 + 4011）更糟，所以撤回。
-                    val c = buildUserContent(m.opt("content")) ?: continue
-                    nm.put("content", c)
-                }
-            }
-            out.put(nm)
-        }
-        return out
-    }
-
-    /** assistant.tool_calls → SOLO function_call 形状。 */
-    private fun buildAssistantToolCalls(raw: JSONArray?): JSONArray? {
-        if (raw == null) return null
-        val out = JSONArray()
-        for (i in 0 until raw.length()) {
-            val c = raw.optJSONObject(i) ?: continue
-            val fn = c.optJSONObject("function_call") ?: c.optJSONObject("function") ?: continue
-            val name = fn.optString("name", "")
-            if (name.isBlank()) continue
-            val args = fn.opt("arguments")
-            out.put(JSONObject()
-                .put("id", c.optString("id", ""))
-                .put("type", "function")
-                .put("function_call", JSONObject()
-                    .put("name", name)
-                    .put("arguments", when (args) {
-                        is String -> args
-                        null, JSONObject.NULL -> "{}"
-                        else -> args.toString()
-                    })))
-        }
-        return if (out.length() > 0) out else null
-    }
-
-    /** OpenAI tools → SOLO tools（parameters 是字符串形态）。 */
-    private fun buildTraeTools(raw: JSONArray?): JSONArray? {
-        if (raw == null || raw.length() == 0) return null
-        val out = JSONArray()
-        for (i in 0 until raw.length()) {
-            val t = raw.optJSONObject(i) ?: continue
-            val fn = t.optJSONObject("function") ?: continue
-            val name = fn.optString("name", "")
-            if (name.isBlank()) continue
-            val nf = JSONObject().put("name", name)
-            fn.optString("description", "").takeIf { it.isNotEmpty() }?.let { nf.put("description", it) }
-            val p = fn.opt("parameters")
-            nf.put("parameters", when (p) {
-                is JSONObject -> p.toString()
-                is String -> p
-                null, JSONObject.NULL -> "{}"
-                else -> p.toString()
-            })
-            out.put(JSONObject().put("type", t.optString("type", "function")).put("function", nf))
-        }
-        return if (out.length() > 0) out else null
-    }
-
-    /** tool_choice：none 删 tools；auto/required 传字符串；function 传名字。 */
-    private fun applyTraeToolChoice(o: JSONObject, src: JSONObject) {
-        if (!src.has("tool_choice")) return
-        when (val tc = src.opt("tool_choice")) {
-            is String -> if (tc.trim().lowercase() == "none") o.remove("tools")
-            else o.put("tool_choice", tc)
-            is JSONObject -> when (tc.optString("type").lowercase()) {
-                "none" -> o.remove("tools")
-                "auto", "required" -> o.put("tool_choice", tc.optString("type").lowercase())
-                "function" -> {
-                    val n = tc.optJSONObject("function")?.optString("name").orEmpty()
-                        .ifBlank { tc.optString("name") }
-                    o.put("tool_choice", n.ifBlank { "auto" })
-                }
-                else -> {}
-            }
-            else -> {}
-        }
-    }
-
-    /** user content：文本合并 + image_url 块保留。 */
-    private fun buildUserContent(raw: Any?): JSONArray? {
-        if (raw is String) return textParts(raw)
-        if (raw !is JSONArray) return null
-        val text = StringBuilder()
-        val images = JSONArray()
-        for (i in 0 until raw.length()) {
-            val b = raw.optJSONObject(i) ?: continue
-            when (b.optString("type")) {
-                "text" -> text.append(b.optString("text", ""))
-                "image_url" -> images.put(JSONObject()
-                    .put("type", "image_url").put("image_url", b.opt("image_url")))
-            }
-        }
-        val base = textParts(text.toString())
-        if (images.length() == 0) return base
-        val out = base ?: JSONArray()
-        for (i in 0 until images.length()) out.put(images.get(i))
-        return out
-    }
-
-    /**
-     * 文本块。
-     * Trae 的 content 数组只接受 {"text": "..."}，带 type 字段会被拒
-     * （上游报 code=1210 messages.content.type 参数非法，取值范围 ['text']）。
-     */
-    private fun textParts(text: String): JSONArray? =
-        if (text.isEmpty()) null
-        else JSONArray().put(JSONObject().put("text", text))
-
-    /** 取 content 的纯文本（字符串或 text 块数组）。 */
-    private fun contentToText(raw: Any?): String {
-        if (raw is String) return raw
-        if (raw !is JSONArray) return ""
-        val sb = StringBuilder()
-        for (i in 0 until raw.length()) {
-            val b = raw.optJSONObject(i) ?: continue
-            if (b.optString("type") == "text") sb.append(b.optString("text", ""))
-        }
-        return sb.toString()
-    }
-
-    /**
-     * 后台补拉模型列表，同账号并发只跑一次。
-     *
-     * 失败不抛：冷启动期间靠默认分组 + `__dev` 兜底，对话照常发出。
-     * 完成后 countDown，正在等缓存的请求可以接着用真名。
-     */
-    private fun refreshModelsInBackground(account: Account) {
-        val key = id + "/" + account.uid
-        val latch = java.util.concurrent.CountDownLatch(1)
-        if (refreshing.putIfAbsent(key, latch) != null) return
-        Thread({
-            try {
-                kotlinx.coroutines.runBlocking { fetchModels(account) }
-            } catch (_: Exception) {
-                // 忽略：下一次请求还会再触发
-            } finally {
-                // 先 countDown 再 remove：反过来的话，等在 latch 上的请求醒来后重查能拿到
-                // 真名，但此间隙新来的请求读不到 latch、又只拿到 __dev 兜底名
-                latch.countDown()
-                refreshing.remove(key)
-            }
-        }, "trae-models-refresh").apply { isDaemon = true }.start()
-    }
-
-    override suspend fun chat(account: Account, body: JSONObject): ChatResult {
-        val model0 = body.optString("model").substringBefore("__").ifBlank { defaultModel }
-        // 上游在 12 月底把对话通道换成了 v5（POST /api/agent/v5/generate）。
-        // 旧通道 llm_raw_chat（v2）/ llm_utils_chat（v3）已被封严，对所有账号
-        // 一律回 4011 access_rejected [U002]（官方维护者在 Agent2API issue #1178 确认）。
-        // v5 是单请求、无会话、没有并发名额限制。
-        return chatViaV5(account, body, model0)
-    }
 
     /**
      * v5 单请求对话。
@@ -560,13 +404,33 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     ): ChatResult = withContext(Dispatchers.IO) {
         val resolved = resolveBinding(account, body)
         val uid = account.uid.ifEmpty { account.extra.optString("uid") }
+        val messages = body.optJSONArray("messages") ?: org.json.JSONArray()
+        // tools → run_context.capabilities.mcp_tools（与 trae2api-hub 实测口径一致）
+        val mcp = TraeV5.mcpTools(body.optJSONArray("tools"))
+        // 当前这轮 user 消息里的 image_url（data:base64）→ 先上传换 image_id
+        val imageIds = mutableListOf<String>()
+        val lastUser = lastUserIndex(messages)
+        if (lastUser >= 0) {
+            val parts = messages.optJSONObject(lastUser)?.opt("content") as? org.json.JSONArray
+            if (parts != null) {
+                for (j in 0 until parts.length()) {
+                    val part = parts.optJSONObject(j) ?: continue
+                    val url = part.optJSONObject("image_url")?.optString("url").orEmpty()
+                    if (!url.startsWith("data:image/")) continue
+                    val id = runCatching { uploadImage(account, uid, url) }.getOrNull()
+                    if (id != null) imageIds.add(id)
+                }
+            }
+        }
         // v5 端点对 config_name 大小写敏感：上游模型表里是 `MiniMax-M4`（大写），
         // 直接发会回 4023 / 4011；小写 `minimax-m4` 才通过（实测）。
         // 所以这里取小写，model_name 也去掉 `__dev` 后缀（v5 不认后缀）。
         val reqBody = TraeV5.body(
-            body.optJSONArray("messages") ?: org.json.JSONArray(),
+            messages,
             resolved.configName.lowercase(),
             resolved.configName.lowercase(),
+            body.optJSONArray("tools"),
+            if (imageIds.isEmpty()) emptyMap() else mapOf(lastUserIndex(messages) to imageIds),
         )
         val req = Request.Builder()
             .url(TraeV5.URL)
@@ -586,7 +450,10 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 resp.close()
                 return@withContext ChatResult.Failed(
                     code = resp.code,
-                    kind = if (resp.code == 401) ErrorKind.AuthInvalid else classifyTrae(resp.code, text),
+                    // 不再对裸 401 短路判 AuthInvalid：ErrorClassifier 对「401 + 非结构化响应
+                    // （HTML/空体）」判 Unknown，是防止 CDN/接入层的 401 把好账号标死。
+                    // 短路会绕过这条保护。统一走 classifyTrae。
+                    kind = classifyTrae(resp.code, text),
                     message = "HTTP ${resp.code}: ${text.take(200)}",
                     raw = text,
                 )
@@ -597,7 +464,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             val stream = respBody.byteStream()
             ChatResult.Streaming(
                 stream = SoloSseToOpenAi(
-                    v5EventsToSolo(stream), resolved.configName, stream,
+                    v5EventsToSolo(stream, mcp?.toOrig ?: emptyMap()), resolved.configName, stream,
                 ),
                 contentType = "text/event-stream",
                 headers = resp.headers.toMap(),
@@ -608,17 +475,96 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }
 
+    /** 最后一条 user 消息的下标；没有返回 -1。 */
+    private fun lastUserIndex(messages: org.json.JSONArray): Int {
+        for (i in messages.length() - 1 downTo 0) {
+            if (messages.optJSONObject(i)?.optString("role") == "user") return i
+        }
+        return -1
+    }
+
+    /**
+     * 上传 data:image 内联图，返回 v5 用的 image_id。三步（官方 IDE 资源接口）：
+     *  1. POST /api/ide/v1/get_resource_upload_url {targets:[uuid.ext], biz_type:image}
+     *  2. PUT  <upload_host>/<store_uri> 原始字节，带 Authorization / Content-CRC32 / Content-Type
+     *  3. POST /api/ide/v1/commit_resource_upload_result（失败不影响）
+     * image_id = commit 返回的 override_resource_id，否则就是 store_uri。
+     */
+    private fun uploadImage(account: Account, uid: String, dataUrl: String): String? {
+        val comma = dataUrl.indexOf(',')
+        if (comma < 0) return null
+        val mime = dataUrl.substringAfter("data:").substringBefore(";").lowercase()
+        val ext = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"; else -> return null }
+        val bytes = runCatching { android.util.Base64.decode(dataUrl.substring(comma + 1), android.util.Base64.DEFAULT) }.getOrNull() ?: return null
+        val hdrs = TraeV5.headers(uid, account.accessToken).toMutableMap()
+        hdrs["Accept"] = "application/json"
+        val filename = java.util.UUID.randomUUID().toString() + "." + ext
+        val meta = httpJson(Request.Builder().url(TraeV5.BASE_URL + "/api/ide/v1/get_resource_upload_url")
+            .headers(hdrs.toHeaders())
+            .post(JSONObject().put("targets", org.json.JSONArray().put(filename)).put("biz_type", "image")
+                .toString().toRequestBody("application/json".toMediaType())).build()) ?: return null
+        val data = meta.optJSONObject("data") ?: meta
+        val store = data.optJSONArray("store_infos")?.optJSONObject(0) ?: return null
+        val storeUri = store.optString("store_uri").ifEmpty { store.optString("storeUri") }
+        val auth = store.optString("auth").ifEmpty { store.optString("Authorization") }
+        if (storeUri.isEmpty()) return null
+        val host = data.optJSONArray("upload_hosts")?.optString(0).orEmpty().trimEnd('/')
+        val putUrl = if (storeUri.startsWith("http")) storeUri else "$host/$storeUri"
+        val crc = java.util.zip.CRC32().apply { update(bytes) }.value
+        val putReq = Request.Builder().url(putUrl)
+            .header("Authorization", auth)
+            .header("Content-CRC32", String.format("%08x", crc))
+            .header("Content-Type", mime)
+            .put(bytes.toRequestBody(mime.toMediaType())).build()
+        Http.client.newCall(putReq).execute().use { r -> if (!r.isSuccessful) return null }
+        val commit = httpJson(Request.Builder().url(TraeV5.BASE_URL + "/api/ide/v1/commit_resource_upload_result")
+            .headers(hdrs.toHeaders())
+            .post(JSONObject().put("oids", org.json.JSONArray().put(storeUri))
+                .put("success_oids", org.json.JSONArray().put(storeUri))
+                .put("session_key", data.optString("session_key"))
+                .put("biz_type", "image").toString().toRequestBody("application/json".toMediaType())).build())
+        val override = commit?.let { c ->
+            generateSequence(c) { it.optJSONObject("data") }.mapNotNull { it.optString("override_resource_id").ifEmpty { null } }.firstOrNull()
+        }
+        return override ?: storeUri
+    }
+
+    private fun httpJson(req: Request): JSONObject? = runCatching {
+        Http.client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) null else JSONObject(r.body?.string().orEmpty())
+        }
+    }.getOrNull()
+
     /** v5 事件流 → SOLO 事件迭代器，逐帧转换、不整段缓存。 */
-    private fun v5EventsToSolo(stream: InputStream): Iterator<SseParser.Event> {
+    private fun v5EventsToSolo(
+        stream: InputStream,
+        toOrig: Map<String, String> = emptyMap(),
+    ): Iterator<SseParser.Event> {
         val upstream = SseParser().parse(stream).iterator()
+        val translator = TraeV5.Translator(toOrig)
+        // done/error 帧到来前，把已累积但还没吐的 tool_call 先吐出去
+        val backlog = ArrayDeque<SseParser.Event>()
+        fun parse(frame: String): SseParser.Event? {
+            val parsed = SseParser().parse(frame.byteInputStream(Charsets.UTF_8)).iterator()
+            return if (parsed.hasNext()) parsed.next() else null
+        }
         return object : Iterator<SseParser.Event> {
             private var pending: SseParser.Event? = null
             private fun advance() {
-                while (pending == null && upstream.hasNext()) {
+                while (pending == null) {
+                    if (backlog.isNotEmpty()) { pending = backlog.removeFirst(); return }
+                    if (!upstream.hasNext()) {
+                        // 流结束仍没收到 done：把残余 tool_call 吐出
+                        translator.flushPending().forEach { f -> parse(f)?.let { backlog.addLast(it) } }
+                        if (backlog.isNotEmpty()) { pending = backlog.removeFirst() }
+                        return
+                    }
                     val ev = upstream.next()
-                    val frame = TraeV5.Translator.transform(ev.type, ev.data) ?: continue
-                    val parsed = SseParser().parse(frame.byteInputStream(Charsets.UTF_8)).iterator()
-                    if (parsed.hasNext()) pending = parsed.next()
+                    if (ev.type == "request_completion" || ev.type == "error") {
+                        translator.flushPending().forEach { f -> parse(f)?.let { backlog.addLast(it) } }
+                    }
+                    val frame = translator.transform(ev.type, ev.data) ?: continue
+                    parse(frame)?.let { pending = it }
                 }
             }
             override fun hasNext(): Boolean { advance(); return pending != null }

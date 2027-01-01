@@ -53,6 +53,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+/** 进页补查额度时，失败快照超过这个时长才允许重试。 */
+private const val CREDIT_FAIL_RETRY_MS = 15 * 60_000L
+
 class ChannelsPage(
     // 瞬时注入信号的读取器：控制台「余额未获取」弹窗点某账号时，MainActivity 把 uid 写进
     // 一个可观察状态，这里用 lambda 每帧读最新值（页面实例被 remember 只建一次，
@@ -600,7 +603,8 @@ private fun ChannelDetailScreen(
     }
     // 已订阅过的批次：重进页面时不重复订阅同一个 runId
     val attachedRuns = remember { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
-    androidx.compose.runtime.DisposableEffect(channelId) {
+    // revision 变化后账号列表重建，旧订阅必须随之释放，否则同一批次的回调会重复弹 toast
+    androidx.compose.runtime.DisposableEffect(channelId, revision) {
         onDispose {
             callbackGeneration.incrementAndGet()
             batchSubs.forEach { it.dispose() }
@@ -694,9 +698,11 @@ private fun ChannelDetailScreen(
         val pageGeneration = callbackGeneration.get()
         fun isCurrent() = callbackGeneration.get() == pageGeneration &&
             creditsQueryGeneration.get() == generation
+        val nowMs = System.currentTimeMillis()
         val pending = store.snapshot().filter {
-            it.provider == channelId && it.creditDetail == null &&
-                    !it.creditFailed &&
+            // 从未查过，或失败快照已超过 15 分钟：失败不是终态，过一阵再试
+            it.provider == channelId && (it.creditDetail == null ||
+                (it.creditDetail.failed && nowMs - it.creditDetail.atMs > CREDIT_FAIL_RETRY_MS)) &&
                     !isProblemAccount(it) &&
                     ChannelRegistry.of(it)?.supportsCredits != false
         }
@@ -864,9 +870,14 @@ private fun ChannelDetailScreen(
                     // 没有签到快照的账号也算待签：还没查过的号不能因为别的号签了就被当成「都已签过」
                     val pending = enabledOnes.count { acc ->
                         val ci = acc.checkinInfo
-                        ci == null || (!ci.checkedInToday && ci.active)
+                        // stale（查询失败）的快照不可信，仍算待签
+                        ci == null || (ci.stale && ci.active) ||
+                            (!ci.stale && !ci.checkedInToday && ci.active)
                     }
-                    val signed = enabledOnes.count { it.checkinInfo?.checkedInToday == true }
+                    val signed = enabledOnes.count {
+                        val ci = it.checkinInfo
+                        ci != null && !ci.stale && ci.checkedInToday
+                    }
                     if (pending == 0 && signed > 0) {
                         chToast(context, "今天都已经签过了 " + signed + " 个账号，明天再来")
                         return@DetailActionBar
@@ -915,7 +926,7 @@ private fun ChannelDetailScreen(
                 )
             }
         } else {
-            items(count = shown.size, key = { shown[it].uid }) { index ->
+            items(count = shown.size, key = { shown[it].provider + "/" + shown[it].uid }) { index ->
                 val acc = shown[index]
                 AccountCard(
                         acc = acc,
@@ -957,6 +968,8 @@ private fun ChannelDetailScreen(
                                 confirmText = "删除",
                                 danger = true,
                                 onConfirm = {
+                                    // 删除前清熔断器，否则同 provider/uid 重新登录后仍带着旧的熔断计数
+                                    com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
                                     store.remove(acc.provider, acc.uid)
                                     accounts = store.snapshot()
                                 },
@@ -1123,9 +1136,14 @@ internal fun checkinButtonLabel(store: AccountStore, provider: String): String {
     // 没有签到快照的账号也算待签，避免别的号签完后按钮提前显示「已签」
     val pending = mine.count { acc ->
         val ci = acc.checkinInfo
-        ci == null || (!ci.checkedInToday && ci.active)
+        // stale（查询失败）的快照不可信，仍算待签
+        ci == null || (ci.stale && ci.active) ||
+            (!ci.stale && !ci.checkedInToday && ci.active)
     }
-    val done = mine.count { it.checkinInfo?.checkedInToday == true }
+    val done = mine.count {
+        val ci = it.checkinInfo
+        ci != null && !ci.stale && ci.checkedInToday
+    }
     return when {
         pending > 0 -> "签到"
         done > 0 -> "已签"

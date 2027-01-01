@@ -73,9 +73,10 @@ class AccountStatusPage : WbPage {
         LaunchedEffect(visible, now, rev) {
             if (visible) accounts = store.snapshot()
         }
+        val poolRevision = store.pool.revision
 
         // 熔断器状态与账号字段合并判定（AccountStatusKind），按「需人工优先」排序
-        val problems = remember(accounts, now) {
+        val problems = remember(accounts, now, poolRevision) {
             val breakers = com.ribbon.gateway.data.Breakers.default.snapshot()
                 .associate { it.first to (it.second to it.third) }
             accounts.mapNotNull { acc ->
@@ -177,17 +178,11 @@ class AccountStatusPage : WbPage {
                                 testing = testing + (key to true)
                                 results = results - key
                                 val k = kind.kind
+                                // 无额度的号没有可清的标记，清了也没用；只重查额度
                                 val noCredits = k ==
                                     com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS
                                 val stale = k ==
                                     com.ribbon.gateway.store.AccountStatusKind.Kind.STALE
-                                // 无额度的号没有可清的标记，清了也没用；只重查额度。
-                                // 其它状态（失效/风控/熔断/冷却）先清标记，再顺带查一次额度
-                                if (!noCredits && !stale) {
-                                    store.unblockOne(acc)
-                                    com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
-                                    accounts = store.snapshot()
-                                }
                                 // 凭据过期但可续期：点「续期」就立刻续一次，续完它自己回到正常
                                 if (stale) {
                                     scope.launch {
@@ -228,6 +223,12 @@ class AccountStatusPage : WbPage {
                                         results = results + (key to TestOutcome(text, tone))
                                     }
                                     return@AccountStatusCard
+                                }
+                                // 风控/熔断/冷却：先清标记与熔断器，再顺带查一次额度
+                                if (!noCredits) {
+                                    store.unblockOne(acc)
+                                    com.ribbon.gateway.data.Breakers.default.clear(acc.provider, acc.uid)
+                                    accounts = store.snapshot()
                                 }
                                 // 查完必须给出可见结果：按钮期间变灰，结束后在卡片下方
                                 // 写明「已恢复 / 仍是 0 / 查询失败」，不再让人以为点了没反应
@@ -273,6 +274,8 @@ class AccountStatusPage : WbPage {
                 confirmText = "删除",
                 danger = true,
                 onConfirm = {
+                    // 删除前清熔断器，否则同 provider/uid 重新登录后仍带着旧的熔断计数
+                    com.ribbon.gateway.data.Breakers.default.clear(deleting.provider, deleting.uid)
                     store.remove(deleting.provider, deleting.uid)
                     pendingDelete = null
                     accounts = store.snapshot()
@@ -384,19 +387,29 @@ private fun AccountStatusCard(
                 bold = true,
                 onClick = onTest,
             )
-            Spacer(Modifier.width(WbTheme.dimens.xs))
-            // 无额度的号点「恢复」清不掉状态（上游仍返回 0），文案要说准它实际做的事
-            ChTextButton(
-                text = when (status.kind) {
-                    com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS -> "重查额度"
-                    com.ribbon.gateway.store.AccountStatusKind.Kind.STALE -> "续期"
-                    else -> "恢复"
-                },
-                tone = ChTone.OK,
-                enabled = !busy,
-                busy = busy,
-                onClick = onRecover,
-            )
+            if (status.kind == com.ribbon.gateway.store.AccountStatusKind.Kind.DEAD) {
+                // 凭据失效：清标记只会把账号洗成「正常」而上游仍 401，引导重新登录
+                ChText(
+                    text = "需要重新登录",
+                    style = WbTheme.type.caption,
+                    color = WbTheme.colors.textSecondary,
+                    maxLines = 1,
+                )
+            } else {
+                Spacer(Modifier.width(WbTheme.dimens.xs))
+                // 无额度的号点「恢复」清不掉状态（上游仍返回 0），文案要说准它实际做的事
+                ChTextButton(
+                    text = when (status.kind) {
+                        com.ribbon.gateway.store.AccountStatusKind.Kind.NO_CREDITS -> "重查额度"
+                        com.ribbon.gateway.store.AccountStatusKind.Kind.STALE -> "续期"
+                        else -> "恢复"
+                    },
+                    tone = ChTone.OK,
+                    enabled = !busy,
+                    busy = busy,
+                    onClick = onRecover,
+                )
+            }
             Spacer(Modifier.width(WbTheme.dimens.xs))
             ChTextButton(text = "删除", tone = ChTone.BAD, onClick = onDelete)
             Spacer(Modifier.weight(1f))

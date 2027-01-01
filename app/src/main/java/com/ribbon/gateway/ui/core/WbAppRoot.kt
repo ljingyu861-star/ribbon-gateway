@@ -1,9 +1,5 @@
 package com.ribbon.gateway.ui.core
 
-import android.app.Activity
-import android.os.Build
-import android.view.View
-import android.view.WindowInsetsController
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.Spring
@@ -87,23 +83,8 @@ fun WbAppRoot(
         }
         val view = LocalView.current
         DisposableEffect(view, colors.isDark) {
-            runCatching {
-                val window = (view.context as? Activity)?.window
-                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    window?.insetsController?.setSystemBarsAppearance(if (colors.isDark) 0 else mask, mask)
-                } else {
-                    @Suppress("DEPRECATION")
-                    val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                    @Suppress("DEPRECATION")
-                    window?.decorView?.systemUiVisibility = if (colors.isDark) {
-                        view.systemUiVisibility and flags.inv()
-                    } else {
-                        view.systemUiVisibility or flags
-                    }
-                }
-            }
+            // 与 WbTheme 共用同一份实现（WbTheme.kt），不在这里再写一套 API<30 分支
+            applySystemBarsAppearance(view, colors.isDark)
             onDispose { }
         }
         CompositionLocalProvider(LocalWbColors provides colors) {

@@ -196,10 +196,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .headers(loginHeaders().toHeaders())
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
-        val resp = Http.client.newCall(req).execute()
-        val text = resp.body?.string().orEmpty()
+        val resp = Http.client.newCall(req).executeCancellable()
         val httpCode = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
         val o = runCatching { JSONObject(text) }.getOrNull()
         if (httpCode !in 200..299) {
             // 非 2xx 也读响应体业务码与消息
@@ -235,13 +234,12 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .headers(loginHeaders().toHeaders())
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
-        val resp = Http.client.newCall(req).execute()
-        val text = resp.body?.string().orEmpty()
+        val resp = Http.client.newCall(req).executeCancellable()
         val httpCode = resp.code
         val cookies = resp.headers.values("Set-Cookie")
             .mapNotNull { it.substringBefore(';').takeIf { c -> c.contains('=') } }
             .filterNot { it.startsWith("INGRESSCOOKIE=", ignoreCase = true) }
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
         val o = runCatching { JSONObject(text) }.getOrNull()
         if (httpCode !in 200..299) {
             // 非 2xx 也读响应体业务码与消息
@@ -382,10 +380,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .get()
             .build()
         try {
-            val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
+            val resp = Http.client.newCall(req).executeCancellable()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) return@withContext emptyList<String>()
             val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext emptyList<String>()
             if (root.optInt("code", -1) != 0) return@withContext emptyList<String>()
@@ -463,7 +460,8 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val fromCookie = cookieValue(account.refreshToken, "raccoon_refresh_token")
             .ifEmpty { cookieValue(account.refreshToken, "xhx_token") }
         val refreshValue = fromCookie.ifEmpty { account.accessToken }
-        if (refreshValue.isEmpty()) return@withContext null
+        // 返回 null 会被调度器当成「不需要续期」并无限退避重试；缺续期凭据按作废处理，要求重新登录。
+        if (refreshValue.isEmpty()) throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("缺少续期凭据")
 
         val body = JSONObject().put("refresh_token", refreshValue).toString()
         val hb = mutableMapOf(
@@ -484,13 +482,12 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             .build()
 
         val resp = try {
-            Http.client.newCall(req).execute()
-        } catch (e: java.io.IOException) {
+            Http.client.newCall(req).executeCancellable()
+        } catch (e: CancellationException) { throw e } catch (e: java.io.IOException) {
             throw com.ribbon.gateway.channel.RefreshFailure.Network(e.message ?: "网络错误")
         }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
 
         // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
         if (code !in 200..299) {
@@ -535,7 +532,10 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     else -> "$old; raccoon_refresh_token=$newRt"
                 }
             } ?: account.refreshToken,
-            expiresAtMs = jwtExp(newAccess).takeIf { it > 0 } ?: account.expiresAtMs,
+            // 新 token 解不出 exp（非 JWT / 缺字段）时不能沿用旧过期时间（可能已过，会让续期判定失真），
+            // 改按能力声明的寿命从现在起算。
+            expiresAtMs = jwtExp(newAccess).takeIf { it > 0 }
+                ?: (TimeSource.millis() + capabilities.refresh.lifespanMs),
             // 实测 access 与 refresh 两个 token 的 exp 相同，续期后一并更新；
             // 只更新 access 会让 refresh_expires_at 一直是旧值（数据失真，不影响续期判定）。
             refreshExpiresAtMs = account.refreshToken
@@ -628,10 +628,9 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     .headers(headers.toHeaders())
                     .get()
                     .build()
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
+                val resp = Http.client.newCall(req).executeCancellable()
                 val code = resp.code
-                resp.close()
+                val text = resp.use { it.body?.string().orEmpty() }
                 if (code !in 200..299) {
                     if (code == 401) sawAuthInvalid = true
                     warnCredits("HTTP $code")

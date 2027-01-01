@@ -275,7 +275,9 @@ class GatewayServer(
                 // 鉴权（/v1/ 下的路由需要 API Key）
                 val routePath = if (path.length > 1 && path.endsWith("/")) path.dropLast(1) else path
                 // 调试接口自己鉴权（开关 + 本机回环），不走 API Key
-                if (routePath.startsWith("/v1/") && !routePath.startsWith("/v1/debug") && !authorized(headers)) {
+                // 只放行 /v1/debug 本身与其子路径；startsWith 会把 /v1/debugX 一起放过去
+                val isDebugRoute = routePath == "/v1/debug" || routePath.startsWith("/v1/debug/")
+                if (routePath.startsWith("/v1/") && !isDebugRoute && !authorized(headers)) {
                     writeJson(output, 401, errorJson("invalid_api_key", "缺少或错误的 API Key"))
                     return
                 }
@@ -348,7 +350,7 @@ class GatewayServer(
         socket: Socket,
     ) {
         // 调试接口：开关关着、或不是本机回环来源，一律 404（不暴露接口存在）
-        if (path.startsWith("/v1/debug")) {
+        if (path == "/v1/debug" || path.startsWith("/v1/debug/")) {
             val api = debugApi
             val loopback = socket.inetAddress?.isLoopbackAddress == true
             if (api == null || !debugEnabled() || !loopback) {
@@ -469,7 +471,6 @@ class GatewayServer(
                 var candidateCursor = 0
                 // 还没试过的候选（provider/uid）。主路单线程串行，普通集合足够。
                 val untried = ordered.map { it.provider + "/" + it.uid }.toMutableSet()
-                var stickyChanged = false
 
                 while (attempts < attemptLimit) {
                     if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) {
@@ -592,9 +593,14 @@ class GatewayServer(
                         }
                     }
                     if (socket.isClosed || socket.isInputShutdown || socket.isOutputShutdown) {
-                        // 客户端已断开：并发槽与半开槽都要还（后者由外层 finally 兜底）
+                        // 客户端已断开：并发槽先还（半开槽由外层 finally 兜底），
+                        // 然后按 aborted 走统一收口——原先直接 return 跳过了收口，
+                        // usage / 成功率统计对不上。
                         if (acquired) gate.release(gateKey)
-                        return
+                        lastOutcome = Forwarder.ForwardOutcome(
+                            false, 499, reason = "客户端断开", aborted = true,
+                        )
+                        break
                     }
                     if (!acquired) {
                         // alt 按在途负载升序，先试最空闲的号
@@ -622,11 +628,10 @@ class GatewayServer(
                                     .breakerFor(alt.provider, alt.uid)
                                 gateKey = altKey
                                 acquired = true
-                                // 这里**不**写粘性：请求还没发出去，写了就会让 stickyChanged
-                                // 变 true，把末尾的 rollbackSticky 挡掉——一旦这次尝试失败
+                                // 这里**不**写粘性：请求还没发出去，一旦这次尝试失败
                                 // （或被下面的模型冷却/排队超时 continue 掉），会话就永久粘在
                                 // 一个从没成功过的号上。成功路径会在写回处按实际发请求的号
-                                // 更新粘性，失败路径则回滚到原映射。
+                                // 更新粘性。
                                 break
                             }
                             if (altGateOk) {
@@ -870,7 +875,6 @@ class GatewayServer(
                             runtime.hitAccount(account.uid, account.provider)
                             // 成功号写回粘性：并发闸门换号后以实际发请求的号为准
                             router.writeSticky(pickSession, account.provider + "/" + account.uid)
-                            stickyChanged = true
                         } else if (!outcome.aborted && kind != null &&
                             !notAnAccountFailure(kind)
                         ) {
@@ -1036,23 +1040,14 @@ class GatewayServer(
                         serialLock?.unlock()
                     }
                     } finally {
-                        // 覆盖 gate 获取前/后的所有出口（含 447 客户端断开 return）
+                        // 覆盖 gate 获取前/后的所有出口（含客户端断开 break）
                         settleProbe()
                     }
                 }
 
-                // 本请求没主动改粘性时才回滚；CAS 防止覆盖并发会话的新映射。
-                // pick 不再写粘性，所以从请求开始到现在映射只可能被并发会话改过——
-                // 期望值就是请求开始时读到的 prevSticky。
-                fun rollbackStickyIfNeeded() {
-                    if (!stickyChanged) {
-                        router.rollbackSticky(pickSession, prevSticky, prevSticky)
-                    }
-                }
                 val finalOutcome = lastOutcome
                 if (finalOutcome == null) {
-                    // 没发出去任何请求：恢复原粘性映射，记一条熔断跳过再报错
-                    rollbackStickyIfNeeded()
+                    // 没发出去任何请求：记一条熔断跳过再报错
                     runtime.recordRequest(
                         RequestRecord(
                             provider = resolution.provider.orEmpty(),
@@ -1088,8 +1083,7 @@ class GatewayServer(
                     return
                 }
                 runtime.noteRequestOutcome(false, finalOutcome.reason)
-                // 全部尝试失败且未写客户端：回滚粘性映射，写最终错误
-                rollbackStickyIfNeeded()
+                // 全部尝试失败且未写客户端：写最终错误
                 val type = finalOutcome.errorKind?.name?.lowercase() ?: when {
                     finalOutcome.httpCode == 501 -> "not_implemented"
                     // 本地闸门/排队失败无 errorKind，按限流语义报

@@ -5,6 +5,7 @@ import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.Credits
+import org.json.JSONObject
 
 /** 账号存储的 UI 门面：查询、额度、签到、续期入口；真正存储在 [AccountPool]。 */
 class AccountStore(
@@ -290,6 +291,10 @@ class AccountStore(
 
     /** 解除单个账号的封禁/风控标记。 */
     fun unblockOne(acc: Account) {
+        // 一次性票渠道：authInvalid 多半是 TokenExpired 落下的，此时票已在上游作废；
+        // 若仍留着 refreshToken，下一轮自动续期会再拿它去换、再标死，形成循环。
+        // 解封时把作废的票一并清掉，让账号走「需要重新登录」而不是反复重试。
+        val oneShot = policyOf(acc.provider)?.oneShot == true
         pool.update(acc.provider, acc.uid) {
             it.copy(
                 authInvalid = false,
@@ -298,6 +303,7 @@ class AccountStore(
                 rateLimitedUntilMs = 0L,
                 lastErrorMsg = "",
                 lastErrorKind = "",
+                refreshToken = if (oneShot) "" else it.refreshToken,
             )
         }
     }
@@ -358,13 +364,6 @@ class AccountStore(
      * 单账号续期（手动与自动的唯一实现）：成功写回池子并返回；
      * 失败抛 [com.ribbon.gateway.channel.RefreshFailure] 供调用方定重试策略。
      * 成功与失败都落续期日志（AutoTaskPrefs.recordRenew）。
-     */
-    /**
-     * 单账号续期（手动、自动调度、对话路径 401 的唯一实现）。
-     *
-     * @param force 跳过「凭据已失效就不续期」的检查。对话路径遇到 401 时传 true：
-     *   账号可能刚被并发请求标成 authInvalid，但 refresh_token 其实还能换新票。
-     *   返回 null 的情况：账号已移除、渠道不支持续期、没有可用凭据、**上游表示不需要续期**。
      */
     suspend fun renewOne(acc: Account, force: Boolean = false): Account? {
         val lock = RenewLocks.of(acc.provider, acc.uid)
@@ -429,7 +428,13 @@ class AccountStore(
                 expiresAtMs = renewed.expiresAtMs,
                 issuedAtMs = renewed.issuedAtMs,
                 refreshExpiresAtMs = renewed.refreshExpiresAtMs,
-                extra = renewed.extra,
+                // 渠道续期只回它关心的键（多数回空对象）：整字段覆盖会丢掉
+                // device_id / machine_id 这些登录时写入、续期还要用的键。按键合并。
+                extra = if (renewed.extra.length() > 0)
+                    JSONObject(cur.extra.toString()).also { merged ->
+                        renewed.extra.keys().forEach { k -> merged.put(k, renewed.extra[k]) }
+                    }
+                else cur.extra,
                 authInvalid = false,
                 lastErrorKind = "",
                 lastErrorMsg = "",
@@ -749,8 +754,6 @@ class AccountStore(
     }
 
     companion object {
-        private const val KEY = "account_store"
-
         /** 唤醒续期同号最小重试间隔：10 分钟。 */
         private const val WAKE_RENEW_COOLDOWN_MS = 10 * 60 * 1000L
 

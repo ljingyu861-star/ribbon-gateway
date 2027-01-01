@@ -41,6 +41,9 @@ internal object RaccoonErrorKind {
             is String -> c.trim().toIntOrNull() ?: -1
             else -> o?.optJSONObject("error")?.optInt("code", -1) ?: -1
         }
+        // 上游明确说「请求校验不通过」时以它为准（ErrorClassifier → Unknown），HTTP 码短路不得绕过。
+        val t = text.lowercase()
+        if (t.contains("request_validation")) return ErrorKind.Unknown
         return when {
             httpCode == 402 || biz == 402 -> ErrorKind.Quota
             // 积分余额不足：是账号级额度问题，换一个号就能继续，必须判额度

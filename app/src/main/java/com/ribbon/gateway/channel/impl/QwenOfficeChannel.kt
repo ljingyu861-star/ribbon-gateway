@@ -36,6 +36,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
@@ -805,8 +806,16 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
     // ── 设备授权登录 ────────────────────────────────────────────────
 
-    /** 一次设备授权的会话：start() 生成，complete() 拿它轮询。 */
-    @Volatile private var deviceFlow: DeviceFlow? = null
+    /**
+     * 一次设备授权的会话：start() 生成，complete() 拿它轮询。
+     *
+     * 按 nonce 存而不是单值：两次登录交错时，后一次 start() 不会覆盖前一次 complete() 要用的 flow。
+     * [complete] 收到回调 payload 时从中解出 nonce 精确取；poll 型（payload 为空）取最近一次。
+     */
+    private val deviceFlows = java.util.concurrent.ConcurrentHashMap<String, DeviceFlow>()
+
+    /** 最近一次 start() 的 nonce，poll 型 complete() 没有回调可解析时用它。 */
+    @Volatile private var latestFlowNonce: String = ""
 
     private class DeviceFlow(
         val verifier: String,
@@ -819,7 +828,13 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     override suspend fun start(): OAuthStart {
         val (verifier, challenge) = Pkce.generate()
         val flow = DeviceFlow(verifier, challenge, UUID.randomUUID().toString(), UUID.randomUUID().toString())
-        deviceFlow = flow
+        deviceFlows[flow.nonce] = flow
+        // 只保留最近若干个会话，避免长期运行下无限增长。
+        while (deviceFlows.size > 8) {
+            val oldest = deviceFlows.keys.minByOrNull { it } ?: break
+            deviceFlows.remove(oldest)
+        }
+        latestFlowNonce = flow.nonce
         val query = "challenge=" + flow.challenge +
             "&challenge_method=S256" +
             "&nonce=" + flow.nonce +
@@ -835,17 +850,29 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
     /** 轮询设备令牌直到授权完成或超时。 */
     override suspend fun complete(payload: String?): Account? = withContext(Dispatchers.IO) {
-        val flow = deviceFlow ?: throw IllegalStateException("请先打开授权页")
+        val flow = resolveFlow(payload) ?: throw IllegalStateException("请先打开授权页")
         val deadline = TimeSource.millis() + POLL_TIMEOUT_MS
         while (TimeSource.millis() < deadline) {
             val account = pollOnce(flow)
             if (account != null) {
-                deviceFlow = null
+                deviceFlows.remove(flow.nonce)
+                if (latestFlowNonce == flow.nonce) latestFlowNonce = ""
                 return@withContext account
             }
             delay(POLL_INTERVAL_MS)
         }
         throw IllegalStateException("等待授权超时，请在授权页完成登录后重试")
+    }
+
+    /** 从回调 URL 解出 nonce 精确取 flow；payload 为空（poll 型）时取最近一次 start() 的 flow。 */
+    private fun resolveFlow(payload: String?): DeviceFlow? {
+        if (!payload.isNullOrBlank()) {
+            val nonce = Regex("[?&]nonce=([^&]+)").find(payload)?.groupValues?.get(1)
+                ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            if (nonce != null) deviceFlows[nonce]?.let { return it }
+        }
+        val latest = latestFlowNonce
+        return if (latest.isEmpty()) null else deviceFlows[latest]
     }
 
     /** 查一次设备令牌；网页还没授权时返回 null。 */

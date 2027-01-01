@@ -446,7 +446,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
 
     /** 续期：客户端没有换票接口，校验 session 仍有效后顺延本地到期时间。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
-        if (account.accessToken.isEmpty()) return@withContext null
+        // 返回 null 会被调度器当成「不需要续期」并无限退避重试；缺凭据按作废处理，要求重新登录。
+        if (account.accessToken.isEmpty()) throw RefreshFailure.TokenExpired("缺少 accessToken")
         // 用业务域的积分端点探活，不用 workspace 域的 auth/me：
         // 后者实测 10/10 全是 502，拿它续期等于每次都失败。
         // 业务域的 points/balance 实测 8/8 稳定 200，且 401/100002 能区分凭据失效。
@@ -455,7 +456,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
             .headers(bizGetHeaders(account).toHeaders())
             .get().build()
         val resp = try {
-            Http.client.newCall(req).execute()
+            Http.client.newCall(req).executeCancellable()
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             throw RefreshFailure.Network(e.message ?: "续期网络错误")
         }

@@ -324,9 +324,9 @@ class ConsolePage(
                     onCopyKey = { copyText(context, "API Key", apiKey) },
                     onShowMissing = { if (unqueried > 0) missingShown = true },
                     onRefreshCredits = {
-                        if (running && creditsProgress == null) {
+                        // 以订阅是否存活做门闩：进度值会在批次结束前就回到 null，但订阅仍在收尾
+                        if (running && creditsSub == null) {
                             creditsProgress = 0 to 0
-                            creditsSub?.dispose()
                             creditsSub = refreshAllCredits(
                                 context = context,
                                 store = store,
@@ -1282,6 +1282,8 @@ private fun toggleGateway(context: Context, store: AccountStore) {
     }
     try {
         if (GatewayService.isRunning) {
+            // 停止也要清掉旧错误：否则停掉后卡片仍挂着上次的失败文案
+            GatewayService.recordError("")
             GatewayService.stop(context)
             return
         }

@@ -22,17 +22,19 @@ object BatchThrottle {
     private val lastDoneAt = HashMap<String, Long>()
 
     /**
-     * 每渠道的闸门路数（并发度）。1 = 串行。
+     * 每渠道的闸门路数（并发度）。1 = 串行。按 provider 各存各的。
      *
      * 批量任务改为并发后，一把闸门锁会让 8 路互相阻塞、等于没并发；
      * 按路数建多把闸门，每一路各自排队，间隔保护仍然生效。
      * 调用方通过 [setLanes] 在批次开始前设定，跑完归 1。
+     *
+     * 不能做成进程级全局：A 渠道 finally 把它归 1 时，正在跑的 B 渠道会被
+     * 瞬间压回串行，B 自己的 finally 又把全局改成 1，互相踩。
      */
-    @Volatile
-    private var lanes: Int = 1
+    private val lanes = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
-    /** 设定该批次的并发路数（>=1）。 */
-    fun setLanes(n: Int) { lanes = n.coerceAtLeast(1) }
+    /** 设定某渠道该批次的并发路数（>=1）。不传 provider 的旧调用已全部改掉。 */
+    fun setLanes(provider: String, n: Int) { lanes[provider] = n.coerceAtLeast(1) }
 
     /** 等闸门的上限：超过说明有孤儿请求占着路，抛 GateBusy 让调用方记「稍后重排」。 */
     const val GATE_WAIT_MS = 30_000L
@@ -50,7 +52,7 @@ object BatchThrottle {
     private val laneCursor = HashMap<String, Int>()
 
     private fun tryAcquireLane(provider: String): Int? {
-        val n = lanes
+        val n = lanes[provider] ?: 1
         synchronized(lock) {
             val start = laneCursor.getOrPut(provider) { 0 }
             for (k in 0 until n) {
@@ -97,15 +99,19 @@ object BatchThrottle {
             slot = tryAcquireLane(provider)
         }
         val lane = slot
+        // 只有真正进了 block 才算「这条路跑过一次」：在 delay（等间隔/等闸门）
+        // 期间被取消的协程没发过请求，不该给下一条留一个假的「上次完成时间」
+        var entered = false
         try {
             val gap = gapMs(provider)
             if (gap > 0L) {
                 val wait = lastDone(provider, lane) + gap - TimeSource.millis()
                 if (wait > 0L) delay(wait)
             }
+            entered = true
             return block()
         } finally {
-            markDone(provider, lane)
+            if (entered) markDone(provider, lane)
             releaseLane(provider, lane)
         }
     }

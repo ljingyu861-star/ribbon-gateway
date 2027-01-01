@@ -46,7 +46,11 @@ object TraeModelBinding {
     private val globalCanonicalNames = ConcurrentHashMap<String, String>()
 
     /** 一次对话请求的绑定结果。 */
-    data class Binding(val configName: String, val function: String, val modelName: String)
+    data class Binding(
+        val configName: String, val function: String, val modelName: String,
+        /** true = 没在模型表里查到真名，modelName 是 `config__dev` 兜底值。 */
+        val isFallback: Boolean = false,
+    )
 
     /**
      * 记录模型列表里的一条：某分组下某 config 的真名。
@@ -123,7 +127,7 @@ object TraeModelBinding {
                     ?.let { return Binding(globalCanonicalNames[lower] ?: canonical, fn, it) }
             }
         }
-        return Binding(canonical, preferred, "${canonical}__dev")
+        return Binding(canonical, preferred, "${canonical}__dev", isFallback = true)
     }
 
     /** 清空全部缓存（检查用例用）。 */
