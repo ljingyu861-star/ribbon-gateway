@@ -354,7 +354,7 @@ class DebugApi(
             com.ribbon.gateway.channel.ChannelErrors.MODELS,
         ).forEach { kind ->
             com.ribbon.gateway.channel.ChannelErrors.snapshotFor(provider, uid, kind)?.let {
-                j.put(kind, JSONObject().put("message", it.message).put("atMs", it.atMs))
+                j.put(kind, JSONObject().put("message", it.message).put("raw", it.raw).put("atMs", it.atMs))
             }
         }
         return j
