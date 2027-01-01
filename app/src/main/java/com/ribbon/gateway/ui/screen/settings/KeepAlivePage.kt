@@ -228,21 +228,18 @@ private fun KaSwitchGroup(
         )
         StRowGap()
         StSwitchRow(
-            title = "定时唤醒活动任务",
-            hint = "App 被划掉后仍按点执行活动任务",
+            title = "定时唤醒后台续期",
+            hint = "App 被划掉后仍按点续期快过期的凭据",
             checked = snap.alarmTask,
             onCheckedChange = { on ->
                 val prev = KeepAlivePrefs.getBool(context, KeepAlivePrefs.KEY_ALARM_TASK, false)
                 KeepAlivePrefs.setBool(context, KeepAlivePrefs.KEY_ALARM_TASK, on)
-                // 活动执行总开关与本开关同开同关：签到等写操作只随用户显式开启
-                com.ribbon.gateway.data.AutoTaskPrefs.setAutoActivity(context, on)
                 val applied = runCatching { ReviveAlarm.applySetting(context, on) }
                     .onFailure {
                         android.util.Log.e("WBGATEWAY", "定时唤醒：应用开关失败", it)
                     }.getOrDefault(false)
                 if (!applied) {
                     KeepAlivePrefs.setBool(context, KeepAlivePrefs.KEY_ALARM_TASK, prev)
-                    com.ribbon.gateway.data.AutoTaskPrefs.setAutoActivity(context, prev)
                 }
                 onVersionBump()
                 stToast(
@@ -254,8 +251,8 @@ private fun KaSwitchGroup(
                         on && !ReviveAlarm.hasExactAlarmPermission(context) ->
                             "已开启，但系统没给精确闹钟权限，唤醒时间可能有偏差；" +
                                 "到系统设置里给本应用放行「闹钟和提醒」"
-                        on -> "已开启，App 被划掉后仍会按点跑活动任务"
-                        else -> "已关闭，App 被划掉后不再跑活动任务"
+                        on -> "已开启，App 被划掉后仍会按点续期"
+                        else -> "已关闭，App 被划掉后不再自动续期"
                     },
                 )
             },

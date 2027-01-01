@@ -12,7 +12,7 @@ import com.ribbon.gateway.data.KeepAlivePrefs
 import com.ribbon.gateway.store.AccountStore
 
 /**
- * 保活闹钟 + 后台任务执行器：定时唤醒进程，按开关跑后台续期与自动签到，顺带拉起网关。
+ * 保活闹钟 + 后台任务执行器：定时唤醒进程，按开关跑后台续期，顺带拉起网关。
  * 用 setExactAndAllowWhileIdle（穿透 Doze 且精确）；Android 12+ 未授「闹钟和提醒」
  * 权限时降级 setAndAllowWhileIdle。
  */
@@ -102,9 +102,7 @@ object ReviveAlarm {
         AutoTaskPrefs.nextWakeAt(ctx) > System.currentTimeMillis()
 
     private fun needAnything(ctx: Context): Boolean = runCatching {
-        (AutoTaskPrefs.isAutoActivityOn(ctx) &&
-            KeepAlivePrefs.getBool(ctx, KeepAlivePrefs.KEY_ALARM_TASK, false)) ||
-            KeepAlivePrefs.anyChannelWakeRenewOn(ctx)
+        KeepAlivePrefs.anyChannelWakeRenewOn(ctx)
     }.getOrDefault(false)
 
     private fun pendingIntent(ctx: Context): PendingIntent {
@@ -138,7 +136,7 @@ object ReviveAlarm {
         }
 
     /**
-     * 闹钟触发：拉起网关，然后在工作线程里按开关跑续期与自动活动。
+     * 闹钟触发：拉起网关，然后在工作线程里按开关跑续期。
      * [pending] 是 goAsync 的凭据，任务收口时 finish。
      */
     fun onAlarmFired(ctx: Context, pending: android.content.BroadcastReceiver.PendingResult? = null) {
@@ -146,14 +144,11 @@ object ReviveAlarm {
         runCatching { AutoTaskPrefs.markTick(app) }
         RLog.i("ReviveAlarm", "闹钟触发")
 
-        val needActivity = runCatching {
-            AutoTaskPrefs.isAutoActivityOn(app) &&
-                KeepAlivePrefs.getBool(app, KeepAlivePrefs.KEY_ALARM_TASK, false)
-        }.getOrDefault(false)
+        // 只做后台续期。自动签到已按用户要求整条删除，签到只保留手动触发。
         val needWakeRenew = runCatching {
             KeepAlivePrefs.anyChannelWakeRenewOn(app)
         }.getOrDefault(false)
-        if (!needActivity && !needWakeRenew) {
+        if (!needWakeRenew) {
             // 开关全关：停链，不再重排
             cancel(app)
             runCatching { pending?.finish() }
@@ -205,16 +200,6 @@ object ReviveAlarm {
                 if (needWakeRenew) {
                     runCatching { AccountStore.get(app).renewWakeDueBlocking() }
                         .onFailure { RLog.e("ReviveAlarm", "后台续期失败", it) }
-                }
-                if (needActivity) {
-                    runCatching {
-                        val s = AccountStore.get(app).checkinAllBlocking(skipCheckedInToday = true)
-                        if (s.total > 0) {
-                            val line = "定时唤醒：签到 " + s.total + " 个号，新领 " + s.claimed +
-                                "，已签 " + s.already + "，失败 " + s.failed
-                            AutoTaskPrefs.recordRuns(app, listOf(line))
-                        }
-                    }.onFailure { RLog.e("ReviveAlarm", "自动活动执行失败", it) }
                 }
             } finally {
                 watchdog.removeCallbacksAndMessages(null)

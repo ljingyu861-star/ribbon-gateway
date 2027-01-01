@@ -7,22 +7,12 @@ import androidx.core.content.edit
 object AutoTaskPrefs {
     private const val FILE = "auto_tasks"
 
-    const val KEY_AUTO_ACTIVITY = "auto_activity"
-
     const val KEY_LAST_RUN_AT = "last_run_at"
     const val KEY_RUN_LOG = "run_log"
     private const val KEY_RUN_LOG_CLEARED = "run_log_cleared"
 
     fun sp(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-
-    /** 后台自动活动（签到等写操作）总开关；默认关，用户显式开启才跑。 */
-    fun isAutoActivityOn(ctx: Context): Boolean =
-        sp(ctx).getBoolean(KEY_AUTO_ACTIVITY, false)
-
-    fun setAutoActivity(ctx: Context, on: Boolean) {
-        sp(ctx).edit { putBoolean(KEY_AUTO_ACTIVITY, on) }
-    }
 
     const val KEY_INTERVAL_MIN = "interval_min"
 

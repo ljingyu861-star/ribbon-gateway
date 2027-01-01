@@ -748,107 +748,6 @@ class AccountStore(
         }
     }
 
-    /**
-     * 批量签到的同步实现（闹钟自动签到用），调用方须不在主线程。
-     * 只跑声明了每日签到能力的渠道；skipCheckedInToday = true 时跳过今天已签过的账号。
-     * 每渠道串行、渠道之间并发；同渠道相邻两次请求的间隔统一由 BatchThrottle 控制。
-     * 单轮时间预算 8 分钟：到点截断，剩余账号留到下一轮（它们的缓存状态未变，下轮会再进来）。
-     */
-    fun checkinAllBlocking(
-        provider: String? = null,
-        skipCheckedInToday: Boolean = false,
-        onProgress: (Int, Int) -> Unit = { _, _ -> },
-    ): CheckinSummary {
-        val budgetDeadline = TimeSource.millis() + CHECKIN_ROUND_BUDGET_MS
-        val today = com.ribbon.gateway.data.DayKey.today()
-        val accounts = (if (provider != null) pool.byProvider(provider) else pool.all())
-            .filter { acc ->
-                // 问题账号不参与批量签到（统一走 isProblemAccount）
-                if (com.ribbon.gateway.store.isProblemAccount(acc)) return@filter false
-                if (!acc.enabled || acc.authInvalid) return@filter false
-                val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
-                if (ch == null ||
-                    !com.ribbon.gateway.channel.capabilitiesOf(ch).supportsCheckin
-                ) return@filter false
-                // 自动签到（skipCheckedInToday）：今天已签 / 已确认未开通 / 已失败过的都跳过，
-                // 明天重新尝试。原来只跳过「已签」，未开通和失败的账号一天被重查 96 轮。
-                if (skipCheckedInToday &&
-                    AutoCheckinSkip.shouldSkipAuto(acc.checkinInfo, today)
-                ) return@filter false
-                true
-            }
-        val claimed = java.util.concurrent.atomic.AtomicInteger(0)
-        val already = java.util.concurrent.atomic.AtomicInteger(0)
-        val inactive = java.util.concurrent.atomic.AtomicInteger(0)
-        val failed = java.util.concurrent.atomic.AtomicInteger(0)
-        val done = java.util.concurrent.atomic.AtomicInteger(0)
-        val claimedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        val gained = java.util.concurrent.atomic.AtomicReference(0.0)
-
-        // 单个账号的签到：请求节奏交给共用节流器，结果只做计数
-        fun checkinOne(acc: Account) {
-            // 闸门被上一个号的孤儿请求占用：这个号没发请求，记失败继续下一个，
-            // 不能让异常穿出去中断整个渠道的循环
-            val result = try {
-                kotlinx.coroutines.runBlocking {
-                    com.ribbon.gateway.core.BatchThrottle.run(acc.provider) {
-                        checkinOneSuspend(acc, today)
-                    }
-                }
-            } catch (e: com.ribbon.gateway.core.BatchThrottle.GateBusy) {
-                RLog.w("AutoCheckin", "${acc.provider} 闸门占用，跳过 ${acc.uid.take(8)}")
-                null
-            }
-            when (result) {
-                is CheckinResult.Claimed -> {
-                    claimed.incrementAndGet()
-                    gained.updateAndGet { it + result.credit }
-                    claimedKeys.add(acc.provider + "/" + acc.uid)
-                }
-                CheckinResult.AlreadyClaimed -> already.incrementAndGet()
-                is CheckinResult.NotEligible -> inactive.incrementAndGet()
-                is CheckinResult.Failed -> failed.incrementAndGet()
-                null -> failed.incrementAndGet()
-            }
-            onProgress(done.incrementAndGet(), accounts.size)
-        }
-
-        // 每渠道一个线程串行跑，渠道之间并发；单轮时间预算到点截断，剩余账号下一轮再跑
-        val groups = accounts.groupBy { it.provider }.values.toList()
-        val workers = java.util.concurrent.Executors.newFixedThreadPool(
-            minOf(CHECKIN_WORKERS, groups.size.coerceAtLeast(1))
-        )
-        val budgetHit = java.util.concurrent.atomic.AtomicBoolean(false)
-        try {
-            for (list in groups) {
-                workers.execute {
-                    for (acc in list) {
-                        if (budgetHit.get()) break
-                        if (TimeSource.millis() >= budgetDeadline) {
-                            budgetHit.set(true)
-                            RLog.w("Checkin", "本轮签到到达时间预算，剩余账号留到下一轮")
-                            break
-                        }
-                        checkinOne(acc)
-                    }
-                }
-            }
-        } finally {
-            workers.shutdown()
-            runCatching { workers.awaitTermination(15, java.util.concurrent.TimeUnit.MINUTES) }
-        }
-
-        return CheckinSummary(
-            total = accounts.size,
-            claimed = claimed.get(),
-            already = already.get(),
-            inactive = inactive.get(),
-            failed = failed.get(),
-            gainedCredits = gained.get(),
-            claimedKeys = claimedKeys.toList(),
-        )
-    }
-
     companion object {
         private const val KEY = "account_store"
 
@@ -860,12 +759,6 @@ class AccountStore(
 
         /** 签到状态新鲜度：6 小时内不重复只读查询。 */
         private const val CHECKIN_STATUS_FRESH_MS = 6 * 3600_000L
-
-        /** 批量签到的跨渠道并发数（同渠道内由 BatchThrottle 串行）。 */
-        private const val CHECKIN_WORKERS = 4
-
-        /** 批量签到单轮时间预算：8 分钟，到点截断剩余账号下轮继续。 */
-        private const val CHECKIN_ROUND_BUDGET_MS = 8 * 60 * 1000L
 
         // ── 选号策略 ────────────────────────────────────────────────
         const val STRATEGY_STICKY_UNTIL_UNAVAILABLE = "sticky_until_unavailable"
