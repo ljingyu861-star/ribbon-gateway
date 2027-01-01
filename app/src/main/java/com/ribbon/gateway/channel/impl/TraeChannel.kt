@@ -463,7 +463,10 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     // （HTML/空体）」判 Unknown，是防止 CDN/接入层的 401 把好账号标死。
                     // 短路会绕过这条保护。统一走 classifyTrae。
                     kind = kind,
-                    message = kind.toDisplayText() + "（HTTP ${resp.code}）",
+                    // 4011 access_rejected 是上游拒请求内容（同账号不带某段 system 就通），
+                    // 「未知错误」会让用户以为是网络问题；直接给上游原话
+                    message = if (text.contains("4011")) "上游拒绝了本次请求内容（4011 access_rejected）"
+                        else kind.toDisplayText() + "（HTTP ${resp.code}）",
                     raw = text,
                 )
             }

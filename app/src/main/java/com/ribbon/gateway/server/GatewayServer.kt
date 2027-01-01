@@ -428,6 +428,7 @@ class GatewayServer(
                 // 被分类成 ParamError。单个号这样是误判，换号就能好；连续多个号都这样
                 // 才认定确实是我们发错了，快速失败。
                 var consecutiveParamErrors = 0
+                var consecutiveUnknown = 0
                 // 带图请求跳过「已知处理不了图片」的渠道（实测学习，不靠声明）
                 val reqHasImage = RequestShape.hasImage(json)
                 // 同一渠道连续「模型不可用」的次数：跨渠道候选链里按渠道分别计
@@ -1029,6 +1030,15 @@ class GatewayServer(
                             continue
                         }
                         consecutiveParamErrors = 0
+                        // Unknown 含 TRAE 4011 access_rejected：上游拒的是请求内容（实测：
+                        // 同账号不带某段 system 就通），换号没用。实测一次请求连撞 15 个号全 403，
+                        // 白耗账号。连续 2 个号都 Unknown 就认定是请求级问题，直接回客户端。
+                        if (kind == ErrorKind.Unknown) {
+                            consecutiveUnknown++
+                            if (consecutiveUnknown >= 2) break
+                            continue
+                        }
+                        consecutiveUnknown = 0
                         // 渠道对带图请求回明确的图片错误：记住它，之后带图请求不再选它
                         if (reqHasImage && imageUnsupportedCache.looksLikeImageFailure(outcome.reason)) {
                             imageUnsupportedCache.mark(account.provider, com.ribbon.gateway.core.TimeSource.millis())
