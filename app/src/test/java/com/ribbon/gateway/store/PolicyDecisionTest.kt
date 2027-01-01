@@ -13,8 +13,15 @@ import org.junit.Test
 class PolicyDecisionTest {
 
     @Test
-    fun `内容拦截不算账号风控`() {
-        assertFalse(PolicyDecision.isAccountRisk("""HTTP 403: {"code":11140,"msg":"request illegal"}"""))
+    fun `WorkBuddy 11140 是封号算风控`() {
+        // 用户确认：回 11140 的号就是被封了，换号能过只是别的号还没被封。
+        // 原来当「单次内容拦截」只短冷却，被封的号 5 分钟后又被选号再撞。
+        assertTrue(PolicyDecision.isAccountRisk("""HTTP 403: {"code":11140,"msg":"request illegal"}"""))
+        assertTrue(PolicyDecision.isAccountRisk("账号被限制（code=11140 HTTP 403）"))
+    }
+
+    @Test
+    fun `其它内容拦截不算账号风控`() {
         assertFalse(PolicyDecision.isAccountRisk("内容违规，无法生成"))
         assertFalse(PolicyDecision.isAccountRisk("prompt policy violation"))
     }

@@ -1399,8 +1399,8 @@ class GatewayServer(
                             lastErrorKind = kind.name, lastErrorMsg = reason,
                         )
                     } else {
-                        // 单次请求内容被拦截（如 buddy 11140 request illegal）：只短冷却，
-                        // 不标风控，免得污染问题账号页
+                        // 不在 isAccountRisk 关键词里的 PolicyBlocked（如小浣熊的部分拦截）：
+                        // 只短冷却，不标风控，免得污染问题账号页。buddy 11140 已改为标风控。
                         latest.copy(
                             rateLimitedUntilMs = (now + minOf(prefs.rateLimitCooldownMs, PolicyDecision.CONTENT_COOLDOWN_CAP_MS))
                                 .coerceAtMost(now + prefs.accountCooldownCapMs),

@@ -292,10 +292,16 @@ open class WorkBuddyBase(
                 if (!resp.isSuccessful) {
                     val text = resp.readTextCancellable()
                     val kind = classifyBuddy(resp.code, text)
+                    // 业务码要进 message：网关按文案里的码判「封号」还是「单次内容拦截」
+                    // （PolicyDecision.isAccountRisk），只给 kind 不够。
+                    val o = runCatching { JSONObject(text) }.getOrNull()
+                    val biz = o?.optInt("code", -1)?.takeIf { it != -1 }
+                        ?: o?.optJSONObject("error")?.optJSONObject("data")?.optInt("code", -1) ?: -1
+                    val bizPart = if (biz > 0) "code=$biz " else ""
                     return@withContext ChatResult.Failed(
                         code = resp.code,
                         kind = kind,
-                        message = kind.toDisplayText() + "（HTTP ${resp.code}）",
+                        message = kind.toDisplayText() + "（" + bizPart + "HTTP ${resp.code}）",
                         raw = text,
                     )
                 }
