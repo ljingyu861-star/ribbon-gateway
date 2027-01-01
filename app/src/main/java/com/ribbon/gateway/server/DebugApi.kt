@@ -35,6 +35,8 @@ class DebugApi(
         /** 读原始日志（每次尝试一行，含失败原文）。 */
         val logs: () -> List<String>,
         val requestSummary: () -> Map<String, Any>,
+        /** 最近的请求记录（含请求/返回原文），排障用。 */
+        val recentRecords: (Int) -> List<RequestRecord>,
     )
 
     /** 返回 null = 路径不是调试接口（交给主路由）。 */
@@ -68,6 +70,28 @@ class DebugApi(
                     val n = query["limit"]?.toIntOrNull() ?: 200
                     ok(JSONObject().put("items", JSONArray().apply {
                         ops.logs().take(n).forEach { put(it) }
+                    }))
+                }
+                sub == "/records" && method == "GET" -> {
+                    // 最近请求记录（含请求/返回原文）：排障时看客户端发了什么、上游回了什么
+                    val n = query["limit"]?.toIntOrNull() ?: 20
+                    val provider = query["provider"]
+                    val failedOnly = query["failed"] == "1"
+                    val list = ops.recentRecords(n * 3)
+                        .filter { provider == null || it.provider == provider }
+                        .filter { !failedOnly || !it.ok }
+                        .take(n)
+                    ok(JSONObject().put("items", JSONArray().apply {
+                        list.forEach { r -> put(JSONObject()
+                            .put("atMs", r.atMs)
+                            .put("provider", r.provider)
+                            .put("model", r.model)
+                            .put("ok", r.ok)
+                            .put("accountKey", r.accountKey)
+                            .put("error", r.error)
+                            .put("attempts", r.attempts)
+                            .put("requestBody", r.requestBody)
+                            .put("responseBody", r.responseBody)) }
                     }))
                 }
                 sub == "/op" && method == "POST" -> op(body, now)

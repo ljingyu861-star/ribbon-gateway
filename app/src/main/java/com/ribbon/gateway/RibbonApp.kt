@@ -69,6 +69,7 @@ class RibbonApp : Application() {
                     remove = { acc: com.ribbon.gateway.store.Account -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
                     logs = { runtime.logs.toList() },
                     requestSummary = { runtime.requestSummary() },
+                    recentRecords = { n -> runtime.records.toList().asReversed().take(n) },
                 ),
             ),
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },
