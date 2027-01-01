@@ -8,6 +8,8 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
@@ -167,11 +169,29 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
         val firstIsSystem = first != null &&
             first.optString("role").equals("system", ignoreCase = true)
         if (firstIsSystem && first != null) {
-            val old = first.optString("content")
-            if (!old.startsWith("You are a personal assistant running inside OpenClaw.")) {
-                first.put("content", IDENTITY_PREFIX + old)
+            // content 可能是字符串，也可能是 OpenAI 多模态数组 [{type:"text",text:..},..]；
+            // 数组不能 optString（会把整段 JSON 当文本覆盖回去），改为在头部插一段文本块。
+            val content = first.opt("content")
+            when {
+                content is org.json.JSONArray -> {
+                    val head = content.optJSONObject(0)
+                    val headText = head?.optString("text").orEmpty()
+                    if (!(head?.optString("type") == "text" &&
+                            headText.startsWith("You are a personal assistant running inside OpenClaw.")))
+                    {
+                        content.put(0, JSONObject().put("type", "text").put("text", IDENTITY_PREFIX))
+                    }
+                    first.put("content", content)
+                    payload.put("messages", msgs)
+                }
+                else -> {
+                    val old = first.optString("content")
+                    if (!old.startsWith("You are a personal assistant running inside OpenClaw.")) {
+                        first.put("content", IDENTITY_PREFIX + old)
+                    }
+                    payload.put("messages", msgs)
+                }
             }
-            payload.put("messages", msgs)
         } else {
             val withSystem = org.json.JSONArray()
             withSystem.put(JSONObject().put("role", "system").put("content", IDENTITY_PREFIX))
@@ -180,6 +200,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
         }
         // 客户端给了 max_tokens 就原样透传，不静默抬升；只有缺失时才补默认值。
         if (!payload.has("max_tokens") || payload.isNull("max_tokens")) payload.put("max_tokens", 10_000)
+        // 上游只支持流式：与其它渠道一致，一律以 stream=true 发出。
+        payload.put("stream", true)
 
         val raw = payload.toString().toByteArray(Charsets.UTF_8)
         val headers = chatHeaders() + mapOf(
@@ -198,10 +220,11 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 val resp = Http.chatClient.newCall(req).executeCancellable()
                 if (!resp.isSuccessful) {
                     val text = resp.readTextCancellable()
+                    val kind = classifyAutoClaw(resp.code, text)
                     return@withContext ChatResult.Failed(
                         code = resp.code,
-                        kind = classifyAutoClaw(resp.code, text),
-                        message = "HTTP ${resp.code}: ${text.take(200)}",
+                        kind = kind,
+                        message = kind.toDisplayText() + "（HTTP ${resp.code}）",
                         raw = text,
                     )
                 }
@@ -286,17 +309,30 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("HTTP $code: " + text.take(120))
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
             }
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
+            RLog.w("AutoClawCN", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")
-        if (o.optInt("code") != 0) throw com.ribbon.gateway.channel.RefreshFailure.Other("业务码 ${o.optInt("code")}")
+            ?: run {
+                RLog.w("AutoClawCN", "续期响应非 JSON: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
+        if (o.optInt("code") != 0) {
+            RLog.w("AutoClawCN", "续期业务码 ${o.optInt("code")}: ${o.optString("msg").take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+        }
         val data = o.optJSONObject("data")
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 data")
+            ?: run {
+                RLog.w("AutoClawCN", "续期响应缺少 data: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         val newToken = data.optString("access_token").ifEmpty { data.optString("token") }
-        if (newToken.isEmpty()) throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 access_token")
+        if (newToken.isEmpty()) {
+            RLog.w("AutoClawCN", "续期响应缺少 access_token: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+        }
         // refresh 响应通常不带 expires_at，用新票 JWT 的 exp 定到期
         val expiresMs = expiresMsOf(data.opt("expires_at")).takeIf { it > 0L }
             ?: jwtExpMs(newToken).takeIf { it > 0L } ?: account.expiresAtMs

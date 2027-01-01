@@ -98,6 +98,8 @@ object AccountTransfer {
         val error: String = "",
         /** 包里凭据不比现有账号新的条数：跳过不覆盖。 */
         val skipped: Int = 0,
+        /** 包里凭据与池内完全相同的条目：只补了昵称等非凭据字段，不算更新也不算跳过。 */
+        val same: Int = 0,
     )
 
     /** 限长读入整个流，超过上限抛 IOException。 */
@@ -247,33 +249,13 @@ object AccountTransfer {
         // 新增数只用于回报文案：merge 只在池里已有该号时才调用，
         // 所以这里按写入前的池状态数一遍即可（并发下可能差 1，不影响凭据正确性）
         val added = candidates.count { pool.get(it.provider, it.uid) == null }
-        var skipped = 0
-        var updated = 0
+        val counts = com.ribbon.gateway.store.ImportMerge.Counts()
         pool.putAll(candidates) { cur, acc ->
-            if (!com.ribbon.gateway.store.ImportReplace.shouldReplace(cur, acc)) {
-                skipped++
-                return@putAll cur
-            }
-            if (cur.accessToken == acc.accessToken && cur.refreshToken == acc.refreshToken) {
-                // 凭据相同：只补昵称等非凭据字段，不算「更新凭据」
-                skipped++
-                return@putAll cur.copy(
-                    nickname = cur.nickname.ifEmpty { acc.nickname },
-                    enterpriseId = cur.enterpriseId.ifEmpty { acc.enterpriseId },
-                )
-            }
-            updated++
-            cur.copy(
-                nickname = acc.nickname.ifEmpty { cur.nickname },
-                accessToken = acc.accessToken,
-                refreshToken = acc.refreshToken,
-                expiresAtMs = acc.expiresAtMs,
-                issuedAtMs = acc.issuedAtMs,
-                refreshExpiresAtMs = acc.refreshExpiresAtMs,
-                enterpriseId = acc.enterpriseId.ifEmpty { cur.enterpriseId },
-                extra = if (acc.extra.length() > 0) acc.extra else cur.extra,
-            )
+            com.ribbon.gateway.store.ImportMerge.merge(cur, acc, counts)
         }
+        val skipped = counts.skipped
+        val same = counts.same
+        val updated = counts.updated
 
         // 导入的号统一挂上自动续期调度，并把 knownModels 灌进模型目录供裸名路由。
         if (added + updated > 0) {
@@ -287,12 +269,15 @@ object AccountTransfer {
         }
 
         return ImportResult(
-            total = arr.length(),
+            // 文件里的条目数 = 实际处理过的（pending，重复 provider/uid 只留最后一条）
+            // + 解析阶段剔除的（failed）。原先按数组长度报，有重复条目时会对不上。
+            total = pending.size + failed,
             added = added,
             updated = updated,
             failed = failed,
             channels = channels,
             skipped = skipped,
+            same = same,
         )
         }
     }

@@ -74,9 +74,11 @@ class AccountStatusPage : WbPage {
             if (visible) accounts = store.snapshot()
         }
         val poolRevision = store.pool.revision
+        // 熔断器状态变化不推进 pool.revision，单独读 Breakers.revision 才能触发重绘
+        val breakerRevision = com.ribbon.gateway.data.Breakers.default.revision
 
         // 熔断器状态与账号字段合并判定（AccountStatusKind），按「需人工优先」排序
-        val problems = remember(accounts, now, poolRevision) {
+        val problems = remember(accounts, now, poolRevision, breakerRevision) {
             val breakers = com.ribbon.gateway.data.Breakers.default.snapshot()
                 .associate { it.first to (it.second to it.third) }
             accounts.mapNotNull { acc ->
@@ -446,9 +448,9 @@ private suspend fun chatTest(acc: Account): TestOutcome = withContext(Dispatcher
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
-        val cost = System.currentTimeMillis() - started
+        com.ribbon.gateway.core.RLog.w("Test", "对话测试异常: ${e.javaClass.name}: ${e.message}")
         return@withContext TestOutcome(
-            "失败：请求异常 " + (e.message ?: e.javaClass.simpleName) + " · " + cost + "ms",
+            chErrorText(e, "对话测试失败"),
             ChTone.BAD,
         )
     }

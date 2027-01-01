@@ -134,5 +134,10 @@ class RibbonApp : Application() {
         }.onFailure { RLog.e("App", "恢复保活失败", it) }
         runCatching { ReviveAlarm.restoreIfEnabled(this) }
             .onFailure { RLog.e("App", "恢复保活闹钟失败", it) }
+
+        // 关于「系统强行停止后重开是否自动起网关」：
+        // 系统的 force-stop 不会经过我们的 stop()，isUserStopped 不会被置位，
+        // 所以重开 App 时 MainActivity 的 start(manual=false) 会把网关自动拉起来。
+        // 这是用户期望的行为（强制停止只是为了结束进程，不是「关掉网关」），故意不改。
     }
 }

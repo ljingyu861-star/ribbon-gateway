@@ -147,7 +147,15 @@ internal fun AccessPage(onBack: () -> Unit) {
         }
 
         Spacer(Modifier.height(StSpace.sm))
-        StButton(text = "重新生成 Key", onClick = {
+        // 空 Key 时没有「旧 Key」可失效：按钮叫「生成 Key」，直接生成，不弹失效确认
+        if (key.isEmpty()) {
+            StButton(text = "生成 Key", onClick = {
+                val k = ApiKeyStore.regenerate(context)
+                GatewayService.log("已生成 API Key")
+                version++
+                dialog = StDialogSpec.alert("新 Key", k)
+            })
+        } else StButton(text = "重新生成 Key", onClick = {
             dialog = StDialogSpec.confirm(
                 title = "重新生成 Key",
                 message = "生成一个新的随机 Key，旧的立即失效。已配置旧 Key 的客户端需要重新填写。",

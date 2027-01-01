@@ -338,7 +338,11 @@ class GatewayServer(
                     // 已提交响应：只记录并收口（socket.use 关流），不追加第二套 HTTP 头
                     RLog.w("Gateway", "响应已提交，连接直接关闭")
                 } else {
-                    runCatching { writeJson(output, 500, errorJson("internal", e.message ?: "error")) }
+                    // e.message 可能带本地路径/类名，只进日志，不回给客户端
+                    runCatching {
+                        writeJson(output, 500, errorJson("internal",
+                            "网关内部错误，请重启网关；若持续出现请导出日志反馈"))
+                    }
                 }
             }
         }
@@ -649,7 +653,7 @@ class GatewayServer(
                         // 不带 errorKind：本地并发闸门不算上游限流，不写账号冷却。
                         settleProbe()
                         lastOutcome = Forwarder.ForwardOutcome(
-                            false, 429, reason = "并发已满，请稍后重试")
+                            false, 429, reason = "网关并发已满，请稍后重试")
                         runtime.recordRequest(
                             RequestRecord(
                                 provider = account.provider,
@@ -683,7 +687,8 @@ class GatewayServer(
                         gate.release(gateKey)
                         settleProbe()
                         lastOutcome = Forwarder.ForwardOutcome(
-                            false, 501, reason = "渠道「${account.provider}」不支持对话")
+                            false, 501, reason = "渠道「${account.provider}」只支持额度/签到，不支持对话；" +
+                                "到「模型」页把模型切到其他渠道")
                         runtime.recordRequest(
                             RequestRecord(
                                 provider = account.provider, model = model, ok = false,
@@ -716,8 +721,10 @@ class GatewayServer(
                     if (coolUntil > nowMs) {
                         gate.release(gateKey)
                         settleProbe()
+                        // 冷却文案带剩余秒数，让用户知道等多久而不是干等
+                        val remainSec = (coolUntil - nowMs + 999L) / 1000L
                         lastOutcome = Forwarder.ForwardOutcome(
-                            false, 429, reason = "模型「$model」冷却中，请稍后重试")
+                            false, 429, reason = "模型「$model」冷却中，约 $remainSec 秒后可重试")
                         runtime.recordRequest(
                             RequestRecord(
                                 provider = account.provider, model = model, ok = false,
@@ -817,6 +824,7 @@ class GatewayServer(
                         }
                         runtime.updateInFlightPhase(flightId, InFlightPhase.REQUESTING)
                         // 到这里才真正要发上游请求：重试预算按「实际发出的上游请求数」计。
+                        // maxAttempts 含首发：maxAttempts=3 = 首发 1 次 + 换号 2 次（UI 文案由批次G 同步）。
                         attempts++
                         // 转发到上游（Forwarder 是 suspend，在线程里用 runBlocking 桥接）。
                         // 流式预算只限首帧前；非流式保留整段总时限。
@@ -1068,9 +1076,18 @@ class GatewayServer(
                         ok = false, elapsedMs = 0L, reason = "所有账号均不可用",
                         warn = true,
                     )
+                    // 最早恢复时间：取各候选的限流到期 / 风险标记解除 / 模型冷却 / 熔断剩余的最小值
+                    val recoverInMs = router.nextReadyDelayMs(
+                        ordered, resolution.model, resolution.group,
+                        com.ribbon.gateway.core.TimeSource.millis())
+                    val recoverHint = if (recoverInMs != null && recoverInMs > 0L) {
+                        val minutes = (recoverInMs + 59_999L) / 60_000L
+                        if (minutes >= 1L) "约 $minutes 分钟后自动恢复" else "约 1 分钟后自动恢复"
+                    } else "稍后自动恢复"
                     writeJson(out, 503, errorJson("no_available_account",
                         if (allNoCredits) "所有账号都无额度（上游返回 0），充值或等上游发放后再试"
-                        else "所有账号均不可用（熔断或限流中）"))
+                        else "所有账号暂时不可用（部分被上游限流，部分连续失败被暂停），" +
+                            "$recoverHint；可到「问题账号」页查看"))
                     return
                 }
                 if (finalOutcome.ok || finalOutcome.committed) {
@@ -1087,7 +1104,9 @@ class GatewayServer(
                 val type = finalOutcome.errorKind?.name?.lowercase() ?: when {
                     finalOutcome.httpCode == 501 -> "not_implemented"
                     // 本地闸门/排队失败无 errorKind，按限流语义报
-                    finalOutcome.httpCode == 429 -> "rate_limited"
+                    // 本地闸门/排队满不是上游限流：type 用 server_busy（与线程池满 503 一致），
+                    // 避免 SDK 按上游 rate_limited 做退避
+                    finalOutcome.httpCode == 429 -> "server_busy"
                     finalOutcome.httpCode == 504 -> "timeout"
                     // 空等预算用完：没有立即可用的号
                     finalOutcome.httpCode == 503 -> "no_available_account"
@@ -1338,10 +1357,19 @@ class GatewayServer(
         val healthModel = if (account.provider == "trae") model.substringBefore("__") else model
         pool.update(account.provider, account.uid) { latest ->
             when (kind) {
-                ErrorKind.AuthInvalid -> latest.copy(
-                    authInvalid = true,
-                    lastErrorKind = kind.name, lastErrorMsg = reason,
-                )
+                ErrorKind.AuthInvalid -> {
+                    // 续期刚失败时 renewOneLocked 已写「登录已失效，请重新登录」这类真因；
+                    // 这里用对话 401 的 reason（HTTP 401: …）覆盖会让用户看不出是票作废还是网络抖动。
+                    // 池内已是 AuthInvalid 且带更具体文案时保留。
+                    val keepReason = latest.authInvalid &&
+                        latest.lastErrorKind == ErrorKind.AuthInvalid.name &&
+                        latest.lastErrorMsg.isNotEmpty()
+                    latest.copy(
+                        authInvalid = true,
+                        lastErrorKind = kind.name,
+                        lastErrorMsg = if (keepReason) latest.lastErrorMsg else reason,
+                    )
+                }
                 ErrorKind.RateLimited -> latest.copy(
                     rateLimitedUntilMs = (now + (if (raMs > 0) raMs else prefs.rateLimitCooldownMs))
                         .coerceAtMost(now + prefs.accountCooldownCapMs),

@@ -215,6 +215,15 @@ class AccountPool(private val file: File) {
     /** 查询单个账号。 */
     fun get(provider: String, uid: String): Account? = accounts[keyOf(provider, uid)]
 
+    /**
+     * 以池内最新快照替换调用方手里的旧对象；池里已没有这个号时原样返回。
+     *
+     * 调用方（额度刷新、签到等）拿的可能是批次启动时的旧快照：期间续期换过票、
+     * 或解除标记改过 authInvalid，再用旧对象发请求会拿作废的 token 去打上游。
+     * 这里统一「读一次最新的」，与 [update] 一样按 provider+uid 定位不串号。
+     */
+    fun latestOf(acc: Account): Account = accounts[keyOf(acc.provider, acc.uid)] ?: acc
+
     /** 按渠道列出账号，直接读不可变排序快照。 */
     fun byProvider(provider: String): List<Account> {
         ensureSnapshots()

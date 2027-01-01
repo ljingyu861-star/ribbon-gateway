@@ -93,6 +93,34 @@ class AccountStatusKindTest {
     }
 
     @Test
+    fun `熔断文案：到期前带剩余分钟，到期后说下个请求验证`() {
+        val remaining = AccountStatusKind.of(acc(), now, BreakerState.OPEN, breakerRemainMs = 90_000)
+        assertEquals("熔断中，2 分钟后解除", remaining.detail)
+        val due = AccountStatusKind.of(acc(), now, BreakerState.OPEN, breakerRemainMs = 0)
+        assertEquals("熔断已到期，下个请求验证后恢复", due.detail)
+        assertEquals("恢复中，下一个请求验证",
+            AccountStatusKind.of(acc(), now, BreakerState.HALF_OPEN).detail)
+    }
+
+    @Test
+    fun `剩余分钟向上取整`() {
+        // 61 秒：原先 61/60=1 显示「1 分钟」，实际还剩 1 分 01 秒，按 2 分钟报
+        val s = AccountStatusKind.of(acc(), now, BreakerState.OPEN, breakerRemainMs = 61_000)
+        assertEquals("熔断中，2 分钟后解除", s.detail)
+        val exact = AccountStatusKind.of(acc(), now, BreakerState.OPEN, breakerRemainMs = 120_000)
+        assertEquals("熔断中，2 分钟后解除", exact.detail)
+        val under = AccountStatusKind.of(acc(), now, BreakerState.OPEN, breakerRemainMs = 59_000)
+        assertEquals("熔断中，59 秒后解除", under.detail)
+    }
+
+    @Test
+    fun `待续期文案缩短`() {
+        val stale = AccountStatusKind.of(
+            acc(expiresAtMs = now - 1, refreshToken = "r", refreshExpiresAtMs = now + 1), now, null)
+        assertEquals("凭据过期，等待自动续期（或点续期）", stale.detail)
+    }
+
+    @Test
     fun `冷却中：列出，不需人工`() {
         val s = AccountStatusKind.of(acc(rateLimitedUntilMs = now + 30_000), now, null)
         assertEquals(AccountStatusKind.Kind.COOLING, s.kind)

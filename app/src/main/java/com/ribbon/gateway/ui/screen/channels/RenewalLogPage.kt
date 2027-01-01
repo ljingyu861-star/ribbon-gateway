@@ -216,7 +216,8 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
         store.snapshot().filter { it.provider == channelId }
     }
     val accountCount = channelAccounts.size
-    val nowMs = remember(refreshTick) { System.currentTimeMillis() }
+    // 时间随 tick 走：停留在页面时「多久后过期」不能冻结在进页那一刻
+    val nowMs = rememberNow(active = true)
     val renewPercent = if (policy.supported) policy.renewAtPercent else 0
     fun fmtLeft(ts: Long?): String {
         if (ts == null || ts <= 0) return "未记录"
@@ -234,6 +235,11 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
         return java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
             .format(java.util.Date(ts))
     }
+    // 整轮唤醒是否真的跑过：ReviveAlarm 每次触发写 lastTickAt，0 = 从未唤醒。
+    // 跟 logText 一起刷新：手动/自动续期后重新读，不另起轮询。
+    val lastTickAt = remember(logText, refreshTick) { AutoTaskPrefs.lastTickAt(appContext) }
+    val lastTickText = if (lastTickAt <= 0L) "尚未唤醒过"
+    else "上次唤醒：" + fmtAbs(lastTickAt)
 
     var alarmOn by remember(channelId) {
         mutableStateOf(KeepAlivePrefs.isChannelReviveOn(appContext, channelId))
@@ -495,6 +501,13 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
                             style = WbTheme.type.micro,
                             color = WbTheme.colors.textTertiary,
                             maxLines = 2,
+                        )
+                        // 整轮唤醒是否真的跑过：没痕迹就如实说，别让人以为闹钟在工作
+                        if (wakeRenewOn) ChText(
+                            text = lastTickText,
+                            style = WbTheme.type.micro,
+                            color = WbTheme.colors.textTertiary,
+                            maxLines = 1,
                         )
                     }
                     ChSwitch(

@@ -591,8 +591,9 @@ internal fun chClock(atMs: Long): String = runCatching {
 }.getOrDefault("")
 
 internal fun chDate(ms: Long): String = runCatching {
+    // 用本机时区：用户在国外时 GMT+8 会显示成「错误的时间」
     java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
-        timeZone = java.util.TimeZone.getTimeZone("GMT+8")
+        timeZone = java.util.TimeZone.getDefault()
     }.format(java.util.Date(ms))
 }.getOrDefault("")
 
@@ -611,13 +612,35 @@ internal fun chExpiry(acc: Account, now: Long): String {
     // 自动续期判定：渠道支持续期 + 本机存了续期票（纯函数不读偏好，开关由调用方补文案）
     val willAutoRenew = channelSupportsRefresh(acc.provider) && acc.refreshToken.isNotEmpty()
     val tail = if (willAutoRenew) " · 到期前自动续期" else ""
+    // 「N 分钟后过期」的边界：不足 1 分钟时 min 算出 0，显示「0 分钟后过期」是废话
     return when {
         remain <= 0 -> if (willAutoRenew) "凭据已过期，等待自动续期" else "凭据已过期"
+        remain < 60_000 -> "凭据即将过期" + tail
         min < 60 -> "凭据 ${min} 分钟后过期" + tail
-        min < 1440 -> "凭据 ${min / 60} 小时 ${min % 60} 分后过期" + tail
-        else -> "凭据 ${min / 1440} 天 ${(min % 1440) / 60} 小时后过期" + tail
+        // 整点小时不带「0 分」，否则「2 小时 0 分」读起来像两个时间
+        min < 1440 -> if (min % 60 == 0L) "凭据 ${min / 60} 小时后过期" + tail
+            else "凭据 ${min / 60} 小时 ${min % 60} 分后过期" + tail
+        // 整天不带「0 小时」，同理
+        min % 60 == 0L -> if ((min % 1440) / 60 == 0L) "凭据 ${min / 1440} 天后过期" + tail
+            else "凭据 ${min / 1440} 天 ${(min % 1440) / 60} 小时后过期" + tail
+        else -> "凭据 ${min / 1440} 天 ${(min % 1440) / 60} 小时 ${min % 60} 分后过期" + tail
     }
 }
+
+/**
+ * 界面「可用」的唯一口径：与控制台的分类一致——启用、凭据有效且可续、不在风控/冷却、不是新鲜 0 额度。
+ * 渠道卡与控制台共用，避免同一个词在两个页面给出不同数字。
+ * 需要 [pool] 判「凭据能否真的用」（续期隔离 / AT 过期 / 空 token 都由它挡）。
+ */
+internal fun Account.isUsableForDisplay(
+    now: Long,
+    pool: com.ribbon.gateway.store.AccountPool,
+): Boolean = enabled &&
+    !isCredentialDead(this, now) &&
+    pool.isCredentialUsable(this) &&
+    !riskActive(now) &&
+    (rateLimitedUntilMs <= 0 || now >= rateLimitedUntilMs) &&
+    !noCreditsNow(now)
 
 internal fun chBriefErr(raw: String): String {
     val start = raw.indexOf('{')

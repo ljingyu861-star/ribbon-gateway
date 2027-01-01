@@ -151,6 +151,9 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
             StRowGap()
             WallpaperSlider(
                 title = "壁纸遮罩",
+                // 同一个滑块两套值：得说清现在拖的是哪一套
+                hint = "盖在壁纸上的暗/亮层，越高文字越清楚、壁纸越淡（当前："
+                    + (if (dark) "深色" else "浅色") + "模式）",
                 value = if (dark) appearance.darkScrim else appearance.lightScrim,
                 range = 0f..0.70f,
                 onChange = { value ->
@@ -250,12 +253,16 @@ private fun WallpaperSlider(
     title: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    hint: String = "",
     onChange: (Float) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = WbTheme.dimens.lg, vertical = WbTheme.dimens.sm)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(title, style = WbTheme.type.body, color = WbTheme.colors.textPrimary, modifier = Modifier.weight(1f))
             Text("${(value * 100).toInt()}%", style = WbTheme.type.caption, color = WbTheme.colors.textSecondary)
+        }
+        if (hint.isNotEmpty()) {
+            Text(hint, style = WbTheme.type.micro, color = WbTheme.colors.textTertiary)
         }
         Slider(
             value = value,

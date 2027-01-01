@@ -64,15 +64,16 @@ object AccountStatusKind {
         // 用户看不到它为什么不见了（渠道关了自动续期时尤其明显）。
         isCredentialStale(acc, now, supportsRefresh) -> Status(
             Kind.STALE,
-            "凭据已过期，等待续期。自动续期开着会自己恢复；关着的话点「续期」立刻续期",
+            "凭据过期，等待自动续期（或点续期）",
             false,
         )
         breaker == BreakerState.OPEN -> Status(
             Kind.BREAKING,
-            if (breakerRemainMs > 0) "熔断中，" + remain(now, now + breakerRemainMs) else "熔断中，等待试探",
+            if (breakerRemainMs > 0) "熔断中，" + remain(now, now + breakerRemainMs)
+            else "熔断已到期，下个请求验证后恢复",
             false,
         )
-        breaker == BreakerState.HALF_OPEN -> Status(Kind.BREAKING, "半开试探中", false)
+        breaker == BreakerState.HALF_OPEN -> Status(Kind.BREAKING, "恢复中，下一个请求验证", false)
         !acc.enabled -> Status(Kind.DISABLED, "已停用", false)
         now < acc.rateLimitedUntilMs -> Status(Kind.COOLING, "冷却中，" + remain(now, acc.rateLimitedUntilMs), false)
         // 无额度单独一类：它不是「等一会就好」的冷却，需要充值或等上游发额度。
@@ -99,6 +100,8 @@ object AccountStatusKind {
         val ms = until - now
         if (ms <= 0) return "即将解除"
         val s = ms / 1000
-        return if (s < 60) s.toString() + " 秒后解除" else (s / 60).toString() + " 分钟后解除"
+        // 分钟向上取整：剩 61 秒显示「2 分钟」而不是「1 分钟」，避免显示 0 分钟
+        return if (s < 60) s.toString() + " 秒后解除"
+        else ((s + 59) / 60).toString() + " 分钟后解除"
     }
 }

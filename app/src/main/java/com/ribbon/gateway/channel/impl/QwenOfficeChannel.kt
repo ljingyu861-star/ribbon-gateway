@@ -12,6 +12,8 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
@@ -223,10 +225,11 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             if (!resp.isSuccessful) {
                 val err = resp.readTextCancellable()
                 val httpCode = resp.code
+                val kind = kindOf(httpCode, err)
                 return@withContext ChatResult.Failed(
                     code = httpCode,
-                    kind = kindOf(httpCode, err),
-                    message = "HTTP " + httpCode + ": " + err.take(200),
+                    kind = kind,
+                    message = kind.toDisplayText() + "（HTTP " + httpCode + "）",
                     raw = err,
                 )
             }
@@ -565,13 +568,15 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             .put("object", "chat.completion.chunk")
             .put("created", innerObj.optLong("created", System.currentTimeMillis() / 1000))
             .put("model", innerObj.optString("model"))
+        // 上游偶发把 finish_reason 写成字面字符串 "null"，不是没结束
+        val finishReason = finish?.takeIf { it != "null" }
         val newDelta = JSONObject()
         if (!role.isNullOrEmpty()) newDelta.put("role", role)
         if (content != null) newDelta.put("content", content)
         if (reasoning != null) newDelta.put("reasoning_content", reasoning)
         if (hasTools) newDelta.put("tool_calls", toolCalls)
         val newChoice = JSONObject().put("index", 0).put("delta", newDelta)
-        if (!finish.isNullOrEmpty()) newChoice.put("finish_reason", finish)
+        if (!finishReason.isNullOrEmpty()) newChoice.put("finish_reason", finishReason)
         out.put("choices", JSONArray().put(newChoice))
         innerObj.optJSONObject("usage")?.let { out.put("usage", it) }
         return out.toString()
@@ -746,7 +751,10 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
 
     /** 续期：用 refresh_token 换新的设备令牌，续期票一并换新。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
-        if (account.refreshToken.isEmpty()) return@withContext null
+        if (account.refreshToken.isEmpty()) {
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.REFRESH, "本机没有续期凭据，请重新登录")
+            return@withContext null
+        }
         val body = JSONObject()
             .put("refresh_token", account.refreshToken)
             .put("target", "c")
@@ -770,13 +778,17 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             if (!it.isSuccessful) {
                 val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(it.code, text)
                 if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                    throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录" + upstreamReason(root))
+                    throw RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 ${it.code}）")
                 }
-                throw RefreshFailure.Other("续期 HTTP ${it.code}" + upstreamReason(root))
+                RLog.w("QwenOffice", "续期失败 HTTP ${it.code}${upstreamReason(root)}: ${text.take(120).redactForDisplay()}")
+                throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
             }
             val token = root?.optString("device_token").orEmpty()
                 .ifEmpty { root?.optString("token").orEmpty() }
-            if (token.isEmpty()) throw RefreshFailure.Other("续期响应缺少 token")
+            if (token.isEmpty()) {
+                RLog.w("QwenOffice", "续期响应缺少 token: ${text.take(120).redactForDisplay()}")
+                throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
             val expiresIn = root?.optLong("expires_in", 0L) ?: 0L
             account.copy(
                 accessToken = token,

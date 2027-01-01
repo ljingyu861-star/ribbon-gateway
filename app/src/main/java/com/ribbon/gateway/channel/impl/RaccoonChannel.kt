@@ -9,6 +9,8 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
@@ -302,10 +304,11 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 val resp = Http.chatClient.newCall(req).executeCancellable()
                 if (!resp.isSuccessful) {
                     val text = resp.readTextCancellable()
+                    val kind = classifyRaccoon(resp.code, text)
                     return@withContext ChatResult.Failed(
                         code = resp.code,
-                        kind = classifyRaccoon(resp.code, text),
-                        message = "HTTP ${resp.code}: ${text.take(200)}",
+                        kind = kind,
+                        message = kind.toDisplayText() + "（HTTP ${resp.code}）",
                         raw = text,
                         retryAfter = resp.header("Retry-After"),
                     )
@@ -493,12 +496,16 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("HTTP $code: " + text.take(120))
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
             }
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
+            RLog.w("Raccoon", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")
+            ?: run {
+                RLog.w("Raccoon", "续期响应非 JSON: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         val bizCode = o.optInt("code", -1)
         if (bizCode != 0) {
             // 200003 = 登录态已过期，终态
@@ -507,16 +514,21 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     "登录态已过期，需重新登录"
                 )
             }
+            RLog.w("Raccoon", "续期业务码 $bizCode: ${o.optString("message").take(120).redactForDisplay()}")
             throw com.ribbon.gateway.channel.RefreshFailure.Other(
-                "业务码 " + bizCode + ": " + o.optString("message")
+                "续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录"
             )
         }
         val data = o.optJSONObject("data")
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 data")
+            ?: run {
+                RLog.w("Raccoon", "续期响应缺少 data: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         // 字段名有两种：access_token 或 token
         val newAccess = data.optString("access_token").ifEmpty { data.optString("token") }
         if (newAccess.isEmpty()) {
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 access_token")
+            RLog.w("Raccoon", "续期响应缺少 access_token: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         account.copy(
             accessToken = newAccess,

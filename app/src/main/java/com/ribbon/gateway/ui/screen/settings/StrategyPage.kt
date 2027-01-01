@@ -46,21 +46,23 @@ internal fun StrategyPage(onBack: () -> Unit) {
 
         StSection(title = "换号") {
             StRow(
-                title = "单请求最多换几个号",
-                hint = "失败后最多再试几个账号；1 = 不换号",
+                // maxAttempts 是「尝试的账号总数」：2 = 第一个失败后再换 1 个
+                title = "单请求最多尝试几个号",
+                hint = "1 = 只试一个，不换号；2 = 失败后换 1 个",
                 value = StFormat.countOrUnlimited(maxAttempts),
                 onClick = {
                     dialog = StDialogSpec.number(
-                        title = "单请求最多换几个号",
+                        title = "单请求最多尝试几个号",
                         desc = "1 - " + GatewayServer.MAX_ATTEMPTS_LIMIT +
-                            "。1 表示不换号。最坏耗时由单请求总时限兜住。",
+                            "。表示一个请求最多用几个账号去试：1 表示不换号，2 表示失败后再换 1 个。" +
+                            "最坏耗时由单请求总时限兜住。",
                         current = maxAttempts,
                         min = 1,
                         max = GatewayServer.MAX_ATTEMPTS_LIMIT,
                     ) { v ->
                         GatewayServer.saveMaxAttempts(context, v)
                         version++
-                        stToast(context, "已保存：最多换 " + v + " 个号")
+                        stToast(context, "已保存：单请求最多尝试 " + v + " 个号")
                     }
                 },
             )

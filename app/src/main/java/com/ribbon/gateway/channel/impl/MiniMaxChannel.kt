@@ -12,6 +12,8 @@ import com.ribbon.gateway.channel.CreditPackage
 import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
@@ -240,10 +242,11 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 val text = resp.readTextCancellable()
                 val code = resp.code
                 val ok = resp.isSuccessful
+                val kind = classifyBiz(if (ok) 400 else code, text)
                 ChatResult.Failed(
                     code = if (ok) 400 else code,
-                    kind = classifyBiz(if (ok) 400 else code, text),
-                    message = "HTTP $code: " + text.take(200),
+                    kind = kind,
+                    message = kind.toDisplayText() + "（HTTP $code）",
                     raw = text,
                 )
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -637,12 +640,11 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                         "thinking_delta" -> delta.put("reasoning_content", d.optString("thinking"))
                         "input_json_delta" -> {
                             val pair = toolBlocks[idx] ?: ("" to "")
+                            // 续片只带 index + arguments：首片（content_block_start）已经
+                            // 带过 id/type/name，续片再带会让部分客户端把参数拼坏或重建工具调用。
                             delta.put("tool_calls", JSONArray().put(JSONObject()
                                 .put("index", idx)
-                                .put("id", pair.first)
-                                .put("type", "function")
                                 .put("function", JSONObject()
-                                    .put("name", pair.second)
                                     .put("arguments", d.optString("partial_json")))))
                         }
                         else -> return null
@@ -971,9 +973,10 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw RefreshFailure.TokenExpired("续期票已作废 HTTP $code: " + text.take(120))
+                throw RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
             }
-            throw RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
+            RLog.w("MiniMax", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
+            throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
 
         val o = runCatching { JSONObject(text) }.getOrNull()

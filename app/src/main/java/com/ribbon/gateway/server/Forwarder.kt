@@ -308,6 +308,10 @@ class Forwarder {
                 var failKind: com.ribbon.gateway.channel.ErrorKind? = null
                 var failReason = ""
                 var contentAfterError = false
+                // 中途错误帧先缓冲、不立即写客户端：上游偶发在错误帧后继续正常出字并 [DONE]，
+                // 立刻透传会让客户端在完整回答前多收一个 error。看到后续 choices 帧就丢弃缓冲；
+                // 流结束仍没有任何内容才把缓冲的错误帧写出（见循环后 flushBufferedError）。
+                var bufferedErrorFrame: String? = null
                 var usage: Usage? = null
                 // 首帧后的 idle 看门狗：上游静默超过预算即关流，解除阻塞读；
                 // 客户端断开由写失败分支关流。预算走 streamIdleTimeoutMs，
@@ -327,6 +331,23 @@ class Forwarder {
                 // 会先断开（表现为「思考中突然中断」）。上游静默满 15 秒就写一行 SSE 注释。
                 // 与读上游并行：读线程阻塞在 read 上时也要能按时写心跳。
                 val lastClientWrite = java.util.concurrent.atomic.AtomicLong(TimeSource.millis())
+                // 把缓冲的中途错误帧真正写给客户端（流已结束、之后没有正常内容时才调用）。
+                // 必须先于 [DONE]（上游的或网关补发的）写出，否则客户端会先收到 [DONE] 再收到 error。
+                fun flushBufferedError() {
+                    val pending = bufferedErrorFrame ?: return
+                    bufferedErrorFrame = null
+                    if (!headWritten.get() || clientGone.get()) return
+                    try {
+                        synchronized(out) {
+                            out.write(toSseFrame(pending))
+                            out.flush()
+                        }
+                        lastClientWrite.set(TimeSource.millis())
+                    } catch (io: java.io.IOException) {
+                        RLog.w("Forwarder", "客户端断开，缓冲的错误帧未写出")
+                        clientGone.set(true)
+                    }
+                }
                 val heartbeatStop = java.util.concurrent.atomic.AtomicBoolean(false)
                 val heartbeatThread = Thread({
                     while (!heartbeatStop.get()) {
@@ -373,6 +394,7 @@ class Forwarder {
                             // 写 [DONE] 时客户端可能已断开：归 clientGone，不能记成「转发中断」
                             try {
                                 synchronized(out) {
+                                    flushBufferedError()
                                     if (!headWritten.get()) {
                                         out.write(head)
                                         headWritten.set(true)
@@ -405,9 +427,15 @@ class Forwarder {
                                     failKind = errPayload.first
                                     failReason = errPayload.second
                                     contentAfterError = false
+                                    bufferedErrorFrame = event.data
                                 } else if (failKind != null && frame.has("choices")) {
                                     // 错误帧之后又来了正常内容，正常 [DONE] 结束则不算账号故障
                                     contentAfterError = true
+                                    bufferedErrorFrame = null
+                                }
+                                // 错误帧不透传：先缓冲（首个错误帧），等流结束再决定写不写
+                                if (errPayload != null) {
+                                    continue
                                 }
                             }
                             // 写客户端与读上游分开捕获：写失败 = 客户端断开（中止）
@@ -460,6 +488,9 @@ class Forwarder {
                     return ForwardOutcome(false, 502, reason = "上游未返回内容")
                 }
                 val ending = StreamEnding.of(doneSeen, finishReason, interrupted, clientGone.get())
+                // 缓冲的中途错误帧：流已结束且之后再没有正常内容，才真正写给客户端。
+                // 写出前响应头必须已发（headWritten=false 时该路径已在循环内提前 return 换号）。
+                flushBufferedError()
                 // 上游给了 finish_reason 就说明它认为回答已结束，只是没发 [DONE]：
                 // 由网关补发 [DONE]，客户端才能正常收尾（否则每次都收到一个错误帧）。
                 if (ending == StreamEnding.End.NORMAL && !doneSeen) {
@@ -503,7 +534,9 @@ class Forwarder {
                 }
                 // 流没有正常结束（截断或中断）：关连接前给客户端写一个错误帧，
                 // 否则客户端收到的正文是半截的、却无从知道是被截断了。不加 [DONE]。
-                val abnormalEnd = truncatedReason.isNotEmpty() || interrupted
+                // 上游已发过错误帧（已缓冲并将写出）则不再补 stream_truncated：
+                // 否则客户端收到两个 error 却没有 [DONE]。
+                val abnormalEnd = (truncatedReason.isNotEmpty() || interrupted) && failKind == null
                 if (abnormalEnd && StreamTruncation.shouldWriteErrorFrame(headWritten.get(), doneSeen, clientGone.get())) {
                     val reason = when {
                         truncatedReason.isNotEmpty() -> truncatedReason
@@ -637,8 +670,10 @@ class Forwarder {
                         val delta = choice.optJSONObject("delta") ?: choice.optJSONObject("message")
                         if (delta != null) {
                             delta.optString("role").takeIf { it.isNotEmpty() }?.let { acc.role = it }
-                            val contentPart = delta.optString("content")
-                            val reasoningPart = delta.optString("reasoning_content")
+                            // JSONObject.optString 对 JSON null 返回字面 "null"，要显式判空
+                            val contentPart = if (delta.isNull("content")) "" else delta.optString("content")
+                            val reasoningPart =
+                                if (delta.isNull("reasoning_content")) "" else delta.optString("reasoning_content")
                             acc.content.append(contentPart)
                             acc.reasoning.append(reasoningPart)
                             charge(contentPart)

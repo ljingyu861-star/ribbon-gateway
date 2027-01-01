@@ -107,6 +107,17 @@ object GatewayService {
         gateway?.stop()
         runtime.markStopped()
         GatewayFgsService.stop(context)
+        // 设置页承诺「关网关时保活一起关」：开关开着就把隐形保活一并停掉并回写开关，
+        // 否则通知还在、用户以为保活仍然生效。
+        runCatching {
+            if (com.ribbon.gateway.data.KeepAlivePrefs.getBool(
+                    context, com.ribbon.gateway.data.KeepAlivePrefs.KEY_FLOATING)
+            ) {
+                FloatingService.stop(context)
+                com.ribbon.gateway.data.KeepAlivePrefs.setBool(
+                    context, com.ribbon.gateway.data.KeepAlivePrefs.KEY_FLOATING, false)
+            }
+        }.onFailure { RLog.w("KeepAlive", "停保活失败：" + (it.message ?: "")) }
         releaseKeepAliveLocks()
         // 停止时把节流中的统计、会话映射与账号池落盘
         runCatching { com.ribbon.gateway.data.DailyLogStore.flush() }

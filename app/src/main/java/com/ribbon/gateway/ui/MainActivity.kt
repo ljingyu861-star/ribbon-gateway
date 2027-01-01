@@ -59,6 +59,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android 13+ 没有通知权限时前台服务的常驻通知不会显示，用户看不到网关在跑。
+        // 首次自动起网关前申请一次；拒绝也照常起网关，设置页「后台保活」里还能再申请。
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
         // 只有桌面入口恢复网关；开机恢复由 BootReceiver 按开关处理。
         com.ribbon.gateway.GatewayService.start(applicationContext, manual = false)
         setContent {

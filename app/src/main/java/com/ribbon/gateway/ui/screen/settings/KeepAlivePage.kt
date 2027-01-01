@@ -249,6 +249,8 @@ private fun KaSwitchGroup(
                     KeepAlivePrefs.setBool(context, KeepAlivePrefs.KEY_ALARM_TASK, prev)
                 }
                 onVersionBump()
+                val scheduled = on && applied && ReviveAlarm.isScheduled(context)
+                val exactMissing = on && applied && !ReviveAlarm.hasExactAlarmPermission(context)
                 stToast(
                     context,
                     when {
@@ -256,13 +258,18 @@ private fun KaSwitchGroup(
                         !applied ->
                             "定时唤醒没能排上，开关已恢复原状。请到系统设置里给本应用放行" +
                                 "「闹钟和提醒」与后台运行后重试"
-                        on && !ReviveAlarm.hasExactAlarmPermission(context) ->
+                        // 开关显示已开、闹钟却没排：没有渠道开着唤醒续期，总闸开着也没东西可唤醒
+                        on && !scheduled ->
+                            "已开启，但没有渠道开着唤醒续期，请到渠道页打开"
+                        exactMissing ->
                             "已开启，但系统没给精确闹钟权限，唤醒时间可能有偏差；" +
                                 "到系统设置里给本应用放行「闹钟和提醒」"
                         on -> "已开启，App 被划掉后仍会按点续期"
                         else -> "已关闭，App 被划掉后不再自动续期"
                     },
                 )
+                // 权限缺失不能只靠一句话：直接把系统页推到用户面前
+                if (exactMissing) kaOpenExactAlarmSettings(context)
             },
         )
         StRowGap()
@@ -303,12 +310,15 @@ private fun KaSwitchGroup(
                 val allowed = com.ribbon.gateway.data.AutoTaskPrefs.INTERVAL_CHOICES
                 if (allowed.any { it == v }) {
                     com.ribbon.gateway.data.AutoTaskPrefs.setIntervalMinutes(context, v)
-                    // 已排闹钟时立即按新间隔重排
-                    if (ReviveAlarm.isScheduled(context)) {
-                        runCatching { ReviveAlarm.ensureScheduled(context) }
-                    }
+                    // 已排闹钟时立即按新间隔重排；没排就如实说，别让用户以为改了就生效
+                    val rescheduled = ReviveAlarm.isScheduled(context) &&
+                        runCatching { ReviveAlarm.ensureScheduled(context) }.isSuccess
                     onVersionBump()
-                    stToast(context, "已保存：每 " + v + " 分钟唤醒一次")
+                    stToast(
+                        context,
+                        if (rescheduled) "已保存：每 " + v + " 分钟唤醒一次"
+                        else "已保存间隔，但当前没有渠道开着唤醒续期，闹钟未排",
+                    )
                 } else {
                     stToast(context, "只支持 " + allowed.joinToString(" / ") + " 分钟，未改动")
                 }
@@ -356,7 +366,12 @@ private fun kaToggleFloating(context: Context, on: Boolean, onVersionBump: () ->
         if (!oldIntent) runCatching { FloatingService.stop(context) }
         onVersionBump()
         com.ribbon.gateway.core.RLog.e("KeepAlive", "开启保活失败", t)
-        stToast(context, "开启保活失败：" + (t.message ?: t.javaClass.simpleName))
+        stToast(
+            context,
+            "开启保活失败：" + com.ribbon.gateway.ui.screen.console.gatewayErrorText(
+                t.message ?: t.javaClass.simpleName
+            ),
+        )
     }
 }
 
@@ -697,7 +712,27 @@ private fun kaStartGatewayIfNeeded(context: Context): Boolean {
         true
     } catch (t: Throwable) {
         android.util.Log.e("WBGATEWAY", "保活页：拉起网关失败", t)
-        stToast(context, "拉起网关失败：" + (t.message ?: t.javaClass.simpleName))
+        stToast(
+            context,
+            "拉起网关失败：" + com.ribbon.gateway.ui.screen.console.gatewayErrorText(
+                t.message ?: t.javaClass.simpleName
+            ),
+        )
         false
+    }
+}
+
+/** 精确闹钟权限页：Android 12+ 有专门的申请页，低版本退到电池优化设置。 */
+private fun kaOpenExactAlarmSettings(context: Context) {
+    try {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+                .setData(("package:" + context.packageName).toUri())
+        } else {
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        stToast(context, "打不开闹钟权限设置，请到 系统设置 - 应用 里手动放行「闹钟和提醒」")
     }
 }

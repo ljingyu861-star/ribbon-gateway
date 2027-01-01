@@ -33,6 +33,8 @@ class CircuitBreaker(
     private val openCooldownMsOverride: Long = -1L,
     /** 覆盖半开成功阈值；<0 表示实时读 [StrategyPrefs]。 */
     private val halfOpenSuccessesOverride: Int = -1,
+    /** 状态转换回调（[Breakers] 用它推进全局 revision）；默认空操作。 */
+    private val onTransition: () -> Unit = {},
 ) {
     // 阈值实时读取：设置页修改后对已存在的 breaker 立即生效，无需重启
     private fun failureThreshold(): Int = if (failureThresholdOverride >= 0)
@@ -61,6 +63,17 @@ class CircuitBreaker(
     /** 状态代次：每次进入/离开 HALF_OPEN 都递增，用于识别迟到结算。 */
     private val epoch = AtomicLong(0)
 
+    /** 状态版本：每次 CLOSED/OPEN/HALF_OPEN 之间的真实转换 +1，供界面做刷新依据。 */
+    @Volatile
+    var revision: Long = 0L
+        private set
+
+    /** 记一次真实转换：自身版本与注册表版本一起推进。 */
+    private fun transitioned() {
+        revision++
+        onTransition()
+    }
+
     /** 当前请求线程持有的半开许可代次；null = 未持有试探槽。 */
     private val threadPermit = ThreadLocal<Long?>()
 
@@ -87,6 +100,7 @@ class CircuitBreaker(
                             TimeSource.millis() - openedAt.get() >= openCooldownMs()
                         ) {
                             state.set(BreakerState.HALF_OPEN)
+                            transitioned()
                             epoch.incrementAndGet()
                             halfOpenInflight.set(0)
                             halfOpenSuccessCount.set(0)
@@ -122,6 +136,7 @@ class CircuitBreaker(
                     val n = halfOpenSuccessCount.incrementAndGet()
                     if (n >= halfOpenTarget()) {
                         state.set(BreakerState.CLOSED)
+                        transitioned()
                         epoch.incrementAndGet()
                         halfOpenSuccessCount.set(0)
                     }
@@ -143,6 +158,7 @@ class CircuitBreaker(
                 halfOpenSuccessCount.set(0)
                 consecutiveFailures.incrementAndGet()
                 state.set(BreakerState.OPEN)
+                transitioned()
                 openedAt.set(TimeSource.millis())
                 epoch.incrementAndGet()
                 return
@@ -153,6 +169,7 @@ class CircuitBreaker(
             val failures = consecutiveFailures.incrementAndGet()
             if (state.get() == BreakerState.CLOSED && failures >= failureThreshold()) {
                 state.set(BreakerState.OPEN)
+                transitioned()
                 openedAt.set(TimeSource.millis())
                 epoch.incrementAndGet()
             }
@@ -184,10 +201,18 @@ class CircuitBreaker(
 class Breakers {
     private val breakers = java.util.concurrent.ConcurrentHashMap<String, CircuitBreaker>()
 
+    /**
+     * 全局状态版本：任一熔断器发生状态转换、或有熔断器被加入/移除时 +1。
+     * 界面把它放进 remember key，状态变了列表才会重算文案与排序。
+     */
+    @Volatile
+    var revision: Long = 0L
+        private set
+
     fun breakerFor(provider: String, uid: String): CircuitBreaker =
         breakers.getOrPut("$provider/$uid") {
             // 不再在创建时冻结偏好：CircuitBreaker 每次判定时实时读 StrategyPrefs
-            CircuitBreaker()
+            CircuitBreaker(onTransition = { revision++ }).also { revision++ }
         }
 
     /** 快照：key（provider/uid）、状态、剩余冷却毫秒。 */
@@ -197,7 +222,7 @@ class Breakers {
 
     /** 清除某账号的熔断器（重新登录后调用）。 */
     fun clear(provider: String, uid: String) {
-        breakers.remove("$provider/$uid")
+        if (breakers.remove("$provider/$uid") != null) revision++
     }
 
     /**
@@ -207,7 +232,10 @@ class Breakers {
      * 上游若仍未恢复，请求会很快再次把它们熔断 —— 这是预期行为。
      */
     fun resetAll() {
-        breakers.clear()
+        if (breakers.isNotEmpty()) {
+            breakers.clear()
+            revision++
+        }
     }
 
     companion object {

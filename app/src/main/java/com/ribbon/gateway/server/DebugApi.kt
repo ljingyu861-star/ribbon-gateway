@@ -398,6 +398,7 @@ class DebugApi(
             .put("refreshExpiresAtMs", acc.refreshExpiresAtMs)
             .put("authInvalid", acc.authInvalid)
             .put("lastErrorKind", acc.lastErrorKind)
+            // 含上游原文，可能含敏感字段（请求 id / 账号标识 / 片段路径），仅供本地排查
             .put("lastErrorMsg", acc.lastErrorMsg)
             .put("rateLimitedUntilMs", acc.rateLimitedUntilMs)
             .put("riskFlagged", acc.riskFlagged)

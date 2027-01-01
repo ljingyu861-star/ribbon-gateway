@@ -29,6 +29,8 @@ fun StLoginDialog(
             // 渠道换票要发网络，回调必须在协程里处理
             val scope = androidx.compose.runtime.rememberCoroutineScope()
             val browserUrl = loginUrlOf(channel)
+            // 换票失败原因写回面板（errorText），不只弹 toast：toast 消失后用户不知道为什么没登上
+            var exchangeError by remember(channel.id) { mutableStateOf("") }
             if (browserUrl.isEmpty()) {
                 LaunchedEffect(Unit) {
                     android.widget.Toast.makeText(
@@ -43,19 +45,23 @@ fun StLoginDialog(
                 url = browserUrl,
                 useOAuthCallback = false,
                 cookieValidator = oauthCookieValidator(channel),
+                errorText = exchangeError,
                 onResult = { result ->
                     if (result != null) {
                         scope.launch {
                             val account = resolveBrowserLogin(channel, result, channel.displayName)
                             if (account != null) {
-                                saveAccount(context, account)
+                                val saved = saveAccount(context, account)
+                                if (saved == null) {
+                                    // 保存失败不能当登录成功关窗：账号没进池，用户以为登上了
+                                    exchangeError = "登录信息保存失败，请重试"
+                                    return@launch
+                                }
+                                loginSuccessToast(context, channel)
                                 onDone()
                             } else {
-                                android.widget.Toast.makeText(
-                                    context,
-                                    ChannelRegistry.labelOf(channel.id) + " 登录失败：网页登录态换不到凭据，请确认已登录后重试",
-                                    android.widget.Toast.LENGTH_LONG,
-                                ).show()
+                                exchangeError = "登录失败：未拿到登录信息，请重试"
+                                RLog.w("Login", "${channel.id} 网页登录态换不到凭据")
                             }
                         }
                     }
@@ -76,8 +82,12 @@ fun StLoginDialog(
                     runCatching { submitSmsLogin(channel, phone, code) }
                 },
                 onResult = { account ->
-                    saveAccount(context, account)
-                    onDone()
+                    val saved = saveAccount(context, account) != null
+                    if (saved) {
+                        loginSuccessToast(context, channel)
+                        onDone()
+                    }
+                    saved
                 },
                 requiresCaptcha = smsProto?.requiresCaptcha == true,
                 onCaptcha = { param -> smsProto?.setCaptchaParam(param) },
@@ -98,8 +108,12 @@ fun StLoginDialog(
                     }
                 },
                 onResult = { account ->
-                    saveAccount(context, account)
-                    onDone()
+                    val saved = saveAccount(context, account) != null
+                    if (saved) {
+                        loginSuccessToast(context, channel)
+                        onDone()
+                    }
+                    saved
                 },
                 onDismiss = onDismiss,
             )
@@ -114,6 +128,8 @@ fun StLoginDialog(
             val context = LocalContext.current
             val scope = androidx.compose.runtime.rememberCoroutineScope()
             val url = loginUrlOf(channel)
+            // 换票失败原因写回面板（errorText），不只弹 toast
+            var exchangeError by remember(channel.id) { mutableStateOf("") }
             // 网页登录：弹内置浏览器，用户在页面里完成登录
             if (url.isEmpty()) {
                 LaunchedEffect(Unit) {
@@ -129,19 +145,22 @@ fun StLoginDialog(
                 url = url,
                 useOAuthCallback = false,
                 cookieValidator = oauthCookieValidator(channel),
+                errorText = exchangeError,
                 onResult = { result ->
                     if (result != null) {
                         scope.launch {
                             val account = resolveBrowserLogin(channel, result, channel.displayName)
                             if (account != null) {
-                                saveAccount(context, account)
+                                // 保存失败不能当登录成功关窗：账号没进池，用户以为登上了
+                                if (saveAccount(context, account) == null) {
+                                    exchangeError = "登录信息保存失败，请重试"
+                                    return@launch
+                                }
+                                loginSuccessToast(context, channel)
                                 onDone()
                             } else {
-                                android.widget.Toast.makeText(
-                                    context,
-                                    ChannelRegistry.labelOf(channel.id) + " 登录失败：网页登录态换不到凭据，请确认已登录后重试",
-                                    android.widget.Toast.LENGTH_LONG,
-                                ).show()
+                                exchangeError = "登录失败：未拿到登录信息，请重试"
+                                RLog.w("Login", "${channel.id} 网页登录态换不到凭据")
                             }
                         }
                     }
@@ -181,12 +200,17 @@ fun StLoginDialog(
                     busy = false
                     val account = result.getOrNull()
                     if (account != null) {
-                        saveAccount(context, account)
+                        // 保存失败不能当登录成功关窗：面板显示原因，用户可重试
+                        if (saveAccount(context, account) == null) {
+                            finishError = "登录信息保存失败，请重试"
+                            return@launch
+                        }
+                        loginSuccessToast(context, channel)
                         onDone()
                     } else {
                         val err = result.exceptionOrNull()
                         finishError = err?.message?.takeIf { it.isNotBlank() }
-                            ?: "没有拿到登录凭据，请确认已在网页完成登录后重试"
+                            ?: "登录失败：未拿到登录信息，请重试"
                     }
                 }
             }
@@ -336,37 +360,32 @@ private suspend fun resolveBrowserLogin(
         .accountFrom(channel, payload)
 }
 
-/** 写入账号池。 */
-private fun saveAccount(context: android.content.Context, account: Account) {
+/** 写入账号池；返回 null 表示没写进去（拿不到 Application），调用方不能当登录成功关窗。 */
+private fun saveAccount(context: android.content.Context, account: Account): Account? {
     val app = context.applicationContext as? com.ribbon.gateway.RibbonApp
     if (app == null) {
         RLog.e("Login", "无法获取 RibbonApp，账号未保存")
-        return
+        return null
     }
-    // 同 uid 重新登录**不能整值覆盖**：新对象只带凭据，池里那份还存着
-    // 额度、签到、已知模型、优先级、冷却与 extra 里的设备指纹，
-    // 整值 put 会把它们全抹掉（裸模型名路由索引随之失效）。
-    // 只合并凭据与昵称，其余保留池内最新值。
-    app.pool.update(account.provider, account.uid) { cur ->
-        cur.copy(
-            nickname = account.nickname.ifEmpty { cur.nickname },
-            accessToken = account.accessToken,
-            refreshToken = account.refreshToken.ifEmpty { cur.refreshToken },
-            expiresAtMs = account.expiresAtMs,
-            issuedAtMs = account.issuedAtMs,
-            refreshExpiresAtMs = account.refreshExpiresAtMs,
-            enterpriseId = account.enterpriseId.ifEmpty { cur.enterpriseId },
-            extra = if (account.extra.length() > 0) account.extra else cur.extra,
-            authInvalid = false,
-            lastErrorKind = "",
-            lastErrorMsg = "",
-        )
-    } ?: app.pool.put(account)
-    // 新登录的号也要进自动续期队列，否则它永远不会被自动续期。
-    runCatching {
-        com.ribbon.gateway.store.AccountStore.get(context).armAutoRenew(account)
-    }.onFailure { RLog.w("Login", "挂载自动续期失败：" + (it.message ?: "")) }
+    // 同 uid 重新登录：凭据以本次登录为准（refresh_token 为空就清空，不沿用作废的旧票），
+    // 额度/签到/模型/优先级/冷却/extra 保留池内最新值；合并后用池内对象挂续期
+    // （用登录产出的裸对象挂，expiresAtMs 可能是 0 → 永不自动续期）。
+    val store = com.ribbon.gateway.store.AccountStore.get(context)
+    val merged = store.saveRelogin(account.provider, account.uid, account)
+    runCatching { store.armAutoRenew(merged) }
+        .onFailure { RLog.w("Login", "挂载自动续期失败：" + (it.message ?: "")) }
     RLog.i("Login", "${account.provider} 账号已保存：${account.uid}")
+    return account
+}
+
+/** 登录成功提示：用 WbToastBridge 走应用内吐司，没有宿主时退回系统 Toast。 */
+private fun loginSuccessToast(context: android.content.Context, channel: Channel) {
+    val msg = ChannelRegistry.labelOf(channel.id) + " 已登录"
+    if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(msg)) {
+        com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(
+            context, msg, android.widget.Toast.LENGTH_SHORT,
+        )
+    }
 }
 
 /**

@@ -51,7 +51,8 @@ internal data class ChannelStats(
 /**
  * 各渠道的计数汇总。
  *
- * **`usable` 的口径**：`isAvailable && pool.isCredentialUsable`，与网关真实可达性一致。
+ * **`usable` 的口径**：[isUsableForDisplay]（= 启用 + 凭据有效可续 + 不在风控/冷却 + 非新鲜 0 额度），
+ * 与控制台互斥分类里的「可用」同一判定，与网关真实可达性一致。
  * 只算 `isAvailable` 会把「续期被隔离 / AT 已过期 / 空 token」的号也算成可用，
  * 而网关会把它们全部挡掉 —— 界面数字会比实际能用的多。
  *
@@ -72,7 +73,8 @@ internal fun channelStats(
         val mine = grouped[ch.id].orEmpty()
         ch.id to ChannelStats(
             total = mine.size,
-            usable = mine.count { it.isAvailable && pool.isCredentialUsable(it) },
+            // 与控制台共用同一口径（isUsableForDisplay），两页「可用」数字一致
+            usable = mine.count { it.isUsableForDisplay(now, pool) },
             broken = mine.count { isCredentialDead(it, now) },
             creditSum = mine.filter { it.credits >= 0 }.sumOf { it.credits },
             creditKnown = mine.count { it.credits >= 0 },

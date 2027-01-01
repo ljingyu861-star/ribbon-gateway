@@ -312,6 +312,7 @@ private fun ChannelListScreen(
             "解析 " + r.total + " 个\n新增 " + r.added + " 个" +
                     (if (r.updated > 0) "\n更新凭据 " + r.updated + " 个" else "") +
                     (if (r.failed > 0) "\n解析失败 " + r.failed + " 条" else "") +
+                    (if (r.same > 0) "\n凭据相同 " + r.same + " 个" else "") +
                     (if (r.skipped > 0) "\n跳过旧凭据 " + r.skipped + " 个" else "") +
                     "\n\n渠道分布：\n" + chText
         }
@@ -351,9 +352,11 @@ private fun ChannelListScreen(
         importResult = if (n > 0) {
             "已导出 " + n + " 个账号。\n文件含明文登录凭据，请妥善保管、不要外传。"
         } else if (n < 0) {
-            // 真实失败原因（异常类型 + 消息），不再笼统归到权限/空间
-            com.ribbon.gateway.data.AccountTransfer.lastExportError
-                .ifEmpty { "文件没能写入，请重试" }
+            // 原始异常进日志，界面只给人能处理的话
+            com.ribbon.gateway.core.RLog.w(
+                "Export", "导出失败: " + com.ribbon.gateway.data.AccountTransfer.lastExportError,
+            )
+            "导出失败，请检查存储空间后重试"
         } else {
             "没有符合条件可导出的账号。"
         }
@@ -742,12 +745,11 @@ private fun ChannelDetailScreen(
                 "已导出 " + n + " 个账号。\n文件含明文登录凭据，请妥善保管、不要外传。",
             )
         } else if (n < 0) {
-            // 真实失败原因（异常类型 + 消息）
-            DetailDialog.Info(
-                "导出失败",
-                com.ribbon.gateway.data.AccountTransfer.lastExportError
-                    .ifEmpty { "文件没能写入，请重试" },
+            // 原始异常进日志，界面只给人能处理的话
+            com.ribbon.gateway.core.RLog.w(
+                "Export", "导出失败: " + com.ribbon.gateway.data.AccountTransfer.lastExportError,
             )
+            DetailDialog.Info("导出失败", "导出失败，请检查存储空间后重试")
         } else {
             DetailDialog.Info("导出完成", "没有可导出的账号")
         }
@@ -762,6 +764,7 @@ private fun ChannelDetailScreen(
                 "解析 " + r.total + " 个 · 新增 " + r.added + " 个" +
                         (if (r.updated > 0) " · 更新 " + r.updated + " 个" else "") +
                         (if (r.failed > 0) " · 失败 " + r.failed + " 条" else "") +
+                        (if (r.same > 0) " · 凭据相同 " + r.same + " 个" else "") +
                         (if (r.skipped > 0) " · 跳过旧凭据 " + r.skipped + " 个" else "")
             },
         )
@@ -942,9 +945,9 @@ private fun ChannelDetailScreen(
                             accounts = store.snapshot()
                         },
                         onUnblock = {
-                            if (isCredentialDead(acc, now) && acc.lastErrorMsg.contains("401", true) &&
-                                acc.refreshToken.isEmpty()
-                            ) {
+                            // 991a59e 后 TokenExpired 文案是中文不含 401，原 contains("401") 已失效；
+                            // 改按 lastErrorKind==AuthInvalid && 无 RT 判定
+                            if (store.needsRelogin(acc)) {
                                 dialog = DetailDialog.Info(
                                     "这个号需要重新登录一次",
                                     "上游已经不再接受这个号原来的登录状态，而且它没有" +

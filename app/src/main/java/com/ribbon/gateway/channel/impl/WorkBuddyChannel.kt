@@ -9,6 +9,8 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
@@ -241,10 +243,11 @@ open class WorkBuddyBase(
                 val resp = Http.chatClient.newCall(req).executeCancellable()
                 if (!resp.isSuccessful) {
                     val text = resp.readTextCancellable()
+                    val kind = classifyBuddy(resp.code, text)
                     return@withContext ChatResult.Failed(
                         code = resp.code,
-                        kind = classifyBuddy(resp.code, text),
-                        message = "HTTP ${resp.code}: ${text.take(200)}",
+                        kind = kind,
+                        message = kind.toDisplayText() + "（HTTP ${resp.code}）",
                         raw = text,
                     )
                 }
@@ -337,23 +340,32 @@ open class WorkBuddyBase(
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("HTTP $code: " + text.take(120))
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
             }
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
+            RLog.w("WorkBuddy", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")
+            ?: run {
+                RLog.w("WorkBuddy", "续期响应非 JSON: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         // HTTP 2xx 不代表业务成功：顶层 code 非 0 时 data 不可信，按业务失败处理。
         if (o.optInt("code", 0) != 0) {
+            RLog.w("WorkBuddy", "续期业务码 ${o.optInt("code")}: ${o.optString("msg").take(120).redactForDisplay()}")
             throw com.ribbon.gateway.channel.RefreshFailure.Other(
-                "业务码 ${o.optInt("code")}: ${o.optString("msg")}")
+                "续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val data = o.optJSONObject("data")
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 data")
+            ?: run {
+                RLog.w("WorkBuddy", "续期响应缺少 data: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         // 响应字段为驼峰：accessToken / refreshToken / expiresAt / expiresIn
         val newToken = data.optString("accessToken")
         if (newToken.isEmpty()) {
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 accessToken")
+            RLog.w("WorkBuddy", "续期响应缺少 accessToken: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val expMs = parseRefreshExpiry(data)
         val newRefresh = data.optString("refreshToken").ifEmpty { account.refreshToken }

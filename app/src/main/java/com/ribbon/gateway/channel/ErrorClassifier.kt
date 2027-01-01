@@ -142,3 +142,16 @@ fun ErrorKind.toDisplayText(): String = when (this) {
     ErrorKind.ParamError -> "参数错误"
     ErrorKind.Unknown -> "未知错误"
 }
+
+/** 可能携带凭据的 JSON 键：进用户可见文案前一律打码。 */
+private val SENSITIVE_KEY_VALUE = Regex(
+    "\"?(token|secret|cookie|refresh_token|access_token|device_id)\"?\\s*[:=]\\s*\"[^\"]*\"",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * 把上游响应里可能带凭据的键值打码（`access_token":"eyJ..."` → `access_token:<redacted>`），
+ * 再用于用户可见的失败文案 / 错误快照。原文仍完整进 RLog.w，这里只影响展示层。
+ */
+internal fun String.redactForDisplay(): String =
+    replace(SENSITIVE_KEY_VALUE) { m -> m.groupValues[1] + ":<redacted>" }

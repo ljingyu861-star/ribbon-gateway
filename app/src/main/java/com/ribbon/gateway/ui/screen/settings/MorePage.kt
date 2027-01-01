@@ -188,7 +188,7 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
             StRowGap()
             StRow(
                 title = "外观与配色",
-                hint = "壁纸取色、表面和明暗遮罩",
+                hint = "壁纸取色和明暗遮罩",
                 onClick = { onOpen(SettingsSub.WallpaperAppearance) },
             )
         }

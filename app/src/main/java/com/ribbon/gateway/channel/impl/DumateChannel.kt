@@ -13,6 +13,8 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CredentialChannel
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.RefreshCapability
 import com.ribbon.gateway.channel.RefreshFailure
@@ -341,9 +343,11 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                     if (o != null && (o.has("error") || o.has("error_code") ||
                             (o.has("code") && !o.has("choices")))
                     ) {
+                        val kind = classifyBiz(200, text)
+                        RLog.w("Dumate", "对话 200 但返回错误体: ${text.take(200).redactForDisplay()}")
                         return ChatResult.Failed(
-                            code = 200, kind = classifyBiz(200, text),
-                            message = text.take(200), raw = text)
+                            code = 200, kind = kind,
+                            message = kind.toDisplayText() + "（HTTP 200）", raw = text)
                     }
                     return ChatResult.Streaming(
                         stream = text.byteInputStream(Charsets.UTF_8),
@@ -370,10 +374,12 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                 attempt++
                 continue
             }
+            val kind = classifyBiz(code, err)
+            RLog.w("Dumate", "对话失败 HTTP $code: ${err.take(200).redactForDisplay()}")
             return ChatResult.Failed(
                 code = code,
-                kind = classifyBiz(code, err),
-                message = "HTTP " + code + ": " + err.take(200),
+                kind = kind,
+                message = kind.toDisplayText() + "（HTTP " + code + "）",
                 raw = err,
                 retryAfter = retryAfter,
             )
@@ -716,7 +722,10 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     /** 续期：Cookie 换新 Bearer，Cookie 原样保留。 */
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
         val cookie = cookieOf(account)
-        if (cookie.isEmpty()) return@withContext null
+        if (cookie.isEmpty()) {
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.REFRESH, "本机没有续期凭据，请重新登录")
+            return@withContext null
+        }
         val got = when (val t = fetchToken(account)) {
             is DumateToken.Ok -> t
             is DumateToken.Transient -> throw RefreshFailure.Network(t.error)

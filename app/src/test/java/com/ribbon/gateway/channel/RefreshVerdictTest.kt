@@ -39,6 +39,14 @@ class RefreshVerdictTest {
     }
 
     @Test
+    fun `裸 401 无响应体语义也判作废：401 本身就是 token 作废`() {
+        assertEquals(RefreshVerdict.Verdict.EXPIRED, RefreshVerdict.of(401, ""))
+        assertEquals(RefreshVerdict.Verdict.EXPIRED, RefreshVerdict.of(401, "<html>401</html>"))
+        assertEquals(RefreshVerdict.Verdict.EXPIRED,
+            RefreshVerdict.of(401, """{"error":"invalid_client"}"""))
+    }
+
+    @Test
     fun `业务码 100002 与 200003 判作废`() {
         assertEquals(RefreshVerdict.Verdict.EXPIRED,
             RefreshVerdict.of(400, """{"code":100002,"msg":"session expired"}"""))

@@ -60,7 +60,50 @@ class AccountStore(
     fun remove(provider: String, uid: String) {
         pool.remove(provider, uid)
         com.ribbon.gateway.data.ModelCatalog.removeAccount(provider, uid)
+        // 渠道错误快照、熔断器、命中统计、续期调度都按 "provider/uid" 挂着，
+        // 账号删了不清，重新登录同 uid 时会把旧错误/旧熔断状态带回来。
+        com.ribbon.gateway.channel.ChannelErrors.clearAccount(provider, uid)
+        com.ribbon.gateway.data.Breakers.default.clear(provider, uid)
+        scheduler?.stop("$provider/$uid")
+        // GatewayRuntime 在网关未 attach 前不可访问；命中统计只是展示，拿不到就跳过
+        runCatching {
+            com.ribbon.gateway.GatewayService.runtime.accountHits.remove("$provider/$uid")
+        }
     }
+
+    /**
+     * 重新登录写回：RT 以新登录为准（新值为空就清空，不沿用作废的旧 RT），
+     * 其余字段按 [saveAccount] 的合并口径保留池内最新值（额度/签到/模型/优先级/冷却/extra）。
+     * 合并结果用池内对象挂自动续期，不拿登录对话框的临时对象去 arm。
+     * 返回池内合并后的账号；池里没有该 uid 时直接入池。
+     */
+    fun saveRelogin(provider: String, uid: String, newAccount: Account): Account {
+        val merged = pool.update(provider, uid) { cur ->
+            cur.copy(
+                nickname = newAccount.nickname.ifEmpty { cur.nickname },
+                accessToken = newAccount.accessToken,
+                refreshToken = newAccount.refreshToken,
+                expiresAtMs = newAccount.expiresAtMs,
+                issuedAtMs = newAccount.issuedAtMs,
+                refreshExpiresAtMs = newAccount.refreshExpiresAtMs,
+                enterpriseId = newAccount.enterpriseId.ifEmpty { cur.enterpriseId },
+                extra = if (newAccount.extra.length() > 0) newAccount.extra else cur.extra,
+                authInvalid = false,
+                lastErrorKind = "",
+                lastErrorMsg = "",
+            )
+        } ?: run {
+            pool.put(newAccount)
+            newAccount
+        }
+        armAutoRenew(merged)
+        return merged
+    }
+
+    /** 账号是否必须重新登录：上游已标凭据失效，且没有可用来换票的 refresh_token。 */
+    fun needsRelogin(acc: Account): Boolean =
+        acc.lastErrorKind == com.ribbon.gateway.channel.ChannelErrorText.KIND_AUTH_INVALID &&
+            acc.refreshToken.isEmpty()
 
     /** 设置账号优先级。数字越小越优先选号。 */
     fun setPriority(provider: String, uid: String, value: Int) {
@@ -112,6 +155,8 @@ class AccountStore(
         val lock = creditsLock(acc.provider, acc.uid)
         lock.lock()
         try {
+            // 调用方传的可能是旧快照（恢复后 authInvalid/凭据已变）：以池内最新为准
+            val acc = pool.latestOf(acc)
             val ch = com.ribbon.gateway.channel.ChannelRegistry.byId(acc.provider)
                 as? com.ribbon.gateway.channel.CredentialChannel
             if (ch == null) {

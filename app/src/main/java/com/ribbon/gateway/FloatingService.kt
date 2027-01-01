@@ -87,6 +87,14 @@ class FloatingService : Service() {
                 startForeground(NOTIF_ID, buildNotification())
                 attachOverlay()
                 isRunning = true
+                // 保活承诺「隐形保活与网关联动」：STICKY 重建后通知在、网关端口却关着，
+                // 这里把网关一起拉回来。用户手动关过网关（isUserStopped）时不拉。
+                if (!GatewayService.isRunning && !GatewayService.isStarting &&
+                    !com.ribbon.gateway.data.NetworkPrefs.isUserStopped(this)
+                ) {
+                    runCatching { GatewayService.start(this, manual = false) }
+                        .onFailure { RLog.e("KeepAlive", "保活重建时拉起网关失败", it) }
+                }
                 RLog.i("KeepAlive", "保活已启动（悬浮窗=${overlayAttached}）")
             }
         }

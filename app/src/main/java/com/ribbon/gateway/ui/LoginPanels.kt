@@ -67,7 +67,7 @@ fun BrowserLoginPanel(
         mutableStateOf(
             when {
                 pollOnly -> "点「打开浏览器」，在系统浏览器里登录并授权，再回来点「完成登录」"
-                else -> "正在打开内置浏览器"
+                else -> "点下方按钮打开登录页"
             }
         )
     }
@@ -187,7 +187,8 @@ fun SmsLoginPanel(
     channel: Channel,
     onSendCode: suspend (phone: String) -> Result<Unit>,
     onSubmit: suspend (phone: String, code: String) -> Result<com.ribbon.gateway.store.Account>,
-    onResult: (com.ribbon.gateway.store.Account) -> Unit,
+    /** 返回 false = 账号没保存成功，面板留在原地提示重试，不当成功关窗。 */
+    onResult: (com.ribbon.gateway.store.Account) -> Boolean,
     onDismiss: () -> Unit,
     /** 渠道是否需要图形验证码。 */
     requiresCaptcha: Boolean = false,
@@ -216,7 +217,10 @@ fun SmsLoginPanel(
             statusBad = false
             scope.launch {
                 onSubmit(phone, code)
-                    .onSuccess { onResult(it) }
+                    .onSuccess {
+                        status = if (onResult(it)) "登录成功" else "登录信息保存失败，请重试"
+                        statusBad = status != "登录成功"
+                    }
                     .onFailure { status = it.message ?: "登录失败"; statusBad = true }
                 submitting = false
             }
@@ -225,7 +229,7 @@ fun SmsLoginPanel(
         com.ribbon.gateway.ui.screen.settings.StTextField(
             value = phone,
             onValueChange = { phone = it },
-            hint = "手机号",
+            hint = "手机号（11 位）",
             numeric = true,
             autoFocus = true,
         )
@@ -289,7 +293,8 @@ private const val DEVICE_POLL_MAX_NULL_ROUNDS = 120
 fun DeviceCodeLoginPanel(
     channel: Channel,
     onStart: suspend () -> Result<com.ribbon.gateway.channel.auth.DeviceCodeSession>,
-    onResult: (com.ribbon.gateway.store.Account) -> Unit,
+    /** 返回 false = 账号没保存成功，面板留在原地提示重试，不当成功关窗。 */
+    onResult: (com.ribbon.gateway.store.Account) -> Boolean,
     onDismiss: () -> Unit,
 ) {
     var code by remember { mutableStateOf("") }
@@ -359,8 +364,12 @@ fun DeviceCodeLoginPanel(
             if (gen != sessionGeneration) return@LaunchedEffect
             val account = result.getOrNull()
             if (account != null) {
-                status = "登录成功"
-                onResult(account)
+                if (onResult(account)) {
+                    status = "登录成功"
+                    return@LaunchedEffect
+                }
+                status = "登录信息保存失败，请重试"
+                statusBad = true
                 return@LaunchedEffect
             }
             // 终止型错误必须显示出来，否则界面一直停在等待
@@ -401,9 +410,13 @@ fun DeviceCodeLoginPanel(
                         }
                         val a = r.getOrNull()
                         if (a != null) {
-                            status = "登录成功"
-                            statusBad = false
-                            onResult(a)
+                            if (onResult(a)) {
+                                status = "登录成功"
+                                statusBad = false
+                            } else {
+                                status = "登录信息保存失败，请重试"
+                                statusBad = true
+                            }
                         } else {
                             val err = r.exceptionOrNull()
                             status = err?.message?.takeIf { it.isNotBlank() }

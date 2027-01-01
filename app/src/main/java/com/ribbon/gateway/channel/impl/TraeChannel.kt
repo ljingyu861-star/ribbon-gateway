@@ -1,6 +1,7 @@
 package com.ribbon.gateway.channel.impl
 
 import com.ribbon.gateway.channel.Channel
+import com.ribbon.gateway.channel.ChannelErrors
 import com.ribbon.gateway.channel.ChatChannel
 import com.ribbon.gateway.channel.ChatResult
 import com.ribbon.gateway.channel.CredentialChannel
@@ -9,6 +10,8 @@ import com.ribbon.gateway.channel.Credits
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
@@ -432,7 +435,11 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             resolved.configName.lowercase(),
             mcp,
             if (imageIds.isEmpty()) emptyMap() else mapOf(lastUserIndex(messages) to imageIds),
+            // 客户端的 reasoning_effort 透传到 run_context.agent（auto/none/off 的处理见 TraeV5.normalizeEffort）
+            body.optString("reasoning_effort"),
         )
+        // 续接要复用首请求的 turn id（见 TraeV5.continuationBody）
+        val turnIds = TraeV5.turnIdsOf(reqBody)
         val req = Request.Builder()
             .url(TraeV5.URL)
             .headers(TraeV5.headers(uid, account.accessToken).toHeaders())
@@ -449,13 +456,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             if (!resp.isSuccessful) {
                 val text = resp.readTextCancellable()
                 resp.close()
+                val kind = classifyTrae(resp.code, text)
                 return@withContext ChatResult.Failed(
                     code = resp.code,
                     // 不再对裸 401 短路判 AuthInvalid：ErrorClassifier 对「401 + 非结构化响应
                     // （HTML/空体）」判 Unknown，是防止 CDN/接入层的 401 把好账号标死。
                     // 短路会绕过这条保护。统一走 classifyTrae。
-                    kind = classifyTrae(resp.code, text),
-                    message = "HTTP ${resp.code}: ${text.take(200)}",
+                    kind = kind,
+                    message = kind.toDisplayText() + "（HTTP ${resp.code}）",
                     raw = text,
                 )
             }
@@ -469,7 +477,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             ChatResult.Streaming(
                 stream = SoloSseToOpenAi(
                     v5EventsToSolo(stream, mcp?.toOrig ?: emptyMap()) { tr, _ ->
-                        openV5Continuation(uid, account.accessToken, tr, holder)
+                        openV5Continuation(uid, account.accessToken, tr, holder, turnIds)
                     },
                     resolved.configName, stream,
                     onClose = { holder.close() },
@@ -493,34 +501,52 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      */
     private fun openV5Continuation(
         uid: String, token: String, tr: TraeV5.Translator, holder: V5Continuation,
+        turnIds: TraeV5.TurnIds,
     ): InputStream {
         val contextId = tr.contextId ?: throw java.io.IOException("v5 续接缺少 context_id")
-        val reqBody = TraeV5.continuationBody(contextId, tr.historyIdList, tr.internalResults())
-        val req = Request.Builder()
-            .url(TraeV5.URL)
-            .headers(TraeV5.headers(uid, token).toHeaders())
-            .post(reqBody.toString().toRequestBody("application/json".toMediaType()))
-            .build()
+        val reqBody = TraeV5.continuationBody(
+            contextId, tr.historyIdList, tr.internalResults(),
+            turnIds.conv, turnIds.umid, turnIds.arid,
+        )
         RLog.i("TRAE", "v5 内部工具续接 internal=${reqBody.toString().length}B context=${contextId.take(8)}")
-        val call = Http.chatClient.newCall(req)
-        holder.begin(call)
-        val resp = try {
-            call.execute()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            holder.end()
-            throw e
-        }
-        if (!resp.isSuccessful) {
+        // 500/502/503/504 最多 3 次（间隔 1s/2s），与参考实现 `_V5_TRANSIENT_CODES` 一致；其它码直接抛
+        val maxAttempts = 3
+        var lastError: java.io.IOException? = null
+        for (attempt in 1..maxAttempts) {
+            val req = Request.Builder()
+                .url(TraeV5.URL)
+                .headers(TraeV5.headers(uid, token).toHeaders())
+                .post(reqBody.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val call = Http.chatClient.newCall(req)
+            holder.begin(call)
+            val resp = try {
+                call.execute()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                holder.end()
+                throw e
+            }
+            if (resp.isSuccessful) {
+                val body = resp.body ?: run { resp.close(); holder.end(); throw java.io.IOException("v5 续接返回空响应体") }
+                holder.attached(resp)
+                return body.byteStream()
+            }
             val text = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
             resp.close()
             holder.end()
-            throw java.io.IOException("v5 续接 HTTP ${resp.code}: ${text.take(200)}")
+            lastError = java.io.IOException("v5 续接 HTTP ${resp.code}: ${text.take(200)}")
+            if (resp.code !in TraeV5.CONTINUATION_RETRY_CODES || attempt == maxAttempts) throw lastError
+            RLog.w("TRAE", "v5 续接 HTTP ${resp.code}，第 $attempt 次失败，${attempt}s 后重试")
+            try {
+                Thread.sleep(attempt * 1000L)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.io.IOException("v5 续接重试被中断", e)
+            }
         }
-        val body = resp.body ?: run { resp.close(); holder.end(); throw java.io.IOException("v5 续接返回空响应体") }
-        holder.attached(resp)
-        return body.byteStream()
+        throw lastError ?: java.io.IOException("v5 续接失败")
     }
 
     /**
@@ -565,10 +591,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
 
     /**
      * 上传 data:image 内联图，返回 v5 用的 image_id。三步（官方 IDE 资源接口）：
-     *  1. POST /api/ide/v1/get_resource_upload_url {targets:[uuid.ext], biz_type:image}
+     *  1. POST {UPLOAD_ORIGIN}/api/ide/v1/get_resource_upload_url {targets:[uuid.ext], biz_type:image}
      *  2. PUT  <upload_host>/<store_uri> 原始字节，带 Authorization / Content-CRC32 / Content-Type
-     *  3. POST /api/ide/v1/commit_resource_upload_result（失败不影响）
+     *  3. POST {UPLOAD_ORIGIN}/api/ide/v1/commit_resource_upload_result（失败不影响）
      * image_id = commit 返回的 override_resource_id，否则就是 store_uri。
+     *
+     * 接口域名是 [TraeV5.UPLOAD_ORIGIN]（api5-normal），不是对话域名；请求头用完整的
+     * IDE 头 [TraeV5.uploadHeaders]（含 X-Device-Brand/Cpu、X-Plugin-Channel、Traceparent）。
      */
     private fun uploadImage(account: Account, uid: String, dataUrl: String): String? {
         val comma = dataUrl.indexOf(',')
@@ -576,7 +605,13 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             RLog.w("TRAE", "v5 图片上传跳过：data URL 没有 base64 载荷（长度 ${dataUrl.length}）")
             return null
         }
-        val mime = dataUrl.substringAfter("data:").substringBefore(";").lowercase()
+        val dataMeta = dataUrl.substringAfter("data:").substringBefore(",")
+        val mime = dataMeta.substringBefore(";").lowercase()
+        // 必须是 `;base64` 标记：其它编码（如 ;utf-8 / 百分号编码）解码出来不是图片字节
+        if (!dataMeta.substringAfter(';', "").equals("base64", ignoreCase = true)) {
+            RLog.w("TRAE", "v5 图片上传跳过：data URL 不是 base64（meta=${dataMeta.take(40)}）")
+            return null
+        }
         val ext = when (mime) {
             "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"
             else -> {
@@ -588,10 +623,9 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val bytes = runCatching { android.util.Base64.decode(dataUrl.substring(comma + 1), android.util.Base64.DEFAULT) }
             .onFailure { RLog.w("TRAE", "v5 图片上传跳过：base64 解码失败 mime=$mime") }
             .getOrNull() ?: return null
-        val hdrs = TraeV5.headers(uid, account.accessToken).toMutableMap()
-        hdrs["Accept"] = "application/json"
+        val hdrs = TraeV5.uploadHeaders(uid, account.accessToken)
         val filename = java.util.UUID.randomUUID().toString() + "." + ext
-        val meta = httpJson(Request.Builder().url(TraeV5.BASE_URL + "/api/ide/v1/get_resource_upload_url")
+        val meta = httpJson(Request.Builder().url(TraeV5.UPLOAD_ORIGIN + "/api/ide/v1/get_resource_upload_url")
             .headers(hdrs.toHeaders())
             .post(JSONObject().put("targets", org.json.JSONArray().put(filename)).put("biz_type", "image")
                 .toString().toRequestBody("application/json".toMediaType())).build())
@@ -605,8 +639,18 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             RLog.w("TRAE", "v5 图片上传跳过：store_uri 为空 keys=${store.keys().asSequence().take(8).joinToString(",")}")
             return null
         }
-        val host = data.optJSONArray("upload_hosts")?.optString(0).orEmpty().trimEnd('/')
-        val putUrl = if (storeUri.startsWith("http")) storeUri else "$host/$storeUri"
+        val putUrl = if (storeUri.startsWith("http://") || storeUri.startsWith("https://")) {
+            storeUri
+        } else {
+            // upload_hosts 可能是字符串、字符串列表或 [{host|url|upload_host|domain}]（参考实现 _first_upload_host）
+            var host = firstUploadHost(data.opt("upload_hosts") ?: data.opt("uploadHosts"))
+            if (host.isEmpty()) {
+                RLog.w("TRAE", "v5 图片上传跳过：响应无 upload_hosts keys=${data.keys().asSequence().take(8).joinToString(",")}")
+                return null
+            }
+            if ("://" !in host) host = "https://$host"
+            host.trimEnd('/') + "/" + storeUri.trimStart('/')
+        }
         val crc = java.util.zip.CRC32().apply { update(bytes) }.value
         val putReq = Request.Builder().url(putUrl)
             .header("Authorization", auth)
@@ -621,7 +665,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 return null
             }
         }
-        val commit = httpJson(Request.Builder().url(TraeV5.BASE_URL + "/api/ide/v1/commit_resource_upload_result")
+        val commit = httpJson(Request.Builder().url(TraeV5.UPLOAD_ORIGIN + "/api/ide/v1/commit_resource_upload_result")
             .headers(hdrs.toHeaders())
             .post(JSONObject().put("oids", org.json.JSONArray().put(storeUri))
                 .put("success_oids", org.json.JSONArray().put(storeUri))
@@ -631,6 +675,26 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             generateSequence(c) { it.optJSONObject("data") }.mapNotNull { it.optString("override_resource_id").ifEmpty { null } }.firstOrNull()
         }
         return override ?: storeUri
+    }
+
+    /**
+     * 取第一个可用的上传 host（参考实现 `_first_upload_host`）：
+     * 字符串直用；列表元素为字符串时取首个非空；为对象时依次找 `host` / `url` / `upload_host` / `domain`。
+     */
+    private fun firstUploadHost(raw: Any?): String {
+        when (raw) {
+            is String -> return raw.trim()
+            is org.json.JSONArray -> for (i in 0 until raw.length()) {
+                val e = raw.opt(i) ?: continue
+                if (e is String) { val s = e.trim(); if (s.isNotEmpty()) return s; continue }
+                val o = e as? org.json.JSONObject ?: continue
+                for (k in listOf("host", "url", "upload_host", "domain")) {
+                    val s = o.optString(k).trim()
+                    if (s.isNotEmpty()) return s
+                }
+            }
+        }
+        return ""
     }
 
     private fun httpJson(req: Request): JSONObject? = runCatching {
@@ -727,6 +791,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val rt = account.refreshToken
         if (rt.isEmpty()) {
             RLog.w("TRAE", "无 refresh_token，跳过续期")
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.REFRESH, "本机没有续期凭据，请重新登录")
             return@withContext null
         }
         val body = JSONObject()
@@ -762,17 +827,25 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("续期被拒 HTTP $code: " + text.take(120))
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
             }
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败 HTTP $code: " + text.take(120))
+            RLog.w("TRAE", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val o = runCatching { JSONObject(text) }.getOrNull()
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应非 JSON")
+            ?: run {
+                RLog.w("TRAE", "续期响应非 JSON: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         val r = o.optJSONObject("Result") ?: o.optJSONObject("result")
-            ?: throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 Result")
+            ?: run {
+                RLog.w("TRAE", "续期响应缺少 Result: ${text.take(120).redactForDisplay()}")
+                throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
         val newToken = r.optString("Token")
         if (newToken.isEmpty()) {
-            throw com.ribbon.gateway.channel.RefreshFailure.Other("响应缺少 Token")
+            RLog.w("TRAE", "续期响应缺少 Token: ${text.take(120).redactForDisplay()}")
+            throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
         }
         val now = TimeSource.millis()
         val expireAt = r.optLong("TokenExpireAt", 0L)

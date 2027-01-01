@@ -146,8 +146,8 @@ class ConsolePage(
         val running = remember(gateRev, now) { GatewayService.isRunning }
         val starting = remember(gateRev, now) { GatewayService.isStarting }
         val startError = remember(gateRev, now) { GatewayService.lastError }
-        // 存储降级：状态位在 AccountStore 实例上，读一次即可，不以 now key 周期重读。
-        val storageDegraded = remember(store) { store.isStorageDegraded() }
+        // 存储降级：随 now 周期重读，恢复后（登录导入账号成功）提示要及时消失。
+        val storageDegraded = remember(store, now) { store.isStorageDegraded() }
         val port = if (running && GatewayService.port > 0) GatewayService.port
         else NetworkPrefs.port(context)
         val localEndpoint = "127.0.0.1:" + port + "/v1"
@@ -162,6 +162,8 @@ class ConsolePage(
         // API Key 来自 SharedPreferences：读一次 + 回前台时重读，不随 tick 轮询。
         val apiKey = remember(context, visible) { ApiKeyStore.get(context) }
         val noKey = remember(context, visible) { ApiKeyStore.isNoKey(context) }
+        // 空 Key 时网关放行任何 Key，界面不能显示「未配置」——按真实状态说
+        val anyKeyAccepted = noKey || apiKey.isEmpty()
 
         // 账号聚合拆两段：与时间无关的计数只在账号数据变化时重算；
         // 新鲜额度 / 风控 / 冷却这些随时间翻转的读数才跟 15s tick。
@@ -207,9 +209,10 @@ class ConsolePage(
                     creditSum += a.credits.coerceAtLeast(0.0)
                 }
                 // 互斥分类：停用 > 失效 > 过期 > 风控 > 冷却 > 无额度 > 可用，各项之和等于账号总数。
-                // 无额度必须单列：渠道卡的「可用」用 isAvailable（含 !noCreditsNow），
+                // 无额度必须单列：渠道卡的「可用」用 isUsableForDisplay（含 !noCreditsNow），
                 // 控制台原先没有这一项，新鲜 0 额度的号落进 else 被算成「可用」——
                 // 同一个词在两个页面给出不同数字，且控制台的数字大于网关真正能选到的号数。
+                // 走到 else 的号满足 isUsableForDisplay 的全部条件，两页「可用」数字一致。
                 when {
                     !a.enabled -> Unit
                     isCredentialDead(a, now) -> deadNow++
@@ -318,7 +321,9 @@ class ConsolePage(
                     localEndpoint = localEndpoint,
                     lanEndpoint = lanEndpoint,
                     apiKey = if (noKey) "" else apiKey,
-                    noKey = noKey,
+                    anyKeyAccepted = anyKeyAccepted,
+                    fgsDegraded = com.ribbon.gateway.GatewayFgsService.fgsDegraded,
+                    allowLan = NetworkPrefs.allowLan(context),
                     onToggle = { toggleGateway(context, store) },
                     onCopyEndpoint = { copyText(context, "端点", "http://" + it) },
                     onCopyKey = { copyText(context, "API Key", apiKey) },
@@ -374,7 +379,8 @@ class ConsolePage(
                         localEndpoint = localEndpoint,
                         lanEndpoint = lanEndpoint,
                         apiKey = if (noKey) "" else apiKey,
-                        noKey = noKey,
+                        anyKeyAccepted = anyKeyAccepted,
+                        allowLan = NetworkPrefs.allowLan(context),
                         now = now,
                         onCopyEndpoint = { copyText(context, "端点", "http://" + it) },
                         onCopyKey = { copyText(context, "API Key", apiKey) },
@@ -391,7 +397,7 @@ class ConsolePage(
                         outTokens = GatewayService.outTokens,
                         cachedTokens = GatewayService.cachedTokens,
                         cachedSamples = GatewayService.cachedSamples.size.toLong(),
-                        todayTokens = GatewayService.todayTokens,
+                        todayTokens = today.tokens,
                         samples = GatewayService.tokenSamples.size.toLong(),
                     )
                 }
@@ -465,7 +471,12 @@ private fun HeroCard(
     localEndpoint: String,
     lanEndpoint: String,
     apiKey: String,
-    noKey: Boolean,
+    /** 空 Key 或开了「无 Key 调用」：网关放行任何 Key。 */
+    anyKeyAccepted: Boolean,
+    /** 前台服务保护被系统拒绝过：网关没有前台通知，更容易被回收。 */
+    fgsDegraded: Boolean,
+    /** 允许局域网访问：关着时局域网地址连不上，要标注说明。 */
+    allowLan: Boolean,
     onToggle: () -> Unit,
     onCopyEndpoint: (String) -> Unit,
     onCopyKey: () -> Unit,
@@ -605,6 +616,19 @@ private fun HeroCard(
                 )
             }
 
+            // 前台保护缺失（可发生在运行中）：系统拒了后台启动前台服务，网关更容易被回收
+            if (fgsDegraded && running) {
+                CcText(
+                    text = "前台保护未生效，系统可能回收网关。回到前台会自动重试，" +
+                        "也可到「设置 → 后台保活」检查后台运行限制。",
+                    style = tokens.caption,
+                    color = tokens.warn,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = tokens.gapSm),
+                )
+            }
+
             CcDivider(tokens, Modifier.padding(top = tokens.gapMd))
 
             CcKeyValueRow(
@@ -613,12 +637,19 @@ private fun HeroCard(
                 value = localEndpoint,
                 onClick = { onCopyEndpoint(localEndpoint) },
             )
-            if (lanEndpoint.isNotEmpty()) {
+            if (lanEndpoint.isNotEmpty() && allowLan) {
                 CcKeyValueRow(
                     tokens = tokens,
                     label = "局域网地址",
                     value = lanEndpoint,
                     onClick = { onCopyEndpoint(lanEndpoint) },
+                )
+            } else if (lanEndpoint.isNotEmpty()) {
+                // 局域网访问关着时网关只绑 127.0.0.1：照常列出地址，但说明现在连不上
+                CcKeyValueRow(
+                    tokens = tokens,
+                    label = "局域网地址",
+                    value = lanEndpoint + " · 需在设置开启局域网访问",
                 )
             }
             if (apiKey.isNotEmpty()) {
@@ -628,11 +659,18 @@ private fun HeroCard(
                     value = apiKey,
                     onClick = onCopyKey,
                 )
+            } else if (anyKeyAccepted) {
+                // 空 Key = 网关不校验：说清楚「任何 Key 都能连」，别写成「未配置」让人以为要去找 Key
+                CcKeyValueRow(
+                    tokens = tokens,
+                    label = "API 密钥",
+                    value = "未设置（任何 Key 都能连）",
+                )
             } else {
                 CcKeyValueRow(
                     tokens = tokens,
                     label = "API 密钥",
-                    value = if (noKey) "未启用 · 已开启无 Key 调用" else "未配置 API 密钥",
+                    value = "未配置 API 密钥",
                 )
             }
 
@@ -849,12 +887,16 @@ private fun GuideClientCard(
     localEndpoint: String,
     lanEndpoint: String,
     apiKey: String,
-    noKey: Boolean,
+    /** 空 Key 或开了「无 Key 调用」：网关放行任何 Key。 */
+    anyKeyAccepted: Boolean,
+    /** 允许局域网访问：关着时局域网地址连不上，不能当端点推荐。 */
+    allowLan: Boolean,
     now: Long,
     onCopyEndpoint: (String) -> Unit,
     onCopyKey: () -> Unit,
 ) {
-    val endpoint = if (lanEndpoint.isNotEmpty()) lanEndpoint else localEndpoint
+    // 局域网访问没开时网关只绑 127.0.0.1，局域网 IP 复制过去也连不上
+    val endpoint = if (allowLan && lanEndpoint.isNotEmpty()) lanEndpoint else localEndpoint
 
     val modelKeys = remember(now) { ModelCatalog.allKeys() }
     var modelsExpanded by remember { mutableStateOf(false) }
@@ -901,7 +943,14 @@ private fun GuideClientCard(
             }
         }
 
-        if (apiKey.isNotEmpty()) {
+        if (apiKey.isEmpty() && anyKeyAccepted) {
+            // 空 Key = 网关不校验：说清楚「任何 Key 都能连」，别写成「未配置」让人以为要去找 Key
+            CcText(
+                text = "密钥：未设置（任何 Key 都能连）",
+                style = tokens.caption,
+                color = tokens.textTertiary,
+            )
+        } else if (apiKey.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = tokens.touchMin),
                 verticalAlignment = Alignment.CenterVertically,
@@ -926,7 +975,7 @@ private fun GuideClientCard(
             }
         } else {
             CcText(
-                text = if (noKey) "密钥：未启用 · 已开启无 Key 调用" else "密钥：未配置 API 密钥",
+                text = "密钥：未配置 API 密钥",
                 style = tokens.caption,
                 color = tokens.textTertiary,
             )
@@ -1063,7 +1112,7 @@ private fun TokenCard(
     samples: Long,
 ) {
     WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
-        CcGroupTitle(tokens, "累计 token")
+        CcGroupTitle(tokens, "累计 token（本次运行）")
         CcText(
             text = formatTokenCount(total.toDouble()),
             style = tokens.stat,
@@ -1257,7 +1306,8 @@ private fun refreshAllCredits(
     }
 }
 
-private fun gatewayErrorText(raw: String): String {
+/** 把网关启动异常翻成用户能处理的话；设置页「后台保活」也用它，不再把英文异常透给用户。 */
+internal fun gatewayErrorText(raw: String): String {
     val low = raw.lowercase()
     return when {
         low.contains("startnotallowed") || low.contains("foregroundservice") ->

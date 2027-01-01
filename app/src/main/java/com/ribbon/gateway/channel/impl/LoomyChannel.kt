@@ -10,6 +10,8 @@ import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.CheckinCapability
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
@@ -153,10 +155,11 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 if (!resp.isSuccessful) {
                     val text = resp.readTextCancellable()
                     val code = resp.code
+                    val kind = classifyLoomy(code, text)
                     return@withContext ChatResult.Failed(
                         code = code,
-                        kind = classifyLoomy(code, text),
-                        message = "HTTP $code: ${text.take(200)}",
+                        kind = kind,
+                        message = kind.toDisplayText() + "（HTTP $code）",
                         raw = text,
                     )
                 }
@@ -170,7 +173,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                         code = 200,
                         kind = if (bizCode == CODE_AUTH_FAIL) ErrorKind.AuthInvalid
                         else ErrorClassifier.classify(200, text),
-                        message = "上游返回非 SSE 响应 code=$bizCode",
+                        message = "上游返回了非预期内容（code=$bizCode）",
                         raw = text,
                     )
                 }
@@ -468,7 +471,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
                     throw RefreshFailure.TokenExpired("登录已失效，请重新登录")
                 }
-                throw RefreshFailure.Other("续期 HTTP ${it.code}: " + body.take(120))
+                RLog.w("Loomy", "续期失败 HTTP ${it.code}: ${body.take(120).redactForDisplay()}")
+                throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
             }
             // 业务域 HTTP 仍是 200 时凭据失效，用业务码判
             val text = runCatching { it.body?.string().orEmpty() }.getOrDefault("")

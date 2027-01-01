@@ -9,6 +9,8 @@ import com.ribbon.gateway.channel.CreditPackage
 import com.ribbon.gateway.channel.CheckinResult
 import com.ribbon.gateway.channel.ErrorClassifier
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
+import com.ribbon.gateway.channel.toDisplayText
 import com.ribbon.gateway.channel.CreditsResult
 import com.ribbon.gateway.channel.ChannelCapabilities
 import com.ribbon.gateway.channel.ChannelWithCapabilities
@@ -193,10 +195,11 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             } else {
                 val text = resp.readTextCancellable()
                 val code = resp.code
+                val kind = classifyQoder(code, text)
                 ChatResult.Failed(
                     code = code,
-                    kind = classifyQoder(code, text),
-                    message = briefUpstreamError(code, text),
+                    kind = kind,
+                    message = briefUpstreamError(code, text, kind),
                     raw = text,
                     retryAfter = resp.header("Retry-After"),
                 )
@@ -378,14 +381,18 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     }
 
     private fun briefUpstreamError(httpStatus: Int, raw: String): String =
-        briefError(httpStatus, raw)
+        briefError(httpStatus, raw, ErrorClassifier.classify(httpStatus, raw))
+
+    /** 对话失败文案：渠道名 + HTTP 码 + 业务码，后半句按 ErrorKind 给用户能理解的原因。 */
+    private fun briefUpstreamError(httpStatus: Int, raw: String, kind: ErrorKind): String =
+        briefError(httpStatus, raw, kind)
 
     // ── 工具函数 ──────────────────────────────────────────────────────
 
-    private fun briefError(httpStatus: Int, raw: String): String {
-        val head = "Qoder $httpStatus"
+    private fun briefError(httpStatus: Int, raw: String, kind: ErrorKind): String {
+        val head = "Qoder 渠道返回 $httpStatus"
         val o = runCatching { JSONObject(raw) }.getOrNull()
-            ?: return head + " " + raw.replace(Regex("\\s+"), " ").trim().take(140)
+            ?: return "$head：${kind.toDisplayText()}"
         val err = o.optJSONObject("error")
         fun first(vararg keys: String): String {
             for (k in keys) {
@@ -400,8 +407,20 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         val msg = first("message", "msg", "error_msg", "detail").replace(Regex("\\s+"), " ")
         val parts = mutableListOf<String>()
         if (code.isNotEmpty()) parts.add("code=$code")
-        if (msg.isNotEmpty()) parts.add("msg=${msg.take(90)}")
-        return if (parts.isEmpty()) head else head + " " + parts.joinToString(" ")
+        if (msg.isNotEmpty()) RLog.w("QoderCN", "对话失败 HTTP $httpStatus code=$code msg=${msg.take(120).redactForDisplay()}")
+        val reason = when (kind) {
+            ErrorKind.Queued -> "排队中，稍后重试"
+            ErrorKind.RateLimited, ErrorKind.ModelRateLimited -> "请求过于频繁，稍后重试"
+            ErrorKind.Quota -> "额度用尽"
+            ErrorKind.AuthInvalid -> "凭据失效，请重新登录"
+            ErrorKind.PolicyBlocked -> "账号被限制"
+            ErrorKind.ClientFingerprint -> "客户端指纹被拒"
+            ErrorKind.ModelGone -> "模型不可用"
+            ErrorKind.ParamError -> "请求参数有误"
+            ErrorKind.Unknown -> "上游临时故障，稍后重试"
+        }
+        val codePart = if (code.isNotEmpty()) "（code=$code）" else ""
+        return "$head$codePart：$reason"
     }
 
     /** 把 cosy 信封 SSE（statusCodeValue + body 内嵌 OpenAI chunk）逐帧转成 OpenAI SSE。 */
@@ -540,7 +559,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 else -> "qoder_upstream_error"
             }
             return JSONObject().put("error", JSONObject()
-                .put("message", QoderCNChannel.briefError(status, detail))
+                .put("message", QoderCNChannel.briefError(status, detail, ErrorClassifier.classify(status, detail)))
                 .put("type", type)
                 .put("code", code)).toString()
         }
@@ -799,7 +818,10 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
     // ── 续期 ──────────────────────────────────────────────────────────
 
     override suspend fun refresh(account: Account): Account? = withContext(Dispatchers.IO) {
-        if (account.refreshToken.isEmpty()) return@withContext null
+        if (account.refreshToken.isEmpty()) {
+            ChannelErrors.reportFor(id, account.uid, ChannelErrors.REFRESH, "本机没有续期凭据，请重新登录")
+            return@withContext null
+        }
         val body = JSONObject().put("refresh_token", account.refreshToken)
         val req = Request.Builder().url(OPENAPI + EP_DEVICE_REFRESH)
             .headers(openApiHeaders(account, skipAuth = true, ua = QoderCosy.REFRESH_UA))
@@ -817,12 +839,16 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
                     throw RefreshFailure.TokenExpired("续期凭据已失效，请重新登录")
                 }
-                throw RefreshFailure.Other("续期 HTTP ${it.code}: " + body.take(120))
+                RLog.w("QoderCN", "续期失败 HTTP ${it.code}: ${body.take(120).redactForDisplay()}")
+                throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
             }
             val root = JSONObject(it.body?.string().orEmpty())
             val token = root.optString("token").ifEmpty { root.optString("access_token") }
                 .ifEmpty { root.optString("device_token") }
-            if (token.isEmpty()) throw RefreshFailure.Other("续期响应缺少 token")
+            if (token.isEmpty()) {
+                RLog.w("QoderCN", "续期响应缺少 token")
+                throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
+            }
             val refresh = root.optString("refresh_token").ifEmpty { root.optString("refreshToken") }
                 .ifEmpty { account.refreshToken }
             val expMs = expiryMsOf(root.opt("expires_at") ?: root.opt("expiresAt"))

@@ -31,7 +31,10 @@ object RefreshVerdict {
      * @param body 响应体原文（用于找 OAuth 错误码与业务码）
      */
     fun of(httpCode: Int, body: String): Verdict {
-        // 401 是 OAuth 标准的「凭据无效」
+        // 401 本身就是「凭据无效」：不看响应体（可能是 HTML/空体），直接判作废。
+        // 续期端点只带 refresh 票，401 不可能是接入层对好账号的拦截——
+        // 这与 chat 路径上「裸 401 不标死」不冲突：chat 401 可能是 CDN 拦截，
+        // 而 refresh 401 实测（TRAE 20101）就是票作废。
         if (httpCode == 401) return Verdict.EXPIRED
         // 403 在多数上游是接入层限流/拦截，不是票作废：
         // 只有响应体里明确带作废语义才认，否则按临时故障重试。
