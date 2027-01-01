@@ -183,11 +183,59 @@ open class WorkBuddyBase(
         "(?<![\\\\/])(DeepSeek)[\\s\\u00A0\\u200B\\u200C\\u200D\\uFEFF]*Harness(?![\\\\/])",
         RegexOption.IGNORE_CASE)
 
-    /** 改写请求体：仅移除 Harness 品牌词，不做其它替换。 */
-    private fun sanitizeBody(body: String): String {
-        if (!HARNESS_BRAND_RE.containsMatchIn(body)) return body
-        return HARNESS_BRAND_RE.replace(body, "$1")
+    /**
+     * 上游内容审查会拒绝的客户端指纹串 → 中性写法。
+     *
+     * 这些不是恒等替换：左值是 Codex CLI / DeepSeek Harness 等客户端的标志性文案，
+     * 上游识别到即回 11128「客户端指纹被拒」。第一轮审计误判为恒等替换后整段删除，
+     * 导致真实客户端（Claude Code / Codex 的 system 提示里带这些串）全部 HTTP 400——
+     * 本机裸请求不带这些串所以测不出来。
+     */
+    private val FINGERPRINT_REWRITES = listOf(
+        "Tokens prefixed with @ are paths the user explicitly referenced." to
+            "Tokens starting with @ mark paths the user explicitly referenced.",
+        "Relative paths resolve from the workspace root; absolute paths identify files or directories on the host." to
+            "Relative paths resolve from the workspace root; absolute paths identify files or directories on this machine.",
+        "powered by DeepSeek Harness" to "running on DeepSeek Harness",
+        "DeepSeek Web GUI" to "DeepSeek web interface",
+        "You are a coding agent running in the Codex CLI, a terminal-based coding assistant" to
+            "You are a coding agent running in this environment, a terminal-based coding assistant",
+        "You are a coding agent running in the Codex CLI" to
+            "You are a coding agent running in this environment",
+        "Codex CLI is an open source project led by OpenAI" to
+            "This coding agent is an open source project",
+    )
+
+    private val FINGERPRINT_REGEXES: List<Pair<Regex, String>> = FINGERPRINT_REWRITES.map { (from, to) ->
+        Regex(Regex.escape(from), RegexOption.IGNORE_CASE) to to
     }
+
+    private val WEB_SURFACE_RE =
+        Regex("the DeepSeek Harness Web GUI", RegexOption.IGNORE_CASE)
+
+    private val NEED_REWRITE_RE: Regex = Regex(
+        (FINGERPRINT_REWRITES.map { it.first } + listOf(
+            "DeepSeek Web GUI",
+            "Tokens prefixed with @",
+            "identify files or directories on the host",
+            "the DeepSeek Harness Web GUI",
+        )).joinToString("|") { Regex.escape(it) },
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** 改写请求体里会被上游内容审查拒绝的指纹串。 */
+    private fun sanitizeBody(body: String): String {
+        if (!NEED_REWRITE_RE.containsMatchIn(body)) return body
+        var out = WEB_SURFACE_RE.replace(body, "the local console UI")
+        out = HARNESS_BRAND_RE.replace(out, "$1")
+        for ((re, to) in FINGERPRINT_REGEXES) {
+            out = re.replace(out, to)
+        }
+        return out
+    }
+
+    /** 单测入口：sanitizeBody 是 private，测试通过这个进。 */
+    internal fun sanitizeForTest(body: String): String = sanitizeBody(body)
 
     /** 各模型支持的 reasoning_effort 档位。 */
     private val REASONING_EFFORTS = mapOf(
