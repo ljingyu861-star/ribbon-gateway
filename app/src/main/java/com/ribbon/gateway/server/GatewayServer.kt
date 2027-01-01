@@ -2,6 +2,7 @@ package com.ribbon.gateway.server
 
 import kotlinx.coroutines.runBlocking
 import com.ribbon.gateway.channel.ErrorKind
+import com.ribbon.gateway.channel.redactForDisplay
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.store.ErrorClearPolicy
 import com.ribbon.gateway.store.PolicyDecision
@@ -669,6 +670,7 @@ class GatewayServer(
                                 localIncomplete = true,
                                 attempts = attempts,
                                 streaming = streaming,
+                                requestBody = body.redactForDisplay().take(8192),
                             )
                         )
                         runtime.addLog("并发已满 " + model + " uid=" + account.uid.take(8))
@@ -927,6 +929,9 @@ class GatewayServer(
                                 account = account.nickname.ifEmpty { account.uid },
                                 attempts = attempts,
                                 streaming = streaming,
+                                // 「原始」页用：客户端发来的请求体（脱敏，截 8K）+ 上游失败原文（脱敏，截 4K）
+                                requestBody = body.redactForDisplay().take(8192),
+                                responseBody = outcome.raw.take(4096),
                                 // 客户端断开：中止档，不算上游故障也不算本地未完成
                                 aborted = outcome.aborted,
                                 // 上游限流可恢复，单独归档不计失败
@@ -976,7 +981,7 @@ class GatewayServer(
                             com.ribbon.gateway.channel.ChannelErrors.reportFor(
                                 account.provider, account.uid,
                                 com.ribbon.gateway.channel.ChannelErrors.CHAT,
-                                outcome.reason,
+                                outcome.reason, outcome.raw,
                             )
                         }
 

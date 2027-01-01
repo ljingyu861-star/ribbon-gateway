@@ -27,6 +27,7 @@ object ChannelErrors {
     /** 一条错误记录。 */
     data class Snapshot(
         val message: String,
+        val raw: String = "",
         val atMs: Long,
     )
 
@@ -43,9 +44,11 @@ object ChannelErrors {
         "$provider/${uid.ifEmpty { "*" }}|$category"
 
     /** 记录一条错误。 */
-    fun reportFor(provider: String, uid: String, category: String, message: String) {
+    fun reportFor(provider: String, uid: String, category: String, message: String, raw: String = "") {
         latest[key(provider, uid, category)] = Snapshot(
             message = message,
+            // 上游原文（脱敏后）跟着一起存：message 是人话文案，排障要看原文
+            raw = raw.redactForDisplay().take(600),
             atMs = com.ribbon.gateway.core.TimeSource.millis(),
         )
     }

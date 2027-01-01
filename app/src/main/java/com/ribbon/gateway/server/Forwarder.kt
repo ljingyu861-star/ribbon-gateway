@@ -3,6 +3,7 @@ package com.ribbon.gateway.server
 import com.ribbon.gateway.channel.ChatChannel
 import com.ribbon.gateway.channel.ChatResult
 import com.ribbon.gateway.channel.ErrorClassifier
+import com.ribbon.gateway.channel.redactForDisplay
 import com.ribbon.gateway.core.RLog
 import com.ribbon.gateway.core.TimeSource
 import com.ribbon.gateway.net.SseParser
@@ -76,6 +77,8 @@ class Forwarder {
         val committed: Boolean = false,
         /** 客户端断开导致的中止（写客户端 IOException），不是上游故障。 */
         val aborted: Boolean = false,
+        /** 上游失败响应的原文（脱敏后），排障用；不写给客户端。 */
+        val raw: String = "",
         /** 上游限流重置提示（秒）；写回冷却时取 min(该值, 本地上限)。 */
         val retryAfterSec: Long = 0L,
         /**
@@ -581,7 +584,8 @@ class Forwarder {
                 // Retry-After 可能是秒数或 HTTP 日期，只认纯数字秒
                 val raSec = result.retryAfter?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 return ForwardOutcome(false, httpCode, result.kind, result.message,
-                    retryAfterSec = raSec)
+                    retryAfterSec = raSec,
+                    raw = result.raw.redactForDisplay())
             }
         }
         } finally {
