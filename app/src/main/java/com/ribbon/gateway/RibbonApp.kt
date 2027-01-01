@@ -69,7 +69,12 @@ class RibbonApp : Application() {
                     remove = { acc: com.ribbon.gateway.store.Account -> com.ribbon.gateway.store.AccountStore.get(this).remove(acc.provider, acc.uid) },
                     logs = { runtime.logs.toList() },
                     requestSummary = { runtime.requestSummary() },
-                    recentRecords = { n -> runtime.records.toList().asReversed().take(n) },
+                    // records / failedRecords 都是 addFirst（最新在前），不要再反转；
+                    // 成功和失败各取，按时间合并后截断
+                    recentRecords = { n ->
+                        (runtime.records.take(n) + runtime.failedRecords.take(n))
+                            .sortedByDescending { it.atMs }.take(n)
+                    },
                 ),
             ),
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },

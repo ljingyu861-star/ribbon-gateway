@@ -36,6 +36,7 @@ class DebugApi(
         val logs: () -> List<String>,
         val requestSummary: () -> Map<String, Any>,
         /** 最近的请求记录（含请求/返回原文），排障用。 */
+        /** 最近的请求记录（成功 + 失败各取，最新在前），含请求/返回原文。 */
         val recentRecords: (Int) -> List<RequestRecord>,
     )
 
