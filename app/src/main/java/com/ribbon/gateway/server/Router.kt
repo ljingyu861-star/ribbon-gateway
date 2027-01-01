@@ -109,12 +109,6 @@ class Router(
         return (earliest - nowMs).coerceIn(50L, capMs)
     }
 
-    /** 仅当当前映射仍是 expectedCurrent 时恢复为 previous，避免覆盖并发会话的新选择。 */
-    fun rollbackSticky(sessionKey: String, previous: String?, expectedCurrent: String?): Boolean {
-        if (sessionKey.isEmpty() || sticky == null || !stickyEnabled()) return false
-        return sticky.compareAndSet(sessionKey, expectedCurrent, previous)
-    }
-
     /**
      * 解析结果。
      *

@@ -407,6 +407,11 @@ class DebugApi(
     /** extra 里允许经调试接口输出的非凭据键（organization_* 前缀另行放行）。 */
     private val EXTRA_SAFE_KEYS: Set<String> = setOf(
         "login_via", "user_id", "account_type", "device_id", "machine_id", "uid", "tenant_id",
+        // 各渠道写进 extra 的非凭据排查键（凭据类 sid/email/preferred_username/third_party_identities 不在列）
+        "scope", "login_method", "platform", "terminal_type", "app_type", "token_source",
+        "email_verified", "auth_time_ms", "username", "login_source", "created_at",
+        "is_highest_tier", "last_sign_in_ms", "display_name", "domain_account",
+        "login_type", "cookie_expire_ms", "email_masked", "mobile_masked",
     )
 
     /** 只放行 JSON 标量；其它类型只报类名，不展开内部结构。 */

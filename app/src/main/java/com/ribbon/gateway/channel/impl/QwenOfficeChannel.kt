@@ -812,7 +812,9 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
      * 按 nonce 存而不是单值：两次登录交错时，后一次 start() 不会覆盖前一次 complete() 要用的 flow。
      * [complete] 收到回调 payload 时从中解出 nonce 精确取；poll 型（payload 为空）取最近一次。
      */
-    private val deviceFlows = java.util.concurrent.ConcurrentHashMap<String, DeviceFlow>()
+    // 插入序 Map（淘汰按最老），访问放在 deviceFlowLock 内
+    private val deviceFlowLock = Any()
+    private val deviceFlows = LinkedHashMap<String, DeviceFlow>()
 
     /** 最近一次 start() 的 nonce，poll 型 complete() 没有回调可解析时用它。 */
     @Volatile private var latestFlowNonce: String = ""
@@ -828,11 +830,20 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
     override suspend fun start(): OAuthStart {
         val (verifier, challenge) = Pkce.generate()
         val flow = DeviceFlow(verifier, challenge, UUID.randomUUID().toString(), UUID.randomUUID().toString())
+        synchronized(deviceFlowLock) {
         deviceFlows[flow.nonce] = flow
         // 只保留最近若干个会话，避免长期运行下无限增长。
+        // 按插入序淘汰最老的，不能按 nonce 字典序（随机 UUID，与时间无关，会误删在用的 flow）
         while (deviceFlows.size > 8) {
-            val oldest = deviceFlows.keys.minByOrNull { it } ?: break
-            deviceFlows.remove(oldest)
+            val oldest = deviceFlows.keys.firstOrNull() ?: break
+            if (oldest == latestFlowNonce && deviceFlows.size > 1) {
+                // 最老的正好是最近的（只有一条时不会进这里）：跳过它删下一条
+                val next = deviceFlows.keys.elementAtOrNull(1) ?: break
+                deviceFlows.remove(next)
+            } else {
+                deviceFlows.remove(oldest)
+            }
+        }
         }
         latestFlowNonce = flow.nonce
         val query = "challenge=" + flow.challenge +
@@ -855,7 +866,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
         while (TimeSource.millis() < deadline) {
             val account = pollOnce(flow)
             if (account != null) {
-                deviceFlows.remove(flow.nonce)
+                synchronized(deviceFlowLock) { deviceFlows.remove(flow.nonce) }
                 if (latestFlowNonce == flow.nonce) latestFlowNonce = ""
                 return@withContext account
             }

@@ -1160,7 +1160,7 @@ class WebLoginActivity : android.app.Activity() {
           if (t && t !== lastTok && t.split('.').length === 3) {
             lastTok = t;
             window.__DSH_TOKEN__ = t;
-            try { AndroidBridge.onAuthHeader(N, 'Bearer ' + t); } catch (e) {}
+            try { AndroidBridge.onAuthHeader(N, 'Bearer ' + t, ''); } catch (e) {}
           }
         }
       } catch (e) {}

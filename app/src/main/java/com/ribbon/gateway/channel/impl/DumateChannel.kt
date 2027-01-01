@@ -400,7 +400,10 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             http == 402 -> ErrorKind.Quota
             http == 429 -> ErrorKind.ModelRateLimited
             http == 401 -> ErrorKind.AuthInvalid
-            http == 403 -> ErrorKind.PolicyBlocked
+            // 403 带 model 字样是「模型级无权限」不是账号风控，交给分类器判 ModelGone
+            // （与 MiniMax / Qoder 同口径）；其余 403 才是 PolicyBlocked
+            http == 403 -> if ("model" in text.lowercase()) ErrorClassifier.classify(http, text)
+                else ErrorKind.PolicyBlocked
             else -> ErrorClassifier.classify(http, text)
         }
     }

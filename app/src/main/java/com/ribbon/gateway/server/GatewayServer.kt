@@ -1263,7 +1263,13 @@ class GatewayServer(
                 expiresAtMs = renewed.expiresAtMs,
                 issuedAtMs = renewed.issuedAtMs,
                 refreshExpiresAtMs = renewed.refreshExpiresAtMs,
-                extra = renewed.extra,
+                // extra 按键合并，不整字段覆盖：各渠道的 refresh() 返回的 extra 可能只带部分键，
+                // 整覆盖会丢 device_id / machine_id 等（与 AccountStore.renewOneLocked 同口径）
+                extra = if (renewed.extra.length() > 0)
+                    org.json.JSONObject(cur.extra.toString()).also { merged ->
+                        renewed.extra.keys().forEach { k -> merged.put(k, renewed.extra[k]) }
+                    }
+                else cur.extra,
                 authInvalid = false,
                 lastErrorKind = "",
                 lastErrorMsg = "",
@@ -1373,6 +1379,10 @@ class GatewayServer(
                             lastErrorKind = kind.name, lastErrorMsg = reason,
                         )
                     }
+                // Unknown 是网络抖动 / 上游断流 / 排队这类「不是账号的错」：
+                // 写 lastErrorKind 会让账号卡挂 24h 红标（渠道的断流错误帧就归这类）。
+                // 不记，让账号状态保持干净。
+                ErrorKind.Unknown -> latest
                 // 其余（含 ModelGone/ParamError）只记错误，不动账号状态
                 else -> latest.copy(lastErrorKind = kind.name, lastErrorMsg = reason)
             }
@@ -1425,7 +1435,7 @@ class GatewayServer(
     private fun statusText(code: Int): String = when (code) {
         200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"
         404 -> "Not Found"; 411 -> "Length Required"; 413 -> "Payload Too Large"
-        429 -> "Too Many Requests"
+        429 -> "Too Many Requests"; 499 -> "Client Closed Request"
         500 -> "Internal Server Error"; 501 -> "Not Implemented"
         502 -> "Bad Gateway"; 503 -> "Service Unavailable"
         else -> "Unknown"

@@ -78,19 +78,25 @@ object ReviveAlarm {
     /** 启动/开机恢复：总闸开着才重排（是否真排由 ensureScheduled 再按渠道开关判）。 */
     fun restoreIfEnabled(ctx: Context) {
         val alarmOn = KeepAlivePrefs.getBool(ctx, KeepAlivePrefs.KEY_ALARM_TASK, false)
-        if (alarmOn) ensureScheduled(ctx)
+        // 总闸关着也 cancel 一次：上次关闭时若 AlarmManager 不可用，残留的闹钟在这里兜底清掉
+        if (alarmOn) ensureScheduled(ctx) else cancel(ctx)
     }
 
     /** 取消保活闹钟。 */
     fun cancel(ctx: Context): Boolean {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-            ?: return false
+        // nextWakeAt 只是界面提示用的记录，不是闹钟真相；取消失败也要清掉，
+        // 否则 isScheduled() 会一直报 true（关闭开关后界面仍显示「已排程」）。
+        if (am == null) { AutoTaskPrefs.clearNextWakeAt(ctx); return false }
         return runCatching {
             am.cancel(pendingIntent(ctx))
             AutoTaskPrefs.clearNextWakeAt(ctx)
             RLog.i("ReviveAlarm", "保活闹钟已取消")
             true
-        }.getOrElse { false }
+        }.getOrElse {
+            AutoTaskPrefs.clearNextWakeAt(ctx)
+            false
+        }
     }
 
     /** 是否已排上（无法直接查，只能靠 SharedPreferences 记录）。 */

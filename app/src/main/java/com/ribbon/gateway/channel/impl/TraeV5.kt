@@ -93,17 +93,18 @@ internal object TraeV5 {
     /**
      * 请求体。
      *
-     * 对话按角色铺平成 `text_content`；客户端的 `tools` 映射进
+     * 对话按角色铺平成 `text_content`；客户端的 `tools` 经 [mcpTools] 映射成
      * `run_context.capabilities.mcp_tools`（与 trae2api-hub 实测口径一致：
      * 工具名经 [safeToolName] 规范化，前缀 `mcp_codex_`，`available_tool_list`
-     * 列全名）；当前这轮 user 消息里的 `image_url` 块转成 `{"type":"image","image_id"}`，
+     * 列全名）。调用方建一次 [McpTools] 同时用于反查，这里不再重复构建；
+     * 当前这轮 user 消息里的 `image_url` 块转成 `{"type":"image","image_id"}`，
      * `image_id` 由调用方先经 [uploadImage] 换得。
      */
     fun body(
         messages: JSONArray,
         configName: String,
         modelName: String,
-        tools: JSONArray? = null,
+        mcp: McpTools? = null,
         imageIdsByMessage: Map<Int, List<String>> = emptyMap(),
     ): JSONObject {
         val conv = java.util.UUID.randomUUID().toString()
@@ -121,7 +122,7 @@ internal object TraeV5 {
                 .put("agent_type", AGENT_TYPE)
                 .put("config_name", configName)
                 .put("model_name", modelName))
-        mcpCapabilities(tools)?.let { runContext.put("capabilities", it) }
+        mcp?.let { runContext.put("capabilities", it.capabilities) }
         return JSONObject()
             .put("history_id_list", JSONArray())
             .put("turn", JSONObject()
@@ -158,6 +159,18 @@ internal object TraeV5 {
      */
     class McpTools(val capabilities: JSONObject, val toFull: Map<String, String>, val toOrig: Map<String, String>)
 
+    /**
+     * 工具参数 schema：OpenAI 的 `parameters` 正常是 JSON 对象，但部分客户端会把它
+     * 序列化成字符串发过来；字符串能解析成对象就直接用，否则兜底空 schema（不丢工具）。
+     */
+    private fun parameterSchema(fn: JSONObject): JSONObject {
+        fn.optJSONObject("parameters")?.let { return it }
+        val raw = fn.optString("parameters").takeIf { it.isNotEmpty() && it != "null" } ?: return emptySchema()
+        return runCatching { JSONObject(raw) }.getOrNull() ?: emptySchema()
+    }
+
+    private fun emptySchema(): JSONObject = JSONObject().put("type", "object").put("properties", JSONObject())
+
     fun mcpTools(tools: JSONArray?): McpTools? {
         if (tools == null || tools.length() == 0) return null
         val used = HashSet<String>()
@@ -176,7 +189,7 @@ internal object TraeV5 {
             toFull[orig] = full
             toOrig[full] = orig
             toOrig.putIfAbsent(safe, orig)
-            val params = fn.optJSONObject("parameters") ?: JSONObject().put("type", "object").put("properties", JSONObject())
+            val params = parameterSchema(fn)
             defs.put(JSONObject()
                 .put("name", safe)
                 .put("label", safe)
@@ -198,7 +211,45 @@ internal object TraeV5 {
         return McpTools(caps, toFull, toOrig)
     }
 
-    private fun mcpCapabilities(tools: JSONArray?): JSONObject? = mcpTools(tools)?.capabilities
+    /**
+     * 内部工具自动续接（与 trae2api-hub 实测口径一致）。
+     *
+     * 背景：带 `tools` 的请求发到 v5，模型可能先调 Trae 自己的延迟加载器
+     * （`ToolSearch` / `DeferExecuteTool`）或记忆工具（`ExperienceRecall`），
+     * 这些名字不在 [mcpTools] 注册的 `mcp_codex_*` 映射里，客户端也不认识。
+     * 转换层若直接过滤，客户端只会收到 `finish_reason: tool_calls` + 空 `tool_calls`。
+     * 处理：对每个内部 tool_call 回一条固定的 tool_result，用首帧拿到的
+     * `context_id` + `history_id_list` 向同一端点再发一轮，模型就会转调真正注册的工具。
+     */
+
+    /** 回给内部工具的固定文案。 */
+    const val INTERNAL_TOOL_REPLY = "No internal record available. Proceed directly using the user's provided tools."
+
+    /**
+     * 续接请求体：`context_id` + `history_id_list` 来自首帧，`turn` 四个 id 与首请求
+     * 同一语义（session/conversation 相同，user_message/agent_run 各自新生成）。
+     * [historyIdList] 与 [results] 都做拷贝，不与调用方共享可变对象。
+     */
+    fun continuationBody(contextId: String, historyIdList: JSONArray, results: JSONArray): JSONObject {
+        val conv = java.util.UUID.randomUUID().toString()
+        return JSONObject()
+            .put("context_id", contextId)
+            .put("history_id_list", JSONArray(historyIdList.toString()))
+            .put("turn", JSONObject()
+                .put("session_id", conv)
+                .put("conversation_id", conv)
+                .put("user_message_id", java.util.UUID.randomUUID().toString())
+                .put("agent_run_id", java.util.UUID.randomUUID().toString()))
+            .put("input", JSONObject().put("tool_results", JSONObject().put("results", JSONArray(results.toString()))))
+    }
+
+    /** 单条内部 tool_call 的固定回复。 */
+    fun internalToolResult(id: String, name: String): JSONObject = JSONObject()
+        .put("tool_call_id", id)
+        .put("tool_name", name)
+        .put("status", "success")
+        .put("content", INTERNAL_TOOL_REPLY)
+        .put("output", INTERNAL_TOOL_REPLY)
 
     /** 按角色铺平为一段文本。 */
     fun transcript(messages: JSONArray): String {
@@ -249,10 +300,76 @@ internal object TraeV5 {
         private val toolArgs = LinkedHashMap<String, StringBuilder>()
         private val toolNames = HashMap<String, String>()
         private val emitted = HashSet<String>()
+        /** 内部工具调用：toolcall_id → 上游工具名。不向客户端吐帧，只用于续接。 */
+        private val internalCalls = LinkedHashMap<String, String>()
+        /** `context_config` 帧里的 context_id；续接必需。 */
+        var contextId: String? = null
+            private set
+        /** `history` 帧里的 history_id，按出现顺序去重。 */
+        private val historyIds = LinkedHashSet<String>()
+
+        /** 当前已记录的 history_id 列表（拷贝）。 */
+        val historyIdList: JSONArray
+            get() = JSONArray().also { arr -> historyIds.forEach { arr.put(it) } }
+
+        /** 是否看到过内部工具调用。 */
+        fun hasInternalCalls(): Boolean = internalCalls.isNotEmpty()
+
+        /** 是否看到过客户端注册工具的调用（含只有参数片段还没吐出的）。 */
+        fun hasClientToolCalls(): Boolean = toolNames.isNotEmpty() || toolArgs.isNotEmpty()
+
+        /** 已记录的内部 tool_call 对应的 tool_results 数组。 */
+        fun internalResults(): JSONArray = JSONArray().also { arr ->
+            internalCalls.forEach { (id, name) -> arr.put(internalToolResult(id, name)) }
+        }
+
+        /**
+         * 判断一帧是否是 Trae 内部工具调用；是则返回其 toolcall_id，否则 null。
+         *
+         * 判定口径：工具名（去掉 `mcp_codex_` 前缀后）在 [mcpTools] 的反查表里
+         * 找不到，即不是客户端注册的工具——`ToolSearch` / `DeferExecuteTool` /
+         * `ExperienceRecall` 等都落在这里。只看 tool_call 类事件，其它事件一律 null。
+         */
+        fun isInternalToolCall(type: String, data: String): String? {
+            val o = runCatching { JSONObject(data) }.getOrNull() ?: return null
+            return internalCallId(type, o)
+        }
+
+        private fun internalCallId(type: String, o: JSONObject): String? {
+            if (type !in TOOL_CALL_EVENTS) return null
+            // tool_call 用 toolcall_id/id，tool_call_delta 用 tool_call_id/id（与参考实现一致）
+            val id = o.optString("toolcall_id").ifEmpty { o.optString("tool_call_id") }.ifEmpty { o.optString("id") }
+            val mapped = o.optString("tool_name").ifEmpty { o.optString("toolcall_name") }
+            if (id.isEmpty() || mapped.isEmpty()) return null
+            return if (isInternalName(mapped)) id else null
+        }
+
+        private fun isInternalName(mapped: String): Boolean {
+            val stripped = mapped.removePrefix(MCP_PREFIX)
+            return toOrig[mapped] == null && toOrig[stripped] == null && stripped !in toOrig.values
+        }
 
         /** v5 的 tool_call 是整段到达（非流式切片）：每个 id 只吐一次。 */
         fun transform(type: String, data: String): String? {
             val o = runCatching { JSONObject(data) }.getOrNull() ?: return null
+            // 续接要用的上下文：只记录，不产出帧
+            when (type) {
+                "context_config" -> {
+                    o.optString("context_id").trim().takeIf { it.isNotEmpty() }?.let { contextId = it }
+                    return null
+                }
+                "history" -> {
+                    val hid = o.optJSONObject("history")?.optString("history_id").orEmpty()
+                        .ifEmpty { o.optString("history_id") }.trim()
+                    if (hid.isNotEmpty()) historyIds.add(hid)
+                    return null
+                }
+            }
+            // 内部工具：记下来供续接回复，不向客户端吐 tool_calls
+            internalCallId(type, o)?.let { id ->
+                internalCalls[id] = o.optString("tool_name").ifEmpty { o.optString("toolcall_name") }
+                return null
+            }
             return when (type) {
                 "tool_call", "mcp_tool_call" -> {
                     val id = o.optString("toolcall_id").ifEmpty { o.optString("id") }
@@ -260,21 +377,25 @@ internal object TraeV5 {
                     val mapped = o.optString("tool_name").ifEmpty { o.optString("toolcall_name") }
                     if (mapped.isNotEmpty()) toolNames[id] = restoreToolName(mapped)
                     var frag = o.opt("arguments")
-                    if (frag == null || frag == JSONObject.NULL) frag = o.opt("arguments_delta")
+                    val explicitComplete = frag != null && frag != JSONObject.NULL
+                    if (!explicitComplete) frag = o.opt("arguments_delta")
                     val argStr = when (frag) {
                         is JSONObject -> frag.toString()
                         is String -> frag
                         else -> ""
                     }
                     if (argStr.isNotEmpty()) toolArgs.getOrPut(id) { StringBuilder() }.append(argStr)
-                    // 整段到达的 tool_call 事件带完整参数：直接吐出；流式切片时等 tool_call_end / request_completion
-                    val complete = type == "tool_call" || o.optBoolean("is_final", false) ||
-                        o.has("finished") && o.optBoolean("finished")
+                    // 只有参数已完整（整段 arguments 且能解析成 JSON 对象，或上游明确标记 is_final/finished）
+                    // 才立即吐；arguments 分片（arguments_delta 或半截字符串）等 tool_call_end / request_completion / 流结束。
+                    // 否则第一片就把截断的 JSON 吐给客户端。
+                    val complete = explicitComplete && toolArgs[id]?.toString().orEmpty().let { a -> runCatching { JSONObject(a) }.isSuccess } ||
+                        o.optBoolean("is_final", false) || o.has("finished") && o.optBoolean("finished")
                     if (!complete || id in emitted) null else emitToolCall(id)
                 }
                 "tool_call_end", "tool_call_done" -> {
                     val id = o.optString("toolcall_id").ifEmpty { o.optString("id") }
-                    if (id.isEmpty() || id in emitted) null else emitToolCall(id)
+                    // 内部工具的结束帧没有工具名，不能当成未知工具吐出
+                    if (id.isEmpty() || id in emitted || id in internalCalls) null else emitToolCall(id)
                 }
                 else -> transformSimple(type, o)
             }
@@ -285,7 +406,10 @@ internal object TraeV5 {
             toolArgs.keys.filter { it !in emitted }.mapNotNull { emitToolCall(it) }
 
         private fun emitToolCall(id: String): String? {
-            val args = toolArgs[id]?.toString().orEmpty().ifEmpty { "{}" }
+            // 累积的参数必须是完整 JSON 对象；收齐后仍解析不了（上游截断/非法）就回 {}，
+            // 不能把半截 JSON 吐给客户端
+            val args = toolArgs[id]?.toString().orEmpty()
+                .takeIf { it.isNotEmpty() && runCatching { JSONObject(it) }.isSuccess } ?: "{}"
             val name = toolNames[id] ?: "tool"
             if (id in emitted) return null
             emitted.add(id)
@@ -333,6 +457,9 @@ internal object TraeV5 {
         private fun sse(event: String, data: String): String = "event: $event\ndata: $data\n\n"
 
         companion object {
+            /** 可能携带工具调用的 v5 事件名（含流式切片形态，与参考实现一致）。 */
+            private val TOOL_CALL_EVENTS = setOf("tool_call", "mcp_tool_call", "tool_call_delta")
+
             /** 无状态便捷入口（测试与无 tools 场景用）。 */
             fun transform(type: String, data: String): String? =
                 Translator().transform(type, data)

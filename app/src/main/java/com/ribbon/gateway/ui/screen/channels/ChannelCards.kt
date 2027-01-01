@@ -687,7 +687,8 @@ internal fun checkinStateOf(
         acc.provider, acc.uid, com.ribbon.gateway.channel.ChannelErrors.CHECKIN,
     )?.let { com.ribbon.gateway.data.DayKey.of(it.atMs) }
     return when (CheckinBadge.decide(
-        checkedInToday = ci?.checkedInToday == true,
+        // stale（查询失败沿用旧值）不算已签：卡片与详情页「已签 · 待确认」口径一致
+        checkedInToday = ci?.checkedInToday == true && ci.stale != true,
         failedAtDay = failedAtDay,
         today = com.ribbon.gateway.data.DayKey.today(),
     )) {

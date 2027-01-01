@@ -391,15 +391,16 @@ class AccountStore(
             // 一次性票在上游已消费、本地还没写回时被取消会丢票；这段不可取消
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { ch.refresh(acc) }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
-            // 一次性票渠道仅 TokenExpired 才标死；Other（含 5xx）票未必已消费，交调度器重试
-            if (ch.refreshPolicy().oneShot &&
-                e is com.ribbon.gateway.channel.RefreshFailure.TokenExpired
-            ) {
+            // TokenExpired = 上游明确说凭据已作废（一次性票已消费 / 缺续期凭据 / 缺 accessToken），
+            // 任何渠道都标死让用户重登——原来只对 oneShot 渠道标死，Loomy/Raccoon 这类
+            // oneShot=false 的会陷入「不标死也不重试」的静默失效。
+            // Other（含 5xx）票未必已消费，交调度器重试。
+            if (e is com.ribbon.gateway.channel.RefreshFailure.TokenExpired) {
                 pool.update(acc.provider, acc.uid) {
                     it.copy(
                         authInvalid = true,
                         lastErrorKind = "AuthInvalid",
-                        lastErrorMsg = "续期票已作废（一次性 refresh_token），请重新登录",
+                        lastErrorMsg = e.message?.ifEmpty { "续期凭据已作废，请重新登录" } ?: "续期凭据已作废，请重新登录",
                     )
                 }
             }

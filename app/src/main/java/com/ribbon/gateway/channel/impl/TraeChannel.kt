@@ -387,13 +387,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     private typealias Binding = TraeModelBinding.Binding
 
     /**
-     * 对话设备号：15 位纯数字。
-     *
-     * 凭据里已是合法形态就原样透传（不二次派生，避免换号时设备身份漂移）；
-     * 否则按 uid 确定性派生，同一账号每次同值。
-     */
-
-    /**
      * v5 单请求对话。
      *
      * 一次 POST 直接拿到完整 SSE 流：output_text_delta（正文）/ reasoning_delta（思考）/
@@ -405,7 +398,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         val resolved = resolveBinding(account, body)
         val uid = account.uid.ifEmpty { account.extra.optString("uid") }
         val messages = body.optJSONArray("messages") ?: org.json.JSONArray()
-        // tools → run_context.capabilities.mcp_tools（与 trae2api-hub 实测口径一致）
+        // tools → run_context.capabilities.mcp_tools（与 trae2api-hub 实测口径一致）。
+        // 只建一次：请求体与 tool_call 反查共用同一份映射，避免两次构建产生不同命名。
         val mcp = TraeV5.mcpTools(body.optJSONArray("tools"))
         // 当前这轮 user 消息里的 image_url（data:base64）→ 先上传换 image_id
         val imageIds = mutableListOf<String>()
@@ -415,9 +409,16 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             if (parts != null) {
                 for (j in 0 until parts.length()) {
                     val part = parts.optJSONObject(j) ?: continue
-                    val url = part.optJSONObject("image_url")?.optString("url").orEmpty()
-                    if (!url.startsWith("data:image/")) continue
-                    val id = runCatching { uploadImage(account, uid, url) }.getOrNull()
+                    // 宽松识别 data URL：客户端可能写成 DATA: 或带前导空格
+                    val url = part.optJSONObject("image_url")?.optString("url").orEmpty().trim()
+                    if (!url.startsWith("data:", ignoreCase = true)) continue
+                    val id = try {
+                        uploadImage(account, uid, url)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
                     if (id != null) imageIds.add(id)
                 }
             }
@@ -429,7 +430,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             messages,
             resolved.configName.lowercase(),
             resolved.configName.lowercase(),
-            body.optJSONArray("tools"),
+            mcp,
             if (imageIds.isEmpty()) emptyMap() else mapOf(lastUserIndex(messages) to imageIds),
         )
         val req = Request.Builder()
@@ -462,9 +463,16 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 ?: run { resp.close(); return@withContext ChatResult.Failed(
                     code = -1, kind = ErrorKind.Unknown, message = "上游返回空响应体") }
             val stream = respBody.byteStream()
+            // 内部工具（ToolSearch 等）自动续接：迭代器在源流耗尽时按需再发请求，
+            // 进行中的续接请求登记在 holder 里，流被关闭时一并取消并关响应体。
+            val holder = V5Continuation()
             ChatResult.Streaming(
                 stream = SoloSseToOpenAi(
-                    v5EventsToSolo(stream, mcp?.toOrig ?: emptyMap()), resolved.configName, stream,
+                    v5EventsToSolo(stream, mcp?.toOrig ?: emptyMap()) { tr, _ ->
+                        openV5Continuation(uid, account.accessToken, tr, holder)
+                    },
+                    resolved.configName, stream,
+                    onClose = { holder.close() },
                 ),
                 contentType = "text/event-stream",
                 headers = resp.headers.toMap(),
@@ -472,6 +480,78 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             RLog.e("TRAE", "v5 请求失败", e)
             ChatResult.Failed(code = -1, kind = ErrorKind.Unknown, message = e.message ?: "网络错误")
+        }
+    }
+
+    /** 续接最多 2 轮，防止模型反复调内部工具。 */
+    private const val V5_MAX_CONTINUATIONS = 2
+
+    /**
+     * 发一轮内部工具续接：同一端点、同一套身份头，body 由 [TraeV5.continuationBody] 构造。
+     * 同步执行（在流的读取线程里跑，与阻塞 read 同一语义）；失败直接抛给流的读方，
+     * 不伪造 done。响应体由 SseParser 读完后关闭，流被提前关闭时由 [V5Continuation.close] 关。
+     */
+    private fun openV5Continuation(
+        uid: String, token: String, tr: TraeV5.Translator, holder: V5Continuation,
+    ): InputStream {
+        val contextId = tr.contextId ?: throw java.io.IOException("v5 续接缺少 context_id")
+        val reqBody = TraeV5.continuationBody(contextId, tr.historyIdList, tr.internalResults())
+        val req = Request.Builder()
+            .url(TraeV5.URL)
+            .headers(TraeV5.headers(uid, token).toHeaders())
+            .post(reqBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        RLog.i("TRAE", "v5 内部工具续接 internal=${reqBody.toString().length}B context=${contextId.take(8)}")
+        val call = Http.chatClient.newCall(req)
+        holder.begin(call)
+        val resp = try {
+            call.execute()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            holder.end()
+            throw e
+        }
+        if (!resp.isSuccessful) {
+            val text = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+            resp.close()
+            holder.end()
+            throw java.io.IOException("v5 续接 HTTP ${resp.code}: ${text.take(200)}")
+        }
+        val body = resp.body ?: run { resp.close(); holder.end(); throw java.io.IOException("v5 续接返回空响应体") }
+        holder.attached(resp)
+        return body.byteStream()
+    }
+
+    /**
+     * 进行中的续接请求登记处：流被关闭（客户端断开、协程取消、空闲超时）时
+     * 取消还在执行的 call 并关闭已拿到的响应体，避免连接泄漏。
+     */
+    private class V5Continuation {
+        private var call: okhttp3.Call? = null
+        private var resp: okhttp3.Response? = null
+        private var closed = false
+
+        @Synchronized fun begin(c: okhttp3.Call) {
+            if (closed) { c.cancel(); throw java.io.IOException("v5 流已关闭，不再续接") }
+            call = c
+        }
+
+        @Synchronized fun attached(r: okhttp3.Response) {
+            resp = r
+            if (closed) r.close()
+        }
+
+        /** 续接请求失败时清掉 call 引用。 */
+        @Synchronized fun end() { call = null }
+
+        @Synchronized fun close() {
+            if (closed) return
+            closed = true
+            call?.cancel()
+            resp?.close()
+            call = null
+            resp = null
         }
     }
 
@@ -492,22 +572,39 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      */
     private fun uploadImage(account: Account, uid: String, dataUrl: String): String? {
         val comma = dataUrl.indexOf(',')
-        if (comma < 0) return null
+        if (comma < 0) {
+            RLog.w("TRAE", "v5 图片上传跳过：data URL 没有 base64 载荷（长度 ${dataUrl.length}）")
+            return null
+        }
         val mime = dataUrl.substringAfter("data:").substringBefore(";").lowercase()
-        val ext = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"; else -> return null }
-        val bytes = runCatching { android.util.Base64.decode(dataUrl.substring(comma + 1), android.util.Base64.DEFAULT) }.getOrNull() ?: return null
+        val ext = when (mime) {
+            "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"
+            else -> {
+                // 图片被丢弃必须留痕，不然用户只看到模型「看不见图」
+                RLog.w("TRAE", "v5 图片上传跳过：不支持的 mime=$mime")
+                return null
+            }
+        }
+        val bytes = runCatching { android.util.Base64.decode(dataUrl.substring(comma + 1), android.util.Base64.DEFAULT) }
+            .onFailure { RLog.w("TRAE", "v5 图片上传跳过：base64 解码失败 mime=$mime") }
+            .getOrNull() ?: return null
         val hdrs = TraeV5.headers(uid, account.accessToken).toMutableMap()
         hdrs["Accept"] = "application/json"
         val filename = java.util.UUID.randomUUID().toString() + "." + ext
         val meta = httpJson(Request.Builder().url(TraeV5.BASE_URL + "/api/ide/v1/get_resource_upload_url")
             .headers(hdrs.toHeaders())
             .post(JSONObject().put("targets", org.json.JSONArray().put(filename)).put("biz_type", "image")
-                .toString().toRequestBody("application/json".toMediaType())).build()) ?: return null
+                .toString().toRequestBody("application/json".toMediaType())).build())
+            ?: run { RLog.w("TRAE", "v5 图片上传跳过：get_resource_upload_url 失败 mime=$mime"); return null }
         val data = meta.optJSONObject("data") ?: meta
-        val store = data.optJSONArray("store_infos")?.optJSONObject(0) ?: return null
+        val store = data.optJSONArray("store_infos")?.optJSONObject(0)
+            ?: run { RLog.w("TRAE", "v5 图片上传跳过：响应无 store_infos keys=${data.keys().asSequence().take(8).joinToString(",")}"); return null }
         val storeUri = store.optString("store_uri").ifEmpty { store.optString("storeUri") }
         val auth = store.optString("auth").ifEmpty { store.optString("Authorization") }
-        if (storeUri.isEmpty()) return null
+        if (storeUri.isEmpty()) {
+            RLog.w("TRAE", "v5 图片上传跳过：store_uri 为空 keys=${store.keys().asSequence().take(8).joinToString(",")}")
+            return null
+        }
         val host = data.optJSONArray("upload_hosts")?.optString(0).orEmpty().trimEnd('/')
         val putUrl = if (storeUri.startsWith("http")) storeUri else "$host/$storeUri"
         val crc = java.util.zip.CRC32().apply { update(bytes) }.value
@@ -516,7 +613,14 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
             .header("Content-CRC32", String.format("%08x", crc))
             .header("Content-Type", mime)
             .put(bytes.toRequestBody(mime.toMediaType())).build()
-        Http.client.newCall(putReq).execute().use { r -> if (!r.isSuccessful) return null }
+        Http.client.newCall(putReq).execute().use { r ->
+            if (!r.isSuccessful) {
+                // 用户发的图被丢弃必须留痕：记 HTTP 码 + 响应体前 200 字，便于排查
+                val errText = runCatching { r.body?.string().orEmpty() }.getOrDefault("")
+                RLog.w("TRAE", "v5 图片上传 PUT 失败 HTTP ${r.code} mime=$mime bytes=${bytes.size}: ${errText.take(200)}")
+                return null
+            }
+        }
         val commit = httpJson(Request.Builder().url(TraeV5.BASE_URL + "/api/ide/v1/commit_resource_upload_result")
             .headers(hdrs.toHeaders())
             .post(JSONObject().put("oids", org.json.JSONArray().put(storeUri))
@@ -535,36 +639,60 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         }
     }.getOrNull()
 
-    /** v5 事件流 → SOLO 事件迭代器，逐帧转换、不整段缓存。 */
+    /**
+     * v5 事件流 → SOLO 事件迭代器，逐帧转换、不整段缓存。
+     *
+     * 内部工具自动续接：源流耗尽（或收到 request_completion）时，若本轮只调了
+     * Trae 内部工具（ToolSearch 等）且拿到了 context_id，就吞掉这一轮的 done 帧，
+     * 通过 [continuation] 再发一轮，把新流接在同一个迭代器后面；最多 2 轮。
+     * 续接失败直接抛给读方；混合了客户端工具调用的轮次不续接，照常吐 tool_calls。
+     */
     private fun v5EventsToSolo(
         stream: InputStream,
         toOrig: Map<String, String> = emptyMap(),
+        continuation: ((TraeV5.Translator, Int) -> InputStream)? = null,
     ): Iterator<SseParser.Event> {
-        val upstream = SseParser().parse(stream).iterator()
-        val translator = TraeV5.Translator(toOrig)
+        var current: Iterator<SseParser.Event> = SseParser().parse(stream).iterator()
+        var translator = TraeV5.Translator(toOrig)
+        var hops = 0
         // done/error 帧到来前，把已累积但还没吐的 tool_call 先吐出去
         val backlog = ArrayDeque<SseParser.Event>()
         fun parse(frame: String): SseParser.Event? {
             val parsed = SseParser().parse(frame.byteInputStream(Charsets.UTF_8)).iterator()
             return if (parsed.hasNext()) parsed.next() else null
         }
+        /** 本轮只调了内部工具且有 context_id → 再发一轮，成功返回 true。 */
+        fun continueIfInternal(): Boolean {
+            if (continuation == null || hops >= V5_MAX_CONTINUATIONS) return false
+            val tr = translator
+            if (!tr.hasInternalCalls() || tr.hasClientToolCalls() || tr.contextId == null) return false
+            val next = continuation.invoke(tr, hops) ?: return false
+            hops++
+            current = SseParser().parse(next).iterator()
+            translator = TraeV5.Translator(toOrig)
+            return true
+        }
         return object : Iterator<SseParser.Event> {
             private var pending: SseParser.Event? = null
             private fun advance() {
                 while (pending == null) {
                     if (backlog.isNotEmpty()) { pending = backlog.removeFirst(); return }
-                    if (!upstream.hasNext()) {
+                    if (!current.hasNext()) {
                         // 流结束仍没收到 done：把残余 tool_call 吐出
                         translator.flushPending().forEach { f -> parse(f)?.let { backlog.addLast(it) } }
-                        if (backlog.isNotEmpty()) { pending = backlog.removeFirst() }
+                        if (backlog.isNotEmpty()) { pending = backlog.removeFirst(); return }
+                        if (continueIfInternal()) continue
                         return
                     }
-                    val ev = upstream.next()
+                    val ev = current.next()
                     if (ev.type == "request_completion" || ev.type == "error") {
                         translator.flushPending().forEach { f -> parse(f)?.let { backlog.addLast(it) } }
                     }
                     val frame = translator.transform(ev.type, ev.data) ?: continue
-                    parse(frame)?.let { pending = it }
+                    val parsed = parse(frame) ?: continue
+                    // 本轮只调内部工具：done 不出网关，续接后由新流的 done 收尾
+                    if (parsed.type == "done" && continueIfInternal()) continue
+                    pending = parsed
                 }
             }
             override fun hasNext(): Boolean { advance(); return pending != null }
@@ -578,34 +706,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
     }
 
     /**
-     * 远程会话对话：建会话 → 读事件流 → 转成 SOLO 帧交由既有 OpenAI 转换层。
-     *
-     * 任何一步失败都返回 null，由调用方回退旧路径。
-     */
-
-    /**
-     * 清掉该账号在上游的全部残留会话。
-     *
-     * 实测：账号上曾累积 20 个残留会话（网关重启后内存清空，上游侧的会话还在），
-     * 全部删除后立刻能建新会话。建会话遇 409/429 时调用。
-     */
-
-    /**
-     * 结束上游会话：DELETE /chat_sessions/{sid}。
-     *
-     * close() 是同步的，不能在里面跑网络调用，用独立守护线程，不阻塞调用方
-     * （与 refreshModelsInBackground 同一做法）。失败不影响主流程——
-     * 残留会话会自然超时。
-     */
-
-    /**
-     * 远程事件流 → SOLO 事件迭代器。
-     *
-     * 逐帧转换、不整段缓存；转换结果直接喂给既有的 [SoloSseToOpenAi]，
-     * OpenAI 转换层不用动（两套转换逻辑不分叉）。
-     */
-
-    /**
      * 错误分类：TRAE 业务码优先，其余走通用。
      *
      * 4011 不再归限流：上游对「对话身份格式不对」也回这个码（文案仍写
@@ -614,16 +714,6 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
      */
     private fun classifyTrae(httpCode: Int, text: String): ErrorKind =
         TraeErrorKind.classify(httpCode, text)
-
-    /**
-     * 把 TRAE 的私有 SSE 转成 OpenAI chunk 格式。
-     *
-     * SOLO 事件：
-     * - event:output data:{"response":"增量","reasoning_content":"思考增量"}
-     * - event:token_usage data:{"prompt_tokens":N,"completion_tokens":M}
-     * - event:done data:{"finish_reason":"stop"}
-     * - event:error data:{"code":4008,"message":"..."}
-     */
 
     /**
      * 续期：POST api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken

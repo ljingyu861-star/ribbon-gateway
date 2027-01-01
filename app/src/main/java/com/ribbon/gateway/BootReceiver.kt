@@ -33,7 +33,8 @@ class BootReceiver : BroadcastReceiver() {
         // 各开关独立恢复：只开闹钟不开悬浮时，闹钟也要排上
         val wantFloating = prefs.getBool(app, prefs.KEY_FLOATING, false)
         val wantAlarm = prefs.getBool(app, prefs.KEY_ALARM_TASK, false)
-        val wantWakeRenew = runCatching { prefs.anyChannelWakeRenewOn(app) }.getOrDefault(false)
+        // 渠道级「唤醒续期」只在总闸（KEY_ALARM_TASK）开着时才有意义，不能单独拉起进程
+        val wantWakeRenew = wantAlarm && runCatching { prefs.anyChannelWakeRenewOn(app) }.getOrDefault(false)
         if (!wantFloating && !wantAlarm && !wantWakeRenew &&
             com.ribbon.gateway.data.NetworkPrefs.isUserStopped(app)
         ) {
@@ -52,7 +53,7 @@ class BootReceiver : BroadcastReceiver() {
                     .onFailure { RLog.e("BootReceiver", "恢复悬浮保活失败", it) }
             }
         }
-        if (wantAlarm || wantWakeRenew) {
+        if (wantAlarm) {
             runCatching { ReviveAlarm.restoreIfEnabled(app) }
                 .onFailure { RLog.e("BootReceiver", "恢复闹钟失败", it) }
         }
