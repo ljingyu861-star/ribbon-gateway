@@ -56,7 +56,9 @@ class ProblemAccountTest {
 
     @Test
     fun `风控中算问题账号`() {
-        assertTrue(isProblemAccount(acc(riskFlagged = true), now))
+        // riskClearAt=0 只出现在旧磁盘数据里，Account.fromJson 会在加载时补 now+1h；
+        // 直接构造的对象不带时间 = 不是风控（与「60 分钟后解除」文案一致）
+        assertFalse(isProblemAccount(acc(riskFlagged = true), now))
         assertTrue(isProblemAccount(acc(riskFlagged = true, riskClearAt = now + 60_000L), now))
         // 风控已到清除时间：自动恢复，不算问题账号
         assertFalse(isProblemAccount(acc(riskFlagged = true, riskClearAt = now - 1L), now))
