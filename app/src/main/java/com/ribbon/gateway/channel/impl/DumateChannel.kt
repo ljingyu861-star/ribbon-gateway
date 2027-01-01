@@ -26,6 +26,7 @@ import com.ribbon.gateway.net.executeCancellable
 import com.ribbon.gateway.net.readTextCancellable
 import com.ribbon.gateway.store.Account
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaType
@@ -251,7 +252,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
     }
 
     /** 每账号换票互斥锁：同号并发请求只换一次票。 */
-    private val tokenLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val tokenLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
     /** 取可用的 Bearer：缓存未过期用缓存；换新票后原子写回账号池。 */
     private suspend fun ensureToken(account: Account, force: Boolean): DumateToken {
@@ -259,14 +260,15 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
         fun fresh(a: Account): Boolean =
             a.accessToken.isNotEmpty() && a.expiresAtMs - skew > TimeSource.millis()
         if (!force && fresh(account)) return DumateToken.Ok(account.accessToken, account.expiresAtMs)
-        val lock = tokenLocks.computeIfAbsent(account.uid) { Any() }
-        return synchronized(lock) {
+        // fetchToken 是 suspend，不能用 JVM synchronized（里面不能挂起）；换 Mutex。
+        val lock = tokenLocks.computeIfAbsent(account.uid) { kotlinx.coroutines.sync.Mutex() }
+        return lock.withLock {
             // 双重检查：等锁期间并发请求可能已换好票
             val pool = com.ribbon.gateway.ui.adapter.UiBridge.pool
             val latest = pool.get(id, account.uid) ?: account
-            if (!force && fresh(latest)) return@synchronized DumateToken.Ok(latest.accessToken, latest.expiresAtMs)
+            if (!force && fresh(latest)) return@withLock DumateToken.Ok(latest.accessToken, latest.expiresAtMs)
             val got = fetchToken(latest)
-            if (got !is DumateToken.Ok) return@synchronized got
+            if (got !is DumateToken.Ok) return@withLock got
             // 原子读-改-写：只更新 token 与有效期，同值不落盘
             val (token, expiresAt) = got
             pool.update(id, account.uid) { acc ->

@@ -282,9 +282,11 @@ class Forwarder {
                 val events = parser.parse(result.stream) {
                     lastActivity.set(TimeSource.millis())
                 }.iterator()
-                // 流式分支与非流式同口径：总时限到点时协程被取消，但阻塞中的
-                // stream.read() 不会中断；Job 结束回调里关上游流，解除阻塞读，
-                // 否则上游连接一直挂着，泄漏到连接池耗干。
+                // 流式分支不受单请求总时限约束（GatewayServer 对 streaming 直接 runBlocking），
+                // 长回答不会被总时限掐断。这里绑 Job 完成回调关上游流，覆盖的是：
+                // 客户端断开 / 空闲看门狗触发 / forward 异常退出——这些路径上协程被取消，
+                // 但阻塞中的 stream.read() 不响应取消，不关流上游连接会一直挂着。
+                // 回调只在 forward 返回后触发（读循环就在这个 Job 里），不会中断正在进行的读取。
                 val streamCloseOnCancel = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
                     ?.invokeOnCompletion { runCatching { result.stream.close() } }
                 // 不再预等首帧：上游起沙箱、深度思考等场景下首帧可能要十几秒，

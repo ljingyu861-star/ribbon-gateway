@@ -535,7 +535,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             // 新 token 解不出 exp（非 JWT / 缺字段）时不能沿用旧过期时间（可能已过，会让续期判定失真），
             // 改按能力声明的寿命从现在起算。
             expiresAtMs = jwtExp(newAccess).takeIf { it > 0 }
-                ?: (TimeSource.millis() + capabilities.refresh.lifespanMs),
+                ?: (TimeSource.millis() + (capabilities.refresh?.lifespanMs ?: 0L)),
             // 实测 access 与 refresh 两个 token 的 exp 相同，续期后一并更新；
             // 只更新 access 会让 refresh_expires_at 一直是旧值（数据失真，不影响续期判定）。
             refreshExpiresAtMs = account.refreshToken
