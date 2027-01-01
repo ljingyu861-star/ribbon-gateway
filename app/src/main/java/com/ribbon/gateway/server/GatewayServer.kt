@@ -702,6 +702,7 @@ class GatewayServer(
                                 detail = "渠道「${account.provider}」不支持对话",
                                 localConfigIssue = true,
                                 attempts = attempts, streaming = streaming,
+                                requestBody = body.redactForDisplay().take(8192),
                             )
                         )
                         runtime.addLog("渠道不支持对话 " + account.provider + "/" + model)
@@ -740,6 +741,7 @@ class GatewayServer(
                                         .format(java.util.Date(coolUntil)),
                                 localIncomplete = true,
                                 attempts = attempts, streaming = streaming,
+                                requestBody = body.redactForDisplay().take(8192),
                             )
                         )
                         runtime.addLog("模型冷却跳过 " + account.provider + "/" + model)
@@ -812,6 +814,7 @@ class GatewayServer(
                                         detail = "排队超时，请稍后重试",
                                         localIncomplete = true,
                                         attempts = attempts, streaming = streaming,
+                                requestBody = body.redactForDisplay().take(8192),
                                     )
                                 )
                                 runtime.addLog("排队超时 " + model + " uid=" + account.uid.take(8))
@@ -1073,6 +1076,7 @@ class GatewayServer(
                             detail = "候选账号全部被熔断或不可用，未发出请求",
                             breakerSkipped = true,
                             streaming = streaming,
+                            requestBody = body.redactForDisplay().take(8192),
                         )
                     )
                     runtime.addLog("熔断跳过 " + modelRaw)
