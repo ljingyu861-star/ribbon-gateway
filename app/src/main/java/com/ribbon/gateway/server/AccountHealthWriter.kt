@@ -60,16 +60,16 @@ class AccountHealthWriter(
     }
 
     /**
-     * 这类失败**不算账号故障**，不推熔断。
+     * 这类失败不在这里推熔断（AuthInvalid 另走续期判断，也不在该处推）。
      *
      * - ParamError / ModelGone / Unknown / Queued：请求侧问题、网络抖动或上游排队
-     * - RateLimited / ModelRateLimited：writeBackHealth 已写冷却，推熔断是重复惩罚
-     * - ClientFingerprint：客户端指纹被拒，是请求侧问题
-     * - PolicyBlocked：内容拦截由 PolicyDecision 决定只短冷却；账号级风控也已单独标了
+     * - RateLimited / ModelRateLimited / Quota：writeBackHealth 已写冷却，推熔断是重复惩罚
+     * - ClientFingerprint：客户端指纹被拒（按账号派生指纹的渠道换号可能有效，但不属熔断惩罚）
+     * - PolicyBlocked：由 writeBackHealth/PolicyDecision 决定短冷却或风控，不重复推熔断
      */
     fun notAnAccountFailure(kind: ErrorKind): Boolean = when (kind) {
         ErrorKind.ParamError, ErrorKind.ModelGone, ErrorKind.Unknown, ErrorKind.Queued,
-        ErrorKind.RateLimited, ErrorKind.ModelRateLimited,
+        ErrorKind.RateLimited, ErrorKind.ModelRateLimited, ErrorKind.Quota,
         ErrorKind.ClientFingerprint, ErrorKind.PolicyBlocked -> true
         else -> false
     }

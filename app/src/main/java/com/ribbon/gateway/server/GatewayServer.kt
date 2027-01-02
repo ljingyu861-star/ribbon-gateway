@@ -947,25 +947,25 @@ class GatewayServer(
                             // 成功号写回粘性：并发闸门换号后以实际发请求的号为准
                             router.writeSticky(pickSession, account.provider + "/" + account.uid)
                         } else if (!outcome.aborted && kind != null &&
-                            !health.notAnAccountFailure(kind)
+                            kind != ErrorKind.AuthInvalid && !health.notAnAccountFailure(kind)
                         ) {
-                            // Unknown/Queued 是网络抖动或上游排队；RateLimited /
-                            // ModelRateLimited / ClientFingerprint / 内容拦截的 PolicyBlocked
-                            // 都已由 writeBackHealth 写冷却或风控，再推熔断是重复惩罚
-                            // （连续 3 次 429 就把好号 OPEN 6 分钟）。这些都不是「账号坏了」。
+                            // 这里只推「真正算账号故障」的失败：
+                            // - RateLimited/ModelRateLimited/Quota 都已由 writeBackHealth 写了冷却，
+                            //   再推熔断是重复惩罚（好号会叠出 OPEN）；
+                            // - AuthInvalid 交给下面先当场续期（票据过期不是账号坏了），这里若先推一次，
+                            //   续期成功了失败计数也已经记上了（原实现的 bug）。
                             router.reportResult(account, false)
                             probeSettled = true
                         }
                         if (!outcome.ok && !outcome.aborted && kind != null) {
-                            // 401 先当场续期：成功说明只是票据过期，不是账号故障——
-                            // writeBackHealth 内部会调 renewAfterAuthInvalid 并在成功时早退，
-                            // 这里据它的返回值决定要不要推熔断（否则每次票据过期都记一次失败，
-                            // 连续 3 次就把好号 OPEN 6 分钟）。
+                            // 401 先当场续期：续期成功说明只是票据过期，不标失效也不推熔断；
+                            // 续期失败 writeBackHealth 会标 authInvalid 把号移出选号池，同样不需要再推熔断。
+                            // 注意：这两个分支都没有调 reportResult，因此绝不能写 probeSettled = true——
+                            // 留着 false 让外层 finally 的 settleProbe() 调 releaseProbe() 释放半开试探槽
+                            // （否则半开态下槽会永久卡在 1）。本地失败/其它不算账号故障的分支同理走 finally。
                             val renewed = kind == ErrorKind.AuthInvalid &&
                                 health.renewAfterAuthInvalid(account)
-                            if (renewed) {
-                                probeSettled = true
-                            } else {
+                            if (!renewed) {
                                 health.writeBackHealth(account, kind, outcome.reason, model,
                                     outcome.retryAfterSec, alreadyTriedRenew = true,
                                     rawText = outcome.raw)

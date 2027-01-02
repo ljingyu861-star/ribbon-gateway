@@ -262,8 +262,9 @@ internal data class StatusView(val text: String, val tone: ChTone)
 internal fun isCredentialDead(acc: Account, now: Long): Boolean =
     com.ribbon.gateway.store.isCredentialDead(acc, now)
 
-internal fun isCredentialExpired(acc: Account, now: Long): Boolean =
-    com.ribbon.gateway.store.isCredentialExpired(acc, now)
+internal fun isCredentialExpired(
+    acc: Account, now: Long, supportsRefresh: Boolean = true,
+): Boolean = com.ribbon.gateway.store.isCredentialExpired(acc, now, supportsRefresh)
 
 internal fun isCredentialStale(acc: Account, now: Long, supportsRefresh: Boolean): Boolean =
     com.ribbon.gateway.store.isCredentialStale(acc, now, supportsRefresh)
