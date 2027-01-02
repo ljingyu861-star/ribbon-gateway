@@ -158,9 +158,15 @@ object RLog {
             android.util.Log.w("RLog", "日志写盘队列已满，丢弃一条")
             return
         }
-        diskWriter.execute {
-            val next = diskQueue.poll() ?: return@execute
-            appendLocked(format(next.timeMs, next.level, next.tag, next.message) + "\n")
+        // 写盘是尽力而为：执行器被关闭/OOM 建不出线程也不能把异常甩给调用方
+        // （RLog 常被写在 catch/finally 里，日志自身抛异常会盖掉真正的错误）。
+        runCatching {
+            diskWriter.execute {
+                val next = diskQueue.poll() ?: return@execute
+                appendLocked(format(next.timeMs, next.level, next.tag, next.message) + "\n")
+            }
+        }.onFailure {
+            android.util.Log.w("RLog", "日志写盘提交失败: ${it.message}")
         }
     }
 
