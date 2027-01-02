@@ -26,7 +26,7 @@ class GatewayServer(
     private val forwarder: Forwarder,
     private val runtime: GatewayRuntime = GatewayRuntime(),
     /** 监听端口供应器，每次 start 读最新值（设置页改端口后重启即生效）。 */
-    private val port: () -> Int = { 8790 },
+    private val port: () -> Int = { com.ribbon.gateway.data.NetworkPrefs.DEFAULT_PORT },
     /** 绑定地址供应器，每次 start 读最新值。 */
     private val bindAddress: () -> String = { "127.0.0.1" },
     /**

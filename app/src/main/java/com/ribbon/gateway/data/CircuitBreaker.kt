@@ -47,7 +47,9 @@ class CircuitBreaker(
 
     private fun halfOpenTarget(): Int = if (halfOpenSuccessesOverride >= 0)
         halfOpenSuccessesOverride
-    else runCatching { StrategyPrefs.breakerHalfOpenSuccess }.getOrNull()?.coerceAtLeast(1) ?: 1
+    // 兜底值与 StrategyPrefs.breakerHalfOpenSuccess 的默认（2）保持一致：
+    // 偏好未 attach 时才走到这里，数值不一致会让「设置页显示的值」和实际行为对不上
+    else runCatching { StrategyPrefs.breakerHalfOpenSuccess }.getOrNull()?.coerceAtLeast(1) ?: 2
 
     private val lock = Any()
     private val state = AtomicReference(BreakerState.CLOSED)

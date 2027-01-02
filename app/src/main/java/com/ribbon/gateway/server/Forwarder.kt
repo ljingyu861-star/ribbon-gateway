@@ -28,6 +28,9 @@ class Forwarder {
      */
     private val maxStreamDurationMs = 60L * 60L * 1000L
 
+    /** 偏好未 attach 时的流式静默超时兜底（毫秒），与 StrategyPrefs 的默认值 120 秒一致。 */
+    private val defaultStreamIdleMs = 120_000L
+
     /** 上游响应超过聚合上限。 */
     private class ResponseTooLarge : java.io.IOException("上游响应超过大小上限")
 
@@ -191,7 +194,7 @@ class Forwarder {
         // 后者会把上游起沙箱、深度思考这类正常慢响应误判成故障。
         val idleMs = runCatching {
             com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs
-        }.getOrNull() ?: 120_000L
+        }.getOrNull() ?: defaultStreamIdleMs
         val result = channel.chat(account, body)
         // 登记上游流：落败的那一路要靠它被真正取消（关流解除阻塞读）。
         // 登记必须在任何读取之前——对冲仲裁可能在响应头刚到时就已判出胜负。
@@ -625,7 +628,7 @@ class Forwarder {
         // 会让这次聚合永久阻塞，worker 也跟着被占住。
         val idleMs = runCatching {
             com.ribbon.gateway.data.StrategyPrefs.streamIdleTimeoutMs
-        }.getOrNull() ?: 120_000L
+        }.getOrNull() ?: defaultStreamIdleMs
         val lastActivity = java.util.concurrent.atomic.AtomicLong(TimeSource.millis())
         val idleWatchdog = timeoutScheduler.scheduleWithFixedDelay(
             {

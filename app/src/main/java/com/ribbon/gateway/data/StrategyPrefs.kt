@@ -43,7 +43,15 @@ object StrategyPrefs {
 
     // ── 读（无参属性） ──────────────────────────────────────────────
 
-    val strategyId: String get() = sp(null)?.getString(K_STRATEGY, "failover") ?: "failover"
+    /**
+     * 全局选号策略 id。
+     *
+     * 默认值必须是 `AccountStore.STRATEGY_STICKY_UNTIL_UNAVAILABLE`（稳定优先）本身：
+     * 旧默认 "failover" 不是可选策略，会被 normalizeStrategyId 兜底成稳定优先，
+     * 行为虽然一致，但存了一个界面上永远选不到的值。
+     */
+    val strategyId: String
+        get() = sp(null)?.getString(K_STRATEGY, "sticky_until_unavailable") ?: "sticky_until_unavailable"
     val stickyEnabled: Boolean get() = sp(null)?.getBoolean(K_STICKY, true) ?: true
     val modelCooldownMs: Long get() = (sp(null)?.getLong(K_MODEL_COOLDOWN_S, 600L) ?: 600L) * 1000
     val modelCooldownCapMs: Long get() = (sp(null)?.getLong(K_MODEL_COOLDOWN_CAP_S, 7200L) ?: 7200L) * 1000
