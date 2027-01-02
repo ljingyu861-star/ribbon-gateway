@@ -477,5 +477,3 @@ internal fun formatUptime(startedAtMs: Long, nowMs: Long): String {
     else String.format(Locale.US, "%02d:%02d", m, s)
 }
 
-internal fun maskApiKey(k: String): String =
-    if (k.length <= 14) k else k.take(9) + "…" + k.takeLast(4)

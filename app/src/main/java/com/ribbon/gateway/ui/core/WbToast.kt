@@ -77,21 +77,6 @@ object WbToastBridge {
 }
 
 @Composable
-fun rememberWbToast(): (String) -> Unit {
-    val sink = LocalWbToast.current
-    val context = LocalContext.current
-    return remember(sink, context) {
-        if (sink != null) {
-            { msg: String -> WbToastBridge.tryShow(msg) }
-        } else {
-            { msg: String ->
-                WbToastBridge.showSystemToast(context, msg, android.widget.Toast.LENGTH_SHORT)
-            }
-        }
-    }
-}
-
-@Composable
 fun WbToastHost(content: @Composable () -> Unit) {
     val sink = remember { ToastSink() }
     androidx.compose.runtime.DisposableEffect(sink) {

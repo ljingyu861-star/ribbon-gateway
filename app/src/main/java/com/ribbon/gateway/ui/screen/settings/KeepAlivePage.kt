@@ -52,18 +52,6 @@ import com.ribbon.gateway.ui.core.components.WbRow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
-@Stable
-class KeepAlivePage(
-    private val onBack: () -> Unit = {},
-) : WbPage {
-
-    override val title: String get() = "后台保活"
-
-    @Composable
-    override fun Content() {
-        KeepAliveScreen(onBack = onBack)
-    }
-}
 
 @Composable
 internal fun KeepAliveScreen(onBack: () -> Unit) {

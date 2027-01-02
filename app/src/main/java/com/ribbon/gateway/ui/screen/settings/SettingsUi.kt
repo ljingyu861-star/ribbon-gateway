@@ -213,40 +213,6 @@ internal fun StButton(
     )
 }
 
-@Composable
-internal fun StMetricRow(vararg pairs: Pair<String, String>) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(top = StSpace.sm),
-        horizontalArrangement = Arrangement.spacedBy(StSpace.md),
-    ) {
-        for ((label, value) in pairs) {
-            Column(
-                Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(StSpace.cardRadius))
-                    .background(WbTheme.colors.surface)
-                    .border(
-                        StSpace.hairline,
-                        WbTheme.colors.divider,
-                        RoundedCornerShape(StSpace.cardRadius),
-                    )
-                    .padding(StSpace.cardInner),
-            ) {
-                Text(text = label, style = WbTheme.type.caption, color = WbTheme.colors.textTertiary)
-                Spacer(Modifier.height(StSpace.xxs))
-                Text(
-                    text = value,
-                    style = WbTheme.type.stat,
-                    color = WbTheme.colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-    }
-}
-
 internal fun Context.stActivity(): Activity? {
     var c: Context? = this
     while (c is ContextWrapper) {
@@ -262,5 +228,3 @@ internal fun stToast(context: Context, message: String) {
         context, message, Toast.LENGTH_SHORT)
 }
 
-@Composable
-internal fun rememberActivity(): Activity? = LocalContext.current.stActivity()

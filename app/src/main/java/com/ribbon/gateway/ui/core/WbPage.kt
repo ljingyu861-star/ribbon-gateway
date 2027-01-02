@@ -72,26 +72,3 @@ private inline fun safeInvoke(block: () -> Unit) {
         com.ribbon.gateway.core.RLog.e("WbPage", "页面显示/隐藏回调失败", t)
     }
 }
-
-@Stable
-class WbPlaceholderPage(
-    override val title: String,
-) : WbPage {
-    @Composable
-    override fun Content() {
-        val colors = WbTheme.colors
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(WbTheme.dimens.pageMargin),
-            verticalArrangement = Arrangement.spacedBy(WbTheme.dimens.md),
-        ) {
-            Text(title, style = WbTheme.type.title, color = colors.textPrimary)
-            Text(
-                "骨架占位页，用于验证主题、导航与组件",
-                style = WbTheme.type.caption,
-                color = colors.textTertiary,
-            )
-        }
-    }
-}

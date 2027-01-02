@@ -103,34 +103,4 @@ object BrowserLogin {
     }
 }
 
-/**
- * 设备码登录流程：生成 PKCE 对 → 打开授权页 → 轮询 token。
- */
-object DeviceCodeFlow {
-
-    /** PKCE 对。 */
-    data class Pkce(val verifier: String, val challenge: String)
-
-    /** 生成 PKCE S256 对：verifier = base64url(随机 48 字节)，challenge = SHA-256(verifier)。 */
-    fun createPkce(length: Int = 64): Pkce {
-        val pair = com.ribbon.gateway.channel.auth.Pkce.generate()
-        return Pkce(pair.verifier, pair.challenge)
-    }
-
-    /** 设备码会话。 */
-    data class Session(
-        val pkce: Pkce,
-        val nonce: String,
-        val machineId: String,
-    ) {
-        companion object {
-            fun create(): Session = Session(
-                pkce = createPkce(),
-                nonce = java.util.UUID.randomUUID().toString(),
-                machineId = java.util.UUID.randomUUID().toString(),
-            )
-        }
-    }
-}
-
 /** 短信登录协议见 [SmsProtocol]，设备码协议见 [DeviceCodeProtocol]。 */
