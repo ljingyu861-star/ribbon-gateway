@@ -99,6 +99,10 @@ class ModelsPage : WbPage {
         val appContext = context.applicationContext
 
         suspend fun load(force: Boolean) {
+            // 每次进入先把 loading 复位：上一个 tab 的加载被取消时（CancellationException 重抛，
+            // 跳过结尾的 loading=false），切到有缓存的 tab 会走下面的提前 return——
+            // 不清就会一直停在加载骨架屏，「同步」按钮也被 `if (!loading)` 挡住永远点不动。
+            loading = false
             val pid = selectedId
             if (pid.isEmpty()) {
                 items = emptyList()
