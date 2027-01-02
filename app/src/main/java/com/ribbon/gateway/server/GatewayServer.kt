@@ -314,11 +314,16 @@ class GatewayServer(
                 val path = rawPath.split("?")[0]
                 val query = rawPath.substringAfter("?", "")
 
-                // 读请求头
+                // 读请求头（限条数，防止无限发 header 行拖住 worker）
                 val headers = mutableMapOf<String, String>()
+                var headerLines = 0
                 while (true) {
                     val line = readLine(input) ?: break
                     if (line.isEmpty()) break
+                    if (++headerLines > MAX_HEADER_COUNT) {
+                        writeJson(output, 400, errorJson("too_many_headers", "请求头数量超过上限"))
+                        return
+                    }
                     val idx = line.indexOf(':')
                     if (idx <= 0) continue
                     val name = line.substring(0, idx).trim().lowercase()
@@ -1373,6 +1378,7 @@ class GatewayServer(
     }
 
     private val MAX_LINE_BYTES = 16 * 1024
+    private val MAX_HEADER_COUNT = 200
 
     private fun readLine(input: BufferedInputStream): String? {
         val sb = StringBuilder()

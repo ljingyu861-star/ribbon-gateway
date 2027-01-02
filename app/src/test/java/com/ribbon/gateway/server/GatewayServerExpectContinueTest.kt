@@ -63,4 +63,39 @@ class GatewayServerExpectContinueTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `请求头数量超上限直接回 400`() {
+        val dir = Files.createTempDirectory("gateway-headers-test").toFile()
+        val freePort = ServerSocket(0).use { it.localPort }
+        val pool = AccountPool(File(dir, "accounts.json"))
+        val runtime = GatewayRuntime()
+        val server = GatewayServer(
+            pool, Router(pool), Forwarder(), runtime,
+            port = { freePort }, bindAddress = { "127.0.0.1" },
+        )
+        try {
+            server.start()
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (!runtime.isRunning && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+            }
+            assertTrue("网关应已启动监听: ${runtime.lastError}", runtime.isRunning)
+
+            Socket("127.0.0.1", freePort).use { sock ->
+                sock.soTimeout = 4_000
+                val sb = StringBuilder("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                for (i in 0 until 205) sb.append("X-H-").append(i).append(": 1\r\n")
+                sb.append("\r\n")
+                sock.getOutputStream().write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
+                sock.getOutputStream().flush()
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII))
+                val status = reader.readLine()
+                assertEquals("HTTP/1.1 400 Bad Request", status)
+            }
+        } finally {
+            server.stop()
+            dir.deleteRecursively()
+        }
+    }
 }
