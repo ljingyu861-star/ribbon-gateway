@@ -545,7 +545,7 @@ private fun TrendCard(
     // 任一桶事件序列达到 4096 上限即按比例采样，副标题如实标注
     val sampled = buckets.any { it.sampled }
     val unitLabel = if (hours != null) "每小时" else "每天"
-    val suffix = if (sampled) "（采样）" else ""
+    val suffix = if (sampled) "(采样)" else ""
     WbCard(
         modifier = Modifier.padding(horizontal = tokens.pageMargin),
         contentPadding = tokens.cardPadding,

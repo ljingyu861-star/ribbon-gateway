@@ -43,6 +43,8 @@ object RLog {
     private val memory = ConcurrentLinkedDeque<Entry>()
     /** 内存条数计数：ConcurrentLinkedDeque.size 是 O(n)，环形裁剪走这条 O(1) 计数。 */
     private val memorySize = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 内存队列与计数的同一把锁：条目增删与计数必须原子，否则并发下计数会漂移。 */
+    private val memoryLock = Any()
     private val writerLock = Any()
     private var file: File? = null
     private var out: java.io.BufferedWriter? = null
@@ -119,8 +121,10 @@ object RLog {
 
     /** 清空内存里的记录。文件不动 —— 用户点「清空」是清界面，不是删排障证据。 */
     fun clearMemory() {
-        memory.clear()
-        memorySize.set(0)
+        synchronized(memoryLock) {
+            memory.clear()
+            memorySize.set(0)
+        }
         revisionCounter.incrementAndGet()
     }
 
@@ -128,10 +132,12 @@ object RLog {
         val now = TimeSource.millis()
         // 三个出口都从这一个点产生，不会出现「内存有、文件没有」。
         val entry = Entry(now, level, tag, msg)
-        memory.addFirst(entry)
-        // 条数用原子计数维护：size 每次 O(n) 遍历整条队列，日志高频时这里最贵
-        if (memorySize.incrementAndGet() > MAX_MEMORY) {
-            if (memory.pollLast() != null) memorySize.decrementAndGet()
+        synchronized(memoryLock) {
+            memory.addFirst(entry)
+            // 条数用计数器维护：size 每次 O(n) 遍历整条队列，日志高频时这里最贵
+            if (memorySize.incrementAndGet() > MAX_MEMORY) {
+                if (memory.pollLast() != null) memorySize.decrementAndGet()
+            }
         }
         revisionCounter.incrementAndGet()
 

@@ -256,7 +256,10 @@ class GatewayRuntime {
         } else {
             val label = reason.replace(Regex("https?://\\S+"), "URL")
                 .let { if (it.length > 80) it.take(80) else it }.ifEmpty { "未知" }
-            reqFailReasons.computeIfAbsent(label) { java.util.concurrent.atomic.AtomicLong(0) }.incrementAndGet()
+            // 失败文案里可能带动态数字/URL，key 数不设上限会随运行时间无限涨；
+            // 超过上限后新出现的归入「其他」，保留原有计数。
+            val bucket = if (reqFailReasons.containsKey(label) || reqFailReasons.size < 256) label else "其他"
+            reqFailReasons.computeIfAbsent(bucket) { java.util.concurrent.atomic.AtomicLong(0) }.incrementAndGet()
         }
     }
 

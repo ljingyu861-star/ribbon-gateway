@@ -41,9 +41,11 @@ class Router(
     @Volatile
     private var modelIndexRevision = -1L
 
-    /** 裸名候选查询，按池版本惰性重建索引，避免每次全量扫描。 */
+    /** 裸名候选查询，按池的模型索引版本惰性重建，避免每次全量扫描。 */
     private fun candidatesForModel(model: String): List<Account> {
-        val rev = pool.revision
+        // 用 modelRevision 而不是 revision：健康/额度/冷却写回不改变候选集合，
+        // 不应触发全量索引重建（账号多、并发高时这里是热点）。
+        val rev = pool.modelRevision
         var index = modelIndex
         if (modelIndexRevision != rev) {
             synchronized(this) {
@@ -153,9 +155,14 @@ class Router(
             // 而其余 1000 多个正常号根本没被考虑。
             // 与 provider/model 路径同口径：按渠道取可用账号，
             // 模型名写法交给 modelFor / cachedModel 兜底。
-            val accounts = pool.usable().filter { acc ->
-                group.members.any { member -> member.provider == acc.provider }
-            }
+            // 只取组成员涉及的渠道，避免每次请求对全池账号做全量过滤
+            val nowMsForUsable = com.ribbon.gateway.core.TimeSource.millis()
+            val accounts = group.members.asSequence()
+                .map { it.provider }
+                .distinct()
+                .flatMap { pool.byProvider(it).asSequence() }
+                .filter { it.isUsable(nowMsForUsable) }
+                .toList()
             // 组内一个号都没有时不退回 provider 解析，报「组内无可用号」。
             // model 兜底取第一个成员；实际发送时按选中账号用 [modelFor] 取对应成员的 model。
             val fallbackMember = group.members.firstOrNull()
@@ -366,9 +373,10 @@ class Router(
             com.ribbon.gateway.store.RoutingGroup.Strategy.ROUND_ROBIN -> {
                 // 无组共用一个全局计数器，候选集变化不分裂计数
                 val key = groupKey.ifEmpty { "global" }
-                val n = roundRobinCounters
-                    .getOrPut(key) { java.util.concurrent.atomic.AtomicLong(0) }
-                    .getAndIncrement()
+                val counter = roundRobinCounters.computeIfAbsent(key) {
+                    java.util.concurrent.atomic.AtomicLong(0)
+                }
+                val n = counter.getAndIncrement()
                 // 从第 n 个开始，环形遍历
                 val start = ((n % list.size).toInt() + list.size) % list.size
                 list.drop(start) + list.take(start)

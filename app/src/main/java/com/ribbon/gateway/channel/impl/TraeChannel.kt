@@ -169,9 +169,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 .post(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) return@withContext emptyList()
             val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext emptyList()
             val groups = root.optJSONArray("function_configs")
@@ -465,8 +464,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     kind = kind,
                     // 4011 access_rejected 是上游拒请求内容（同账号不带某段 system 就通），
                     // 「未知错误」会让用户以为是网络问题；直接给上游原话
-                    message = if (text.contains("4011")) "上游拒绝了本次请求内容（4011 access_rejected）"
-                        else kind.toDisplayText() + "（HTTP ${resp.code}）",
+                    message = if (text.contains("4011")) "上游拒绝了本次请求内容(4011 access_rejected)"
+                        else kind.toDisplayText() + "(HTTP ${resp.code})",
                     raw = text,
                 )
             }
@@ -821,16 +820,15 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
         } catch (e: java.io.IOException) {
             throw com.ribbon.gateway.channel.RefreshFailure.Network(e.message ?: "网络错误")
         }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
 
         // 实测：无效 refresh_token 回 401（业务码 20101 refresh token is invalid），
         // 所以 401 判作废是对的；裸 403 是接入层限流/拦截，判作废会把好账号标死。
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录(上游返回 $code)")
             }
             RLog.w("TRAE", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
             throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
@@ -921,9 +919,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 .post(body.toRequestBody("application/json".toMediaType()))
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 RLog.w("TRAE", "额度查询 HTTP $code ${text.take(120)}")
                 return@withContext if (code == 401) {
@@ -1019,9 +1016,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
             val statusResp = Http.client.newCall(statusReq).execute()
-            val statusText = statusResp.body?.string().orEmpty()
             val statusCode = statusResp.code
-            statusResp.close()
+            val statusText = statusResp.use { it.body?.string().orEmpty() }
             if (statusCode !in 200..299) {
                 return@withContext CheckinResult.Failed("查状态失败 HTTP " + statusCode)
             }
@@ -1051,9 +1047,8 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
             val claimResp = Http.client.newCall(claimReq).execute()
-            val claimText = claimResp.body?.string().orEmpty()
             val claimCode = claimResp.code
-            claimResp.close()
+            val claimText = claimResp.use { it.body?.string().orEmpty() }
             if (claimCode !in 200..299) {
                 return@withContext CheckinResult.Failed(
                     "领取失败 HTTP " + claimCode + ": " + claimText.take(150)
@@ -1100,8 +1095,7 @@ object TraeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabil
                     .post("{}".toRequestBody("application/json".toMediaType()))
                     .build()
                 val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
-                resp.close()
+                val text = resp.use { it.body?.string().orEmpty() }
                 if (resp.code !in 200..299) return@withContext null
                 val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
                 if (o.optInt("code", -1) != 0) return@withContext null

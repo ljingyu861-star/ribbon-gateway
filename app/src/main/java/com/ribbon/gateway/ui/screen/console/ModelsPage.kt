@@ -676,5 +676,5 @@ private fun probeNoteOf(result: com.ribbon.gateway.channel.ChatResult.Failed): S
         com.ribbon.gateway.channel.ErrorKind.Unknown -> "上游返回了无法识别的错误"
     }
     // 附状态码，不带原始响应体
-    return if (result.code > 0) "$base（HTTP ${result.code}）" else base
+    return if (result.code > 0) "$base(HTTP ${result.code})" else base
 }

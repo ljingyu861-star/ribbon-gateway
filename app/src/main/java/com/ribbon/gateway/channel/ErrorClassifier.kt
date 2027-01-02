@@ -37,16 +37,24 @@ object ErrorClassifier {
         if (byHttp != null) return byHttp
 
         // ④ 通用英文关键词（不依赖具体文案）
+        // 关键词宁窄勿宽：把限流误判成「额度用尽」会写入长冷却，把普通 403 文案
+        // 误判成风控会污染问题账号页。宁可落到 Unknown 交给上层重试/换号。
         val text = body.lowercase()
         return when {
-            "rate limit" in text || "too many requests" in text -> ErrorKind.RateLimited
+            "rate limit" in text || "too many requests" in text || "throttl" in text ->
+                ErrorKind.RateLimited
             // 并发/限速类 exceeded 是限流，不是额度用尽
             "concurrency" in text && ("exceeded" in text || "limit" in text) ->
                 ErrorKind.ModelRateLimited
-            "throttl" in text || ("rate" in text && "exceeded" in text) -> ErrorKind.RateLimited
-            "quota" in text || "insufficient" in text || "exceeded" in text -> ErrorKind.Quota
-            "unauthorized" in text || "invalid token" in text -> ErrorKind.AuthInvalid
-            "forbidden" in text || "blocked" in text -> ErrorKind.PolicyBlocked
+            "rate" in text && "exceeded" in text -> ErrorKind.RateLimited
+            "quota" in text || "insufficient balance" in text ||
+                "insufficient credit" in text || "insufficient funds" in text ->
+                ErrorKind.Quota
+            "unauthorized" in text || "invalid token" in text || "invalid api key" in text ->
+                ErrorKind.AuthInvalid
+            "forbidden" in text || "access denied" in text ||
+                "content policy" in text || "policy violation" in text ->
+                ErrorKind.PolicyBlocked
             "model not found" in text || "model does not exist" in text -> ErrorKind.ModelGone
             else -> ErrorKind.Unknown
         }

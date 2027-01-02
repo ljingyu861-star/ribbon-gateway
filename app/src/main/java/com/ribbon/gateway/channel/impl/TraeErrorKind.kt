@@ -56,8 +56,8 @@ internal object TraeErrorKind {
         val raw = upstreamMessage.trim()
         val tail = if (raw.isEmpty() || raw.equals("trae error", ignoreCase = true)) "" else " $raw"
         return when (biz) {
-            1005 -> "该模型在 TRAE 上游暂不可用（code=1005）$tail".trim()
-            4023 -> "该模型在 TRAE 上游不存在（code=4023）$tail".trim()
+            1005 -> "该模型在 TRAE 上游暂不可用(code=1005)$tail".trim()
+            4023 -> "该模型在 TRAE 上游不存在(code=4023)$tail".trim()
             // biz<=0 = 没解析到业务码：直接给上游文案，不拼 code=-1 的噪音
             else -> if (biz <= 0) raw.ifEmpty { "trae error" }
                 else "TRAE code=$biz${if (tail.isEmpty()) " trae error" else tail}"

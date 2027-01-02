@@ -229,7 +229,7 @@ fun SmsLoginPanel(
         com.ribbon.gateway.ui.screen.settings.StTextField(
             value = phone,
             onValueChange = { phone = it },
-            hint = "手机号（11 位）",
+            hint = "手机号(11 位)",
             numeric = true,
             autoFocus = true,
         )

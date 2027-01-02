@@ -65,6 +65,7 @@ class AccountStore(
         com.ribbon.gateway.channel.ChannelErrors.clearAccount(provider, uid)
         com.ribbon.gateway.data.Breakers.default.clear(provider, uid)
         scheduler?.stop("$provider/$uid")
+        wakeRenewAttemptAt.remove("$provider/$uid")
         // GatewayRuntime 在网关未 attach 前不可访问；命中统计只是展示，拿不到就跳过
         runCatching {
             com.ribbon.gateway.GatewayService.runtime.accountHits.remove("$provider/$uid")
@@ -127,21 +128,27 @@ class AccountStore(
 
     /** 刷新单个账号额度：内部起线程，结果经 [onDone] 回调（null = 失败）。silent = 失败不进渠道错误列表。 */
     fun refreshCredits(acc: Account, silent: Boolean = false, onDone: (Credits?) -> Unit) {
-        Thread {
-            val info = refreshCreditsBlocking(acc, silent)
+        // 固定小线程池而不是每次 new Thread：批量/导入场景误触发并发刷新时不会瞬时起几百个线程
+        refreshExecutor.execute {
+            val info = runCatching { refreshCreditsBlocking(acc, silent) }.getOrNull()
             mainHandler.post { onDone(info) }
-        }.start()
+        }
     }
 
-    /** 每账号额度查询锁：同号查询串行，后完成的旧响应不会盖住更新快照。 */
+    /**
+     * 每账号额度查询锁：同号查询串行，后完成的旧响应不会盖住更新快照。
+     *
+     * 用协程 [kotlinx.coroutines.sync.Mutex] 而不是 `ReentrantLock`：额度/签到实现会
+     * `withContext(Dispatchers.IO)` + `executeCancellable()` 真正挂起，恢复线程可能与
+     * 加锁线程不同；`ReentrantLock` 在别的线程 unlock 会抛 `IllegalMonitorStateException`
+     * 并永久泄漏锁（批量任务跑在多线程 Dispatchers.IO 上时必现）。Mutex 不绑定线程，
+     * 等待时也不阻塞调用线程（主线程调用不会 ANR）。
+     */
     private val creditsLocks =
-        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+        java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
-    private fun creditsLock(
-        provider: String,
-        uid: String,
-    ): java.util.concurrent.locks.ReentrantLock =
-        creditsLocks.computeIfAbsent("$provider/$uid") { java.util.concurrent.locks.ReentrantLock() }
+    private fun creditsLock(provider: String, uid: String): kotlinx.coroutines.sync.Mutex =
+        creditsLocks.computeIfAbsent("$provider/$uid") { kotlinx.coroutines.sync.Mutex() }
 
     /** 同步刷新单个账号额度，调用方须不在主线程。null = 失败。 */
     fun refreshCreditsBlocking(acc: Account, silent: Boolean = false): Credits? =
@@ -540,6 +547,7 @@ class AccountStore(
     private var scheduler: com.ribbon.gateway.core.RefreshScheduler? = null
 
     /** 启动自动续期：挂载所有可续期账号，到期前提前续；幂等，重挂先 [stopAutoRenew]。 */
+    @Synchronized
     fun startAutoRenew(scope: kotlinx.coroutines.CoroutineScope) {
         if (scheduler != null) return
         // lateinit：onRefresh 回调里要用 s.arm 重新武装
@@ -601,6 +609,7 @@ class AccountStore(
     }
 
     /** 停掉自动续期。 */
+    @Synchronized
     fun stopAutoRenew() {
         scheduler?.stopAll()
         scheduler = null
@@ -699,15 +708,17 @@ class AccountStore(
             return out
         }
 
-    /** 手动与闹钟签到共用的每账号互斥锁。 */
+    /**
+     * 手动与闹钟签到共用的每账号互斥锁。
+     *
+     * 同 [creditsLock]：协程 Mutex，不能换成 `ReentrantLock`——签到内部挂起后恢复的
+     * 线程不固定，JVM 锁跨线程 unlock 会抛 `IllegalMonitorStateException` 并泄漏。
+     */
     private val checkinLocks =
-        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+        java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
-    private fun checkinLock(
-        provider: String,
-        uid: String,
-    ): java.util.concurrent.locks.ReentrantLock =
-        checkinLocks.computeIfAbsent("$provider/$uid") { java.util.concurrent.locks.ReentrantLock() }
+    private fun checkinLock(provider: String, uid: String): kotlinx.coroutines.sync.Mutex =
+        checkinLocks.computeIfAbsent("$provider/$uid") { kotlinx.coroutines.sync.Mutex() }
 
     /**
      * 单账号签到（批量任务与闹钟共用的唯一实现）：
@@ -800,6 +811,11 @@ class AccountStore(
     }
 
     companion object {
+        /** 单账号额度刷新的后台线程池：固定大小、daemon、进程级复用。 */
+        private val refreshExecutor = java.util.concurrent.Executors.newFixedThreadPool(4) { r ->
+            Thread(r, "credits-refresh").apply { isDaemon = true }
+        }
+
         /** 唤醒续期同号最小重试间隔：10 分钟。 */
         private const val WAKE_RENEW_COOLDOWN_MS = 10 * 60 * 1000L
 

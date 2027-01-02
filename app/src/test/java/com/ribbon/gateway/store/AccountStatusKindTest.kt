@@ -117,7 +117,7 @@ class AccountStatusKindTest {
     fun `待续期文案缩短`() {
         val stale = AccountStatusKind.of(
             acc(expiresAtMs = now - 1, refreshToken = "r", refreshExpiresAtMs = now + 1), now, null)
-        assertEquals("凭据过期，等待自动续期（或点续期）", stale.detail)
+        assertEquals("凭据过期，等待自动续期(或点续期)", stale.detail)
     }
 
     @Test

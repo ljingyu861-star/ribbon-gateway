@@ -288,7 +288,7 @@ object TaskRunner {
             //
             // 间隔保护没有丢：每一路仍各自过 BatchThrottle 的闸门，
             // 同一路内按 gapMs 排队；跨渠道总并发仍受 crossChannelPermits 限制。
-            BatchThrottle.setLanes(run.provider, CONCURRENCY_PER_PROVIDER)
+            BatchThrottle.beginBatch(run.provider, CONCURRENCY_PER_PROVIDER)
             val providerPermits = Semaphore(CONCURRENCY_PER_PROVIDER)
             coroutineScope {
                 for (account in run.accounts) {
@@ -306,7 +306,7 @@ object TaskRunner {
                 }
             }
         } finally {
-            BatchThrottle.setLanes(run.provider, 1)
+            BatchThrottle.endBatch(run.provider)
             synchronized(lock) {
                 run.active = false
                 val left = run.states.values.filter { !it.status.terminal }.map {

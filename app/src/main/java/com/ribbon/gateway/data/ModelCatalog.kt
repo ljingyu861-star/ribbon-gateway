@@ -224,11 +224,11 @@ object ModelCatalog {
 
     /** 整串别名：上游内部代号 → 对外产品名。 */
     private val ALIAS = mapOf(
-        "auto" to "Auto（自动选择）",
-        "default-model" to "Auto（自动选择）",
-        "fast-model" to "Fast（快速）",
-        "balanced-model" to "Balanced（均衡）",
-        "primary-model" to "Primary（旗舰）",
+        "auto" to "Auto(自动选择)",
+        "default-model" to "Auto(自动选择)",
+        "fast-model" to "Fast(快速)",
+        "balanced-model" to "Balanced(均衡)",
+        "primary-model" to "Primary(旗舰)",
         "auto-chat" to "Auto Chat",
     )
 

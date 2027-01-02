@@ -117,8 +117,17 @@ class GatewayServer(
     @Volatile private var executor: java.util.concurrent.ExecutorService? = null
     /** 启动世代号；旧 accept 线程退出时不得覆盖新一轮状态。 */
     @Volatile private var generation = 0L
+    /** 生命周期互斥：并发 start（UI 开关 / 保活自动拉起 / 开机广播）与 stop 不能交错。 */
+    private val lifecycleLock = Any()
+    /** 在途客户端连接；stop 时必须逐个关闭，阻塞中的读写不响应 shutdownNow 的中断。 */
+    private val activeSockets: MutableSet<Socket> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
+    /** 在途请求协程：stop 时 cancel，取消传播到渠道的 executeCancellable，能真正取消上游 OkHttp 调用。 */
+    private val activeRequestJobs: MutableSet<kotlinx.coroutines.Job> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<kotlinx.coroutines.Job>()
 
     fun start() {
+        synchronized(lifecycleLock) {
         if (running) return
         running = true
         val gen = ++generation
@@ -130,9 +139,13 @@ class GatewayServer(
         val workers = java.util.concurrent.ThreadPoolExecutor(
             64, 64, 60L, java.util.concurrent.TimeUnit.SECONDS,
             java.util.concurrent.LinkedBlockingQueue(200),
-        ) { r, _ ->
-            if (r is ConnectionTask) r.reject()
-        }
+            java.util.concurrent.ThreadFactory { r ->
+                Thread(r, "gateway-worker").apply { isDaemon = true }
+            },
+            java.util.concurrent.RejectedExecutionHandler { r, _ ->
+                if (r is ConnectionTask) r.reject()
+            },
+        )
         executor = workers
         Thread({
             // bind 失败短退避重试：重启时旧 socket 可能还没释放
@@ -182,6 +195,11 @@ class GatewayServer(
                 }
                 while (running && generation == gen) {
                     val socket = ss.accept()
+                    if (!running || generation != gen) {
+                        runCatching { socket.close() }
+                        break
+                    }
+                    activeSockets.add(socket)
                     workers.execute(ConnectionTask(socket))
                 }
             } catch (e: Exception) {
@@ -199,33 +217,58 @@ class GatewayServer(
                 runCatching { ss.close() }
             }
         }, "gateway-accept").start()
+        }
     }
 
     fun stop() {
+        synchronized(lifecycleLock) {
         // 递增世代，旧 accept 线程随后退出时只关闭自己的 socket
         generation++
         runtime.markStopping()
         running = false
         runCatching { serverSocket?.close() }
         serverSocket = null
+        // 主动关闭全部在途连接：shutdownNow 的中断对阻塞中的 Socket 读写无效，
+        // 不关的话旧请求会在「已停止」后继续转发、继续写回账号健康/粘性/统计。
+        activeSockets.forEach { runCatching { it.close() } }
+        activeSockets.clear()
+        // 取消在途转发协程：渠道里的 executeCancellable 会随之 cancel OkHttp Call，
+        // 让阻塞在「上游迟迟不回响应头」的请求尽快退出，而不是等连接超时。
+        activeRequestJobs.forEach { it.cancel() }
+        activeRequestJobs.clear()
         executor?.shutdownNow()
         executor = null
         runtime.markStopped()
+        }
     }
 
     fun isRunning(): Boolean = running
 
     /** 连接任务；线程池拒绝时直接回 503，不把 handle 放到 accept 线程跑。 */
     private inner class ConnectionTask(private val socket: Socket) : Runnable {
-        override fun run() = handle(socket)
+        override fun run() {
+            try {
+                if (running) handle(socket) else runCatching { socket.close() }
+            } finally {
+                activeSockets.remove(socket)
+            }
+        }
 
         fun reject() {
-            socket.use { s ->
-                runCatching {
-                    s.soTimeout = 3_000
-                    val out = BufferedOutputStream(s.getOutputStream())
-                    writeJson(out, 503, errorJson("server_busy", "网关繁忙，请稍后重试"))
+            try {
+                if (!running) {
+                    runCatching { socket.close() }
+                    return
                 }
+                socket.use { s ->
+                    runCatching {
+                        s.soTimeout = 3_000
+                        val out = BufferedOutputStream(s.getOutputStream())
+                        writeJson(out, 503, errorJson("server_busy", "网关繁忙，请稍后重试"))
+                    }
+                }
+            } finally {
+                activeSockets.remove(socket)
             }
         }
     }
@@ -247,6 +290,9 @@ class GatewayServer(
     }
 
     private fun handle(socket: Socket) {
+        val requestJob = kotlinx.coroutines.Job()
+        activeRequestJobs.add(requestJob)
+        try {
         socket.soTimeout = 30_000
         socket.use { s ->
             val input = BufferedInputStream(s.getInputStream())
@@ -273,12 +319,10 @@ class GatewayServer(
                     headers[name] = value
                 }
 
-                // 鉴权（/v1/ 下的路由需要 API Key）
+                // 鉴权（/v1/ 下的所有路由，包括 /v1/debug/*，都需要 API Key；
+                // 「无 Key 调用」模式下 apiKey() 返回空串，authorized 放行）
                 val routePath = if (path.length > 1 && path.endsWith("/")) path.dropLast(1) else path
-                // 调试接口自己鉴权（开关 + 本机回环），不走 API Key
-                // 只放行 /v1/debug 本身与其子路径；startsWith 会把 /v1/debugX 一起放过去
-                val isDebugRoute = routePath == "/v1/debug" || routePath.startsWith("/v1/debug/")
-                if (routePath.startsWith("/v1/") && !isDebugRoute && !authorized(headers)) {
+                if (routePath.startsWith("/v1/") && !authorized(headers)) {
                     writeJson(output, 401, errorJson("invalid_api_key", "缺少或错误的 API Key"))
                     return
                 }
@@ -332,8 +376,10 @@ class GatewayServer(
                 }
 
                 // 分发
-                route(method, routePath, body, output, headers, query, s)
+                route(method, routePath, body, output, headers, query, s, requestJob)
             } catch (e: Exception) {
+                // 网关主动停止或客户端已断开：不是请求处理异常，也不再往已关闭的 socket 写 500
+                if (!running || socket.isClosed) return
                 RLog.e("Gateway", "处理请求失败", e)
                 if (output.committed) {
                     // 已提交响应：只记录并收口（socket.use 关流），不追加第二套 HTTP 头
@@ -347,12 +393,16 @@ class GatewayServer(
                 }
             }
         }
+        } finally {
+            activeRequestJobs.remove(requestJob)
+        }
     }
 
     private fun route(
         method: String, path: String, body: String,
         out: BufferedOutputStream, headers: Map<String, String>, query: String,
         socket: Socket,
+        requestJob: kotlinx.coroutines.Job,
     ) {
         // 调试接口：开关关着、或不是本机回环来源，一律 404（不暴露接口存在）
         if (path == "/v1/debug" || path.startsWith("/v1/debug/")) {
@@ -387,6 +437,8 @@ class GatewayServer(
                     writeJson(out, 400, errorJson("invalid_request", "缺少 model 字段"))
                     return
                 }
+                // 请求原文脱敏一次复用：每个失败/跳过分支都要写记录，不能各扫一遍 32MB body
+                val redactedBody = body.redactForDisplay().take(8192)
                 // 会话标识（用于粘性路由）：x-session-id 缺失时退回 body 的 prompt_cache_key / user
                 val sessionKey = headers["x-session-id"].orEmpty().ifEmpty {
                     (json.opt("prompt_cache_key") as? String).orEmpty().ifEmpty {
@@ -671,7 +723,7 @@ class GatewayServer(
                                 localIncomplete = true,
                                 attempts = attempts,
                                 streaming = streaming,
-                                requestBody = body.redactForDisplay().take(8192),
+                                requestBody = redactedBody,
                             )
                         )
                         runtime.addLog("并发已满 " + model + " uid=" + account.uid.take(8))
@@ -703,7 +755,7 @@ class GatewayServer(
                                 detail = "渠道「${account.provider}」不支持对话",
                                 localConfigIssue = true,
                                 attempts = attempts, streaming = streaming,
-                                requestBody = body.redactForDisplay().take(8192),
+                                requestBody = redactedBody,
                             )
                         )
                         runtime.addLog("渠道不支持对话 " + account.provider + "/" + model)
@@ -742,7 +794,7 @@ class GatewayServer(
                                         .format(java.util.Date(coolUntil)),
                                 localIncomplete = true,
                                 attempts = attempts, streaming = streaming,
-                                requestBody = body.redactForDisplay().take(8192),
+                                requestBody = redactedBody,
                             )
                         )
                         runtime.addLog("模型冷却跳过 " + account.provider + "/" + model)
@@ -815,7 +867,7 @@ class GatewayServer(
                                         detail = "排队超时，请稍后重试",
                                         localIncomplete = true,
                                         attempts = attempts, streaming = streaming,
-                                requestBody = body.redactForDisplay().take(8192),
+                                requestBody = redactedBody,
                                     )
                                 )
                                 runtime.addLog("排队超时 " + model + " uid=" + account.uid.take(8))
@@ -839,12 +891,12 @@ class GatewayServer(
                         // 首帧可能要十几秒，按首帧限时会误判成故障并换号重试。
                         // 上游是否还活着由 Forwarder 的静默看门狗判定。
                         val outcome = if (streaming) {
-                            runBlocking {
+                            runBlocking(requestJob) {
                                 forwarder.forward(channel, account, json, out, socket = socket)
                             }
                         } else if (budgetMs > 0L) {
                             val left = (deadlineAt - startedAt).coerceAtLeast(1L)
-                            val r = runBlocking {
+                            val r = runBlocking(requestJob) {
                                 kotlinx.coroutines.withTimeoutOrNull(left) {
                                     forwarder.forward(channel, account, json, out, socket = socket)
                                 }
@@ -853,7 +905,7 @@ class GatewayServer(
                                 false, 504,
                                 reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
                         } else {
-                            runBlocking {
+                            runBlocking(requestJob) {
                                 forwarder.forward(channel, account, json, out, socket = socket)
                             }
                         }
@@ -934,7 +986,7 @@ class GatewayServer(
                                 attempts = attempts,
                                 streaming = streaming,
                                 // 「原始」页用：客户端发来的请求体（脱敏，截 8K）+ 上游失败原文（脱敏，截 4K）
-                                requestBody = body.redactForDisplay().take(8192),
+                                requestBody = redactedBody,
                                 responseBody = outcome.raw.take(4096),
                                 // 客户端断开：中止档，不算上游故障也不算本地未完成
                                 aborted = outcome.aborted,
@@ -1086,7 +1138,7 @@ class GatewayServer(
                             detail = "候选账号全部被熔断或不可用，未发出请求",
                             breakerSkipped = true,
                             streaming = streaming,
-                            requestBody = body.redactForDisplay().take(8192),
+                            requestBody = redactedBody,
                         )
                     )
                     runtime.addLog("熔断跳过 " + modelRaw)
@@ -1104,8 +1156,8 @@ class GatewayServer(
                         if (minutes >= 1L) "约 $minutes 分钟后自动恢复" else "约 1 分钟后自动恢复"
                     } else "稍后自动恢复"
                     writeJson(out, 503, errorJson("no_available_account",
-                        if (allNoCredits) "所有账号都无额度（上游返回 0），充值或等上游发放后再试"
-                        else "所有账号暂时不可用（部分被上游限流，部分连续失败被暂停），" +
+                        if (allNoCredits) "所有账号都无额度(上游返回 0)，充值或等上游发放后再试"
+                        else "所有账号暂时不可用(部分被上游限流，部分连续失败被暂停)，" +
                             "$recoverHint；可到「问题账号」页查看"))
                     return
                 }
@@ -1119,6 +1171,8 @@ class GatewayServer(
                     return
                 }
                 runtime.noteRequestOutcome(false, finalOutcome.reason)
+                // 客户端已断开：不再尝试往关闭的连接写错误响应，避免制造无意义的写失败日志
+                if (finalOutcome.aborted || socket.isClosed) return
                 // 全部尝试失败且未写客户端：写最终错误
                 val type = finalOutcome.errorKind?.name?.lowercase() ?: when {
                     finalOutcome.httpCode == 501 -> "not_implemented"
@@ -1176,7 +1230,7 @@ class GatewayServer(
             }
             path == "/v1/messages" -> {
                 writeJson(out, 404, errorJson("not_found",
-                    "本网关仅提供 OpenAI 兼容协议（/v1/chat/completions），不支持 Anthropic /v1/messages。"))
+                    "本网关仅提供 OpenAI 兼容协议(/v1/chat/completions)，不支持 Anthropic /v1/messages。"))
             }
             path == "/v1/status" && method == "GET" -> {
                 val now = com.ribbon.gateway.core.TimeSource.millis()
@@ -1258,22 +1312,24 @@ class GatewayServer(
     /** 读 chunked 请求体；超过上限返回 null。格式非法抛 IOException。 */
     private fun readChunkedBody(input: BufferedInputStream): ByteArray? {
         val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
         while (true) {
             val sizeLine = readLine(input) ?: throw java.io.IOException("chunked 编码不完整")
             val size = sizeLine.substringBefore(';').trim().toLongOrNull(16)
                 ?: throw java.io.IOException("非法 chunked 块大小")
             if (size < 0L) throw java.io.IOException("非法 chunked 块大小")
             if (size == 0L) {
-                // trailer 段：读到空行为止
+                // trailer 段：读到空行为止；限制行数，防止恶意客户端无限发 trailer 拖住 worker
+                var trailerLines = 0
                 while (true) {
                     val line = readLine(input) ?: break
                     if (line.isEmpty()) break
+                    if (++trailerLines > 100) throw java.io.IOException("chunked trailer 行数过多")
                 }
                 break
             }
             if (size > MAX_BODY_BYTES - buf.size()) return null
             var remaining = size
-            val chunk = ByteArray(8192)
             while (remaining > 0L) {
                 val n = input.read(chunk, 0, minOf(remaining, chunk.size.toLong()).toInt())
                 if (n < 0) throw java.io.IOException("chunked 编码不完整")

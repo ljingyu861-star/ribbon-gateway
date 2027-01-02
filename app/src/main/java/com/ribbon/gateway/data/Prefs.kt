@@ -75,6 +75,25 @@ object ApiKeyStore {
         }
     }
 
+    /**
+     * 取一个可用于鉴权的 Key；非「无 Key 调用」模式下保证返回值非空。
+     *
+     * 旧实现里空 Key 会被 [com.ribbon.gateway.server.GatewayServer] 当成「不鉴权」，
+     * 导致首次安装默认处于无保护状态。这里在首次需要时自动生成一个随机 Key；
+     * 只有用户显式开启「无 Key 调用」才返回空串。
+     */
+    fun getOrCreate(ctx: Context): String {
+        if (isNoKey(ctx)) return ""
+        val cur = get(ctx)
+        if (cur.isNotEmpty()) return cur
+        synchronized(this) {
+            if (isNoKey(ctx)) return ""
+            val again = get(ctx)
+            if (again.isNotEmpty()) return again
+            return regenerate(ctx)
+        }
+    }
+
     private const val FILE = "api_key.txt"
     private const val PREF = "access_key"
     private const val K_KEY = "key"

@@ -210,7 +210,8 @@ class Breakers {
         private set
 
     fun breakerFor(provider: String, uid: String): CircuitBreaker =
-        breakers.getOrPut("$provider/$uid") {
+        // computeIfAbsent 对同一 key 原子：并发首次访问不会各建一个实例再丢掉其中一个
+        breakers.computeIfAbsent("$provider/$uid") {
             // 不再在创建时冻结偏好：CircuitBreaker 每次判定时实时读 StrategyPrefs
             CircuitBreaker(onTransition = { revision++ }).also { revision++ }
         }

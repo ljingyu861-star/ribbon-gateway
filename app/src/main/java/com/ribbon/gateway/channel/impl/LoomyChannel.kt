@@ -159,7 +159,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                     return@withContext ChatResult.Failed(
                         code = code,
                         kind = kind,
-                        message = kind.toDisplayText() + "（HTTP $code）",
+                        message = kind.toDisplayText() + "(HTTP $code)",
                         raw = text,
                     )
                 }
@@ -173,7 +173,7 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                         code = 200,
                         kind = if (bizCode == CODE_AUTH_FAIL) ErrorKind.AuthInvalid
                         else ErrorClassifier.classify(200, text),
-                        message = "上游返回了非预期内容（code=$bizCode）",
+                        message = "上游返回了非预期内容(code=$bizCode)",
                         raw = text,
                     )
                 }
@@ -234,9 +234,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 // 401 = 凭据失效；403 在对话路径是限流/策略拦截，这里同样不标失效；其它状态码也不算
                 return@withContext if (code == 401) {
@@ -346,9 +345,8 @@ object LoomyChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapabi
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 RLog.w("Loomy", "模型列表失败 HTTP $code")
                 return@withContext emptyList()

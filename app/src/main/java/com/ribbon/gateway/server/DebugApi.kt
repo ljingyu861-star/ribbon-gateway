@@ -11,7 +11,7 @@ import org.json.JSONObject
 /**
  * 调试接口（`/v1/debug/` 下）：把网关内部状态摊开，并允许做运维操作。
  *
- * **只在调试模式开着、且请求来自本机回环地址时可用**，否则一律 404
+ * **只在调试模式开着、请求通过 API Key 鉴权、且来自本机回环地址时可用**，否则一律 404/401
  * （见 [GatewayServer] 的入口校验）。账号输出走 [safeJson]——去掉凭据字段后输出。
  *
  * 查：账号全字段与主状态、熔断器、路由解析、渠道能力、各类最近错误、汇总。
@@ -61,21 +61,21 @@ class DebugApi(
                     val rj = JSONObject()
                     @Suppress("UNCHECKED_CAST")
                     for ((k, v) in (s["failReasons"] as? List<Pair<String, Long>>).orEmpty()) rj.put(k, v)
-                    ok(JSONObject().put("note", "按「请求」统计（重启清零）：一次请求换多个号最终成功算一次成功")
+                    ok(JSONObject().put("note", "按「请求」统计(重启清零)：一次请求换多个号最终成功算一次成功")
                         .put("totalRequests", s["totalRequests"])
                         .put("okRequests", s["okRequests"])
                         .put("successPct", s["successPct"])
                         .put("failReasons", rj))
                 }
                 sub == "/logs" && method == "GET" -> {
-                    val n = query["limit"]?.toIntOrNull() ?: 200
+                    val n = (query["limit"]?.toIntOrNull() ?: 200).coerceIn(1, 500)
                     ok(JSONObject().put("items", JSONArray().apply {
                         ops.logs().take(n).forEach { put(it) }
                     }))
                 }
                 sub == "/records" && method == "GET" -> {
                     // 最近请求记录（含请求/返回原文）：排障时看客户端发了什么、上游回了什么
-                    val n = query["limit"]?.toIntOrNull() ?: 20
+                    val n = (query["limit"]?.toIntOrNull() ?: 20).coerceIn(1, 200)
                     val provider = query["provider"]
                     val failedOnly = query["failed"] == "1"
                     val list = ops.recentRecords(n * 3)
@@ -137,7 +137,7 @@ class DebugApi(
     /** 账号列表。?provider= 过滤；?limit= 限制条数（默认 200）。 */
     private fun accounts(query: Map<String, String>, now: Long): JSONObject {
         val provider = query["provider"]
-        val limit = query["limit"]?.toIntOrNull() ?: 200
+        val limit = (query["limit"]?.toIntOrNull() ?: 200).coerceIn(1, 2000)
         val all = pool.all().filter { provider == null || it.provider == provider }
         val arr = JSONArray()
         all.take(limit).forEach { acc ->

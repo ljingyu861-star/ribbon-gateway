@@ -797,8 +797,13 @@ class WebLoginActivity : android.app.Activity() {
         s.builtInZoomControls = true
         s.displayZoomControls = false
         s.cacheMode = WebSettings.LOAD_DEFAULT
+        // 混合内容：只允许被动资源（图片/音视频），阻止 HTTP 脚本、iframe、XHR 被注入。
+        // 不给 ALWAYS_ALLOW：登录页承载凭据，HTTP 主动内容可被同一网络中间人篡改。
         @Suppress("DEPRECATION")
-        s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        // 登录页不需要读取本地文件/内容提供者
+        s.allowFileAccess = false
+        s.allowContentAccess = false
         // UA 选择：渠道声明桌面 UA → 桌面串；否则本机移动 UA（realUa=false 才退桌面）。
         val chosenUa = when {
             desktopUa -> desktopUaString
@@ -810,7 +815,9 @@ class WebLoginActivity : android.app.Activity() {
 
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(web, true)
+        // 登录流程是整页跳转，第一方 Cookie 足够；不接受第三方 Cookie，
+        // 避免登录页嵌入的第三方脚本/iframe 把凭据 Cookie 带去外域。
+        cm.setAcceptThirdPartyCookies(web, false)
 
         val wvPkg = WebView.getCurrentWebViewPackage()
         val thirdParty = runCatching { cm.acceptThirdPartyCookies(web) }.getOrDefault(false)
@@ -1079,7 +1086,7 @@ class WebLoginActivity : android.app.Activity() {
                     statusView.text = "没有读到登录态，请重试"
                     appendDiag("页面存储里没有登录态，原文长度=" + dump.length)
                     com.ribbon.gateway.core.RLog.e("WebLogin",
-                        "页面存储里没有登录态，原文前400字符（已脱敏）=" +
+                        "页面存储里没有登录态，原文前400字符(已脱敏)=" +
                             redactSecrets(dump.take(400)))
                 }
             }

@@ -627,9 +627,8 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 ChannelErrors.reportFor(id, account.uid, ChannelErrors.MODELS,
                     "HTTP " + code + ": " + text.take(160))
@@ -778,7 +777,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             if (!it.isSuccessful) {
                 val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(it.code, text)
                 if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                    throw RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 ${it.code}）")
+                    throw RefreshFailure.TokenExpired("登录已失效，请重新登录(上游返回 ${it.code})")
                 }
                 RLog.w("QwenOffice", "续期失败 HTTP ${it.code}${upstreamReason(root)}: ${text.take(120).redactForDisplay()}")
                 throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")

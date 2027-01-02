@@ -242,7 +242,7 @@ private fun KaSwitchGroup(
                 // 取不到 AlarmManager 时回 false 并不代表「没关掉」，开关必须保持 off，不回滚。
                 if (!on) {
                     if (!applied) {
-                        android.util.Log.w("WBGATEWAY", "定时唤醒：已关闭，但取消闹钟未确认（下次启动会再清）")
+                        android.util.Log.w("WBGATEWAY", "定时唤醒：已关闭，但取消闹钟未确认(下次启动会再清)")
                     }
                 } else if (!applied) {
                     // 开启分支：排闹钟失败才回滚成原状
