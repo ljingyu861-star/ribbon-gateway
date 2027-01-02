@@ -352,8 +352,8 @@ internal fun creditOf(acc: Account, now: Long): CreditView {
     // failed 快照没有可信数值（total 可能是上次的旧值），走下面的失败分支
     if (d != null && !d.failed && d.total >= 0) {
         val usable = d.packages.filter { it.remaining > 0 }
-        val poolLeft = d.packages.sumOf { it.remaining }
-        // 分项展示：单包或唯一可用包给「名 剩余/总量」，多包给可用数
+        // 分项展示：单包或唯一可用包给「名 剩余/总量」，多包给可用数。
+        // 注：usable 为空时各包 remaining 均 <= 0，合计不可能 > 0，原「本期额度已用尽」分支不可达，已删。
         val note = when {
             d.packages.size == 1 -> {
                 val p0 = d.packages[0]
@@ -365,7 +365,6 @@ internal fun creditOf(acc: Account, now: Long): CreditView {
             }
             usable.isNotEmpty() -> usable.size.toString() + " 个可用套餐"
             d.packages.isEmpty() -> ""
-            poolLeft > 0 -> "本期额度已用尽"
             else -> "额度已用尽"
         }
         return CreditView(
