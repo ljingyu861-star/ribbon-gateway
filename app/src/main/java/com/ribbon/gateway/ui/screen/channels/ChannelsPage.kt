@@ -332,14 +332,20 @@ private fun ChannelListScreen(
     // 失效渠道数与逐渠道统计同一次计算：一趟遍历收集失效 provider，避免 channels×accounts 笛卡尔扫描。
     val statsBundle = remember(visibleAccounts, now, store) {
         val stats = channelStats(channels, visibleAccounts, now, store.pool)
-        val brokenProviders = HashSet<String>()
+        // 失效（需重登）与风控（等解除/换号）是两种不同处置，分开数——
+        // 原先合成一个 "broken" 数，文案统一写「失效账号，需重新登录」，
+        // 把风控号也劝去重登了（重登治不了风控）。
+        val deadProviders = HashSet<String>()
+        val riskProviders = HashSet<String>()
         for (a in visibleAccounts) {
-            if (a.riskActive(now) || isCredentialDead(a, now)) brokenProviders += a.provider
+            if (isCredentialDead(a, now)) deadProviders += a.provider
+            if (a.riskActive(now)) riskProviders += a.provider
         }
-        stats to brokenProviders.size
+        Triple(stats, deadProviders.size, riskProviders.size)
     }
     val channelStats = statsBundle.first
-    val brokenChannels = statsBundle.second
+    val deadChannels = statsBundle.second
+    val riskChannels = statsBundle.third
 
     var exportPickOpen by remember { mutableStateOf(false) }
     var exportScope by remember { mutableIntStateOf(ExportScope.ALL) }
@@ -424,13 +430,21 @@ private fun ChannelListScreen(
                     color = WbTheme.colors.textTertiary,
                     maxLines = 1,
                 )
-                if (brokenChannels > 0) {
+                if (deadChannels > 0 || riskChannels > 0) {
                     Spacer(Modifier.height(WbTheme.dimens.xxs))
+                    val parts = buildList {
+                        if (deadChannels > 0) {
+                            add(deadChannels.toString() + " 个渠道有失效账号，需重新登录")
+                        }
+                        if (riskChannels > 0) {
+                            add(riskChannels.toString() + " 个渠道有风控账号，待解除后再用")
+                        }
+                    }
                     ChText(
-                        text = brokenChannels.toString() + " 个渠道有失效账号，需重新登录",
+                        text = parts.joinToString(" · "),
                         style = WbTheme.type.caption,
                         color = WbTheme.colors.bad,
-                        maxLines = 1,
+                        maxLines = 2,
                     )
                 }
                 Spacer(Modifier.height(WbTheme.dimens.md))
