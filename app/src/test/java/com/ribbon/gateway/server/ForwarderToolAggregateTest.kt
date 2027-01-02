@@ -50,4 +50,29 @@ class ForwarderToolAggregateTest {
         assertEquals("北京", JSONObject(args0).getString("city"))
         assertEquals("call_2", calls.getJSONObject(1).getString("id"))
     }
+
+    @Test
+    fun `只有 usage 帧没有 choices 时按失败收口`() = runBlocking {
+        val sse = listOf(
+            """data: {"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10}}""",
+            "data: [DONE]",
+            "",
+        ).joinToString("\n\n")
+        val channel = object : ChatChannel {
+            override val id: String = "fake"
+            override val displayName: String = "fake"
+            override val vendor: String = "test"
+            override suspend fun chat(account: Account, body: JSONObject): ChatResult =
+                ChatResult.Streaming(sse.toByteArray(Charsets.UTF_8).inputStream(), "text/event-stream")
+        }
+        val sink = ByteArrayOutputStream()
+        val body = JSONObject().put("model", "m").put("stream", false)
+        val outcome = Forwarder().forward(
+            channel, Account(uid = "u", provider = "fake", accessToken = "t"), body,
+            BufferedOutputStream(sink),
+        )
+        // 退化流不能写出 choices:[] 的「成功」补全
+        assertTrue("空 choices 必须失败", !outcome.ok)
+        assertEquals(502, outcome.httpCode)
+    }
 }

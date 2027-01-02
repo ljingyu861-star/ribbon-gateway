@@ -760,6 +760,12 @@ class Forwarder {
         if (!doneSeen && choices.values.none { it.finishReason.isNotEmpty() }) {
             return ForwardOutcome(false, 502, reason = "上游流截断(未收到 [DONE])")
         }
+        // 只有 usage 帧（choices 恒空）的退化流：hasContent=false 但 usage 非空会漏过下面的检查，
+        // 最终写出 choices:[] 的「成功」补全——标准客户端拿到空 choices 会直接报错。
+        // 没有可用的 choice 一律按失败收口，允许调用方换号。
+        if (choices.isEmpty()) {
+            return ForwardOutcome(false, 502, reason = "上游未返回内容(choices 为空)")
+        }
         val hasContent = choices.values.any {
             it.content.isNotEmpty() || it.reasoning.isNotEmpty() || it.tools.isNotEmpty()
         }
