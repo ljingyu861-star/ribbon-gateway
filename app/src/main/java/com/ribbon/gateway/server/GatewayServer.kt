@@ -280,6 +280,11 @@ class GatewayServer(
         @Volatile var committed = false
             private set
 
+        /** 写完 100 Continue 这类 1xx 临时响应后调用：临时响应不算正式响应已提交。 */
+        fun clearCommitted() {
+            committed = false
+        }
+
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (len > 0) committed = true
             super.write(b, off, len)
@@ -347,6 +352,14 @@ class GatewayServer(
                     writeJson(output, 411, errorJson("length_required",
                         "缺少 Content-Length，且未使用 chunked 编码"))
                     return
+                }
+                // HTTP/1.1 Expect: 100-continue：客户端发完头会等 100 Continue 才发 body。
+                // 不回的话 curl（body>1KB 默认带 Expect）每次白等 1 秒超时，严格客户端会卡到读超时断开。
+                // 放在 Content-Length 上限/合法性校验之后：超限的直接 413 拒绝，不诱导客户端上传。
+                if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+                    output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                    output.clearCommitted()
                 }
                 val body = when {
                     chunked -> {
