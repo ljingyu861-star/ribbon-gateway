@@ -307,6 +307,8 @@ class Forwarder {
                 // 预等首帧会把正常的长思考误判成上游故障。
                 // 上游是否还活着交给下面的空闲看门狗（streamIdleTimeoutMs）判定。
                 var interrupted = false
+                // 看门狗主动关流的具体原因（跨线程写：看门狗线程写，读循环线程读）
+                val abortReason = java.util.concurrent.atomic.AtomicReference("")
                 // 跨线程可见：心跳线程与客户端写看门狗都在别的线程读这两个值，
                 // 普通局部 var 没有 happens-before 边，理论上会一直读到旧值
                 // （心跳永远不发 → 退化成「思考中突然中断」）。
@@ -335,6 +337,7 @@ class Forwarder {
                     {
                         if (TimeSource.millis() - lastActivity.get() > idleMs) {
                             RLog.w("Forwarder", "上游流静默超过 ${idleMs}ms，主动关流")
+                            abortReason.compareAndSet("", "上游静默超过 " + (idleMs / 1000) + " 秒无数据，已主动断开")
                             runCatching { result.stream.close() }
                         }
                     },
@@ -345,6 +348,7 @@ class Forwarder {
                 val maxDurationWatchdog = timeoutScheduler.schedule(
                     {
                         RLog.w("Forwarder", "流式请求超过 ${maxStreamDurationMs / 60_000} 分钟上限，主动关流")
+                        abortReason.compareAndSet("", "流式请求超过 " + (maxStreamDurationMs / 60_000) + " 分钟上限，已主动断开")
                         runCatching { result.stream.close() }
                     },
                     maxStreamDurationMs,
@@ -587,7 +591,8 @@ class Forwarder {
                     ok, 200,
                     errorKind = failKind,
                     reason = when {
-                        ending == StreamEnding.End.INTERRUPTED -> "流式转发中断"
+                        ending == StreamEnding.End.INTERRUPTED ->
+                            abortReason.get().ifEmpty { "流式转发中断" }
                         truncatedReason.isNotEmpty() -> truncatedReason
                         failKind != null -> failReason
                         else -> ""
