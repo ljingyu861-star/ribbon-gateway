@@ -221,11 +221,13 @@ fun StLoginDialog(
                     return@LaunchedEffect
                 }
                 // start 可能发网络（BuddyLogin.fetchState 是阻塞调用），切 IO 防主线程网络异常
+                // 用户关窗取消协程时 proto.start 抛 CancellationException：必须继续抛，
+                // 不能被 runCatching 转成 startError 去弹「登录失败」Toast
                 val result = runCatching {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         proto.start()
                     }
-                }
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
                 start = result.getOrNull()
                 if (start == null) {
                     startError = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }

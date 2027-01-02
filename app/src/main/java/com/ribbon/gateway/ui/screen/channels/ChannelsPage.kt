@@ -712,10 +712,11 @@ private fun ChannelDetailScreen(
         for (acc in pending) {
             if (!isCurrent()) return@LaunchedEffect
             runCatching {
+                // 循环有 isCurrent 保护，但仍要把协程取消原样抛出，不吞成普通失败
                 com.ribbon.gateway.core.BatchThrottle.run(acc.provider) {
                     store.refreshCreditsSuspend(acc, silent = true)
                 }
-            }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             if (isCurrent()) accounts = store.snapshot()
         }
     }

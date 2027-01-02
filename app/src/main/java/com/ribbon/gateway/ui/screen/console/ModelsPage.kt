@@ -116,7 +116,8 @@ class ModelsPage : WbPage {
             noAccount = false
             val result = runCatching {
                 withContext(Dispatchers.IO) { fetchModels(appContext, store, pid) }
-            }.getOrElse { LoadResult.Failed(it.message ?: it.javaClass.simpleName) }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                .getOrElse { LoadResult.Failed(it.message ?: it.javaClass.simpleName) }
             loading = false
             when (result) {
                 is LoadResult.Ok -> {
