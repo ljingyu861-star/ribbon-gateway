@@ -64,7 +64,7 @@ object AccountStatusKind {
         // 用户看不到它为什么不见了（渠道关了自动续期时尤其明显）。
         isCredentialStale(acc, now, supportsRefresh) -> Status(
             Kind.STALE,
-            "凭据过期，等待自动续期（或点续期）",
+            "凭据过期，等待自动续期(或点续期)",
             false,
         )
         breaker == BreakerState.OPEN -> Status(
@@ -82,7 +82,7 @@ object AccountStatusKind {
         // 而路由早已放它回去正常接请求——文案与实际行为相反，且永久留在问题列表里。
         acc.noCreditsNow(now) -> Status(
             Kind.NO_CREDITS,
-            "无额度（上游返回 0）。已暂停选号；充值或上游发放后点「重查额度」，或等定时刷新",
+            "无额度(上游返回 0)。已暂停选号；充值或上游发放后点「重查额度」，或等定时刷新",
             false,
         )
         else -> Status(Kind.FINE, "", false)

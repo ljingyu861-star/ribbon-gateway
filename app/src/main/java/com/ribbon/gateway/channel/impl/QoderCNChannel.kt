@@ -419,7 +419,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             ErrorKind.ParamError -> "请求参数有误"
             ErrorKind.Unknown -> "上游临时故障，稍后重试"
         }
-        val codePart = if (code.isNotEmpty()) "（code=$code）" else ""
+        val codePart = if (code.isNotEmpty()) "(code=$code)" else ""
         return "$head$codePart：$reason"
     }
 
@@ -984,7 +984,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     CheckinResult.NotEligible("当前没有可领取的积分活动")
                 else -> {
                     val reason = QoderCampaign.blockedReason(root, nowSec)
-                    if (reason.isNotEmpty()) CheckinResult.NotEligible("当前签到不可领取（$reason）")
+                    if (reason.isNotEmpty()) CheckinResult.NotEligible("当前签到不可领取($reason)")
                     else CheckinResult.NotEligible("本期积分活动不可领取")
                 }
             }

@@ -85,7 +85,7 @@ internal fun AccessPage(onBack: () -> Unit) {
             StSwitchRow(
                 title = "调试接口",
                 hint = "开启后本机可访问 /v1/debug/* 查看网关内部状态并做运维操作；" +
-                    "只接受本机回环地址，局域网一律 404",
+                    "仍需要 API Key，且只接受本机回环地址，局域网一律 404",
                 checked = debugApi,
                 onCheckedChange = {
                     NetworkPrefs.setDebugApi(context, it)

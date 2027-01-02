@@ -32,9 +32,21 @@ class AccountPool(private val file: File) {
     @Volatile
     private var snapshotRevision: Long = -1L
 
-    /** 数据版本，put/remove/update 后递增；路由索引按它失效。 */
+    /** 数据版本，put/remove/update 后递增；UI 依赖它感知账号状态变化。 */
     @Volatile
     var revision: Long = 0L
+        private set
+
+    /**
+     * 模型索引版本：只在「路由候选集合」可能变化时递增——账号增删、启用/停用、
+     * 凭据有效性（authInvalid/accessToken/expiresAtMs）或 knownModels 变化。
+     *
+     * 额度、冷却、错误文案等高频健康写回会推进 [revision]，但不会影响
+     * `Router.candidatesForModel` 的结果；如果索引也跟着失效，1000+ 账号时
+     * 几乎每个请求都要重建一次全量索引。
+     */
+    @Volatile
+    var modelRevision: Long = 0L
         private set
 
     /** 写盘串行锁：保护 tmp 写入 + rename 整段。 */
@@ -64,6 +76,22 @@ class AccountPool(private val file: File) {
     /** 数据变更只推进版本，排序快照延迟到下一次读取时构建。 */
     private fun markChanged() {
         synchronized(snapshotLock) { revision++ }
+    }
+
+    /** 影响模型索引的字段是否变化：只有这些字段变了才需要重建 Router 索引。 */
+    private fun affectsModelIndex(old: Account?, new: Account): Boolean {
+        if (old == null) return true
+        return old.provider != new.provider ||
+            old.uid != new.uid ||
+            old.enabled != new.enabled ||
+            old.authInvalid != new.authInvalid ||
+            old.accessToken != new.accessToken ||
+            old.expiresAtMs != new.expiresAtMs ||
+            old.knownModels != new.knownModels
+    }
+
+    private fun markModelChanged() {
+        synchronized(snapshotLock) { modelRevision++ }
     }
 
     /** 按需重建排序快照；顺带把过期冷却条目从内存清掉（不触发落盘）。 */
@@ -161,10 +189,17 @@ class AccountPool(private val file: File) {
     /** 添加或更新账号；compute 与并发 update 形成统一的逐键修改顺序。 */
     fun put(account: Account) {
         var changed = false
+        var modelChanged = false
         accounts.compute(keyOf(account.provider, account.uid)) { _, current ->
-            if (current == account) current else account.also { changed = true }
+            if (current == account) current
+            else {
+                changed = true
+                if (affectsModelIndex(current, account)) modelChanged = true
+                account
+            }
         }
         if (changed) {
+            if (modelChanged) markModelChanged()
             markChanged()
             scheduleSave()
         }
@@ -176,11 +211,20 @@ class AccountPool(private val file: File) {
      */
     fun update(provider: String, uid: String, transform: (Account) -> Account): Account? {
         var changed = false
+        var modelChanged = false
         val updated = accounts.compute(keyOf(provider, uid)) { _, cur ->
             if (cur == null) null
-            else transform(cur).also { changed = it !== cur }
+            else {
+                val next = transform(cur)
+                if (next !== cur) {
+                    changed = true
+                    if (affectsModelIndex(cur, next)) modelChanged = true
+                }
+                next
+            }
         }
         if (updated != null && changed) {
+            if (modelChanged) markModelChanged()
             markChanged()
             scheduleSave()
         }
@@ -194,11 +238,15 @@ class AccountPool(private val file: File) {
     ) {
         if (batch.isEmpty()) return
         synchronized(saveLock) {
+            var modelChanged = false
             for (incoming in batch) {
                 accounts.compute(keyOf(incoming.provider, incoming.uid)) { _, existing ->
-                    if (existing == null) incoming else merge(existing, incoming)
+                    val merged = if (existing == null) incoming else merge(existing, incoming)
+                    if (affectsModelIndex(existing, merged)) modelChanged = true
+                    merged
                 }
             }
+            if (modelChanged) markModelChanged()
             markChanged()
             ensureSnapshots()
             save()
@@ -208,6 +256,7 @@ class AccountPool(private val file: File) {
     /** 删除账号。 */
     fun remove(provider: String, uid: String) {
         accounts.remove(keyOf(provider, uid)) ?: return
+        markModelChanged()
         markChanged()
         scheduleSave()
     }

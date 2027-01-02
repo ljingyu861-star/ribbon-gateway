@@ -33,8 +33,34 @@ object BatchThrottle {
      */
     private val lanes = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
+    /** 某渠道当前活跃的批次数：同渠道可同时跑签到与刷额度两个批次，先结束的不能把路数压回 1。 */
+    private val activeBatches = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    private val laneLock = Any()
+
     /** 设定某渠道该批次的并发路数（>=1）。不传 provider 的旧调用已全部改掉。 */
-    fun setLanes(provider: String, n: Int) { lanes[provider] = n.coerceAtLeast(1) }
+    fun setLanes(provider: String, n: Int) {
+        synchronized(laneLock) { lanes[provider] = n.coerceAtLeast(1) }
+    }
+
+    /** 批次开始：登记活跃批次，并把该渠道路数抬到至少 n（多个批次并发取最大值）。 */
+    fun beginBatch(provider: String, n: Int) {
+        synchronized(laneLock) {
+            activeBatches.computeIfAbsent(provider) {
+                java.util.concurrent.atomic.AtomicInteger(0)
+            }.incrementAndGet()
+            lanes[provider] = maxOf(lanes[provider] ?: 1, n.coerceAtLeast(1))
+        }
+    }
+
+    /** 批次结束：最后一个活跃批次退出时才把路数归 1。 */
+    fun endBatch(provider: String) {
+        synchronized(laneLock) {
+            val counter = activeBatches[provider] ?: return
+            if (counter.decrementAndGet() > 0) return
+            activeBatches.remove(provider)
+            lanes[provider] = 1
+        }
+    }
 
     /** 等闸门的上限：超过说明有孤儿请求占着路，抛 GateBusy 让调用方记「稍后重排」。 */
     const val GATE_WAIT_MS = 30_000L

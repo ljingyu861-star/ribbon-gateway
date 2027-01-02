@@ -28,6 +28,14 @@ class RibbonApp : Application() {
         RLog.attach(File(filesDir, "logs"))
         RLog.i("App", "Ribbon 网关启动")
 
+        // 首次启动自动生成 API Key：空 Key 会被网关当作「不鉴权」放行，
+        // 不能让「用户没点过生成 Key」成为默认的无保护状态。显式开启「无 Key 调用」除外。
+        runCatching {
+            if (!com.ribbon.gateway.data.ApiKeyStore.isNoKey(this)) {
+                com.ribbon.gateway.data.ApiKeyStore.getOrCreate(this)
+            }
+        }.onFailure { RLog.w("App", "初始化 API Key 失败: ${it.message}") }
+
         pool = com.ribbon.gateway.store.AccountPool.create(filesDir)
         groups = com.ribbon.gateway.store.RoutingGroupStore.create(filesDir)
         sticky = com.ribbon.gateway.store.StickySessionStore.create(filesDir)
@@ -82,8 +90,8 @@ class RibbonApp : Application() {
                 if (com.ribbon.gateway.data.NetworkPrefs.allowLan(this)) "0.0.0.0" else "127.0.0.1"
             },
             apiKey = {
-                if (com.ribbon.gateway.data.ApiKeyStore.isNoKey(this)) ""
-                else com.ribbon.gateway.data.ApiKeyStore.get(this)
+                // 非「无 Key 调用」时保证有 Key（缺失则即时生成），避免空串被当成不鉴权
+                com.ribbon.gateway.data.ApiKeyStore.getOrCreate(this)
             },
             modelVisible = { key -> com.ribbon.gateway.data.ModelPrefs.isVisible(this, key) },
         )

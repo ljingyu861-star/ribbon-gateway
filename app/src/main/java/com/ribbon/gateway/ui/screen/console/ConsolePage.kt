@@ -664,7 +664,7 @@ private fun HeroCard(
                 CcKeyValueRow(
                     tokens = tokens,
                     label = "API 密钥",
-                    value = "未设置（任何 Key 都能连）",
+                    value = "未设置(任何 Key 都能连)",
                 )
             } else {
                 CcKeyValueRow(
@@ -946,7 +946,7 @@ private fun GuideClientCard(
         if (apiKey.isEmpty() && anyKeyAccepted) {
             // 空 Key = 网关不校验：说清楚「任何 Key 都能连」，别写成「未配置」让人以为要去找 Key
             CcText(
-                text = "密钥：未设置（任何 Key 都能连）",
+                text = "密钥：未设置(任何 Key 都能连)",
                 style = tokens.caption,
                 color = tokens.textTertiary,
             )
@@ -1112,7 +1112,7 @@ private fun TokenCard(
     samples: Long,
 ) {
     WbCard(modifier = modifier, material = WbCardMaterial.Translucent) {
-        CcGroupTitle(tokens, "累计 token（本次运行）")
+        CcGroupTitle(tokens, "累计 token(本次运行)")
         CcText(
             text = formatTokenCount(total.toDouble()),
             style = tokens.stat,

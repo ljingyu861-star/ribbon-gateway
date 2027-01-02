@@ -224,7 +224,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                     return@withContext ChatResult.Failed(
                         code = resp.code,
                         kind = kind,
-                        message = kind.toDisplayText() + "（HTTP ${resp.code}）",
+                        message = kind.toDisplayText() + "(HTTP ${resp.code})",
                         raw = text,
                     )
                 }
@@ -302,14 +302,13 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
             .build()
         val resp = try { Http.client.newCall(req).execute() }
             catch (e: java.io.IOException) { throw com.ribbon.gateway.channel.RefreshFailure.Network(e.message ?: "网络错误") }
-        val text = resp.body?.string().orEmpty()
         val code = resp.code
-        resp.close()
+        val text = resp.use { it.body?.string().orEmpty() }
         // 裸 403 是接入层限流/拦截，判作废会把好账号标死；响应体带明确作废语义才认。
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录(上游返回 $code)")
             }
             RLog.w("AutoClawCN", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
             throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
@@ -395,9 +394,8 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 // 401 = 凭据失效；403 在对话路径是限流/策略拦截，这里同样不标失效；其它状态码也不算
                 return@withContext if (code == 401) {
@@ -607,7 +605,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 .put("device_id", deviceId)
             val (httpCode, text, loc) = postJson(EP_SMS_SEND, body, baseHeaders())
             if (httpCode !in 200..299) {
-                val hint = if (loc.isEmpty()) "" else "（被重定向到 $loc）"
+                val hint = if (loc.isEmpty()) "" else "(被重定向到 $loc)"
                 throw IllegalStateException("HTTP $httpCode$hint ${text.take(120)}".trim())
             }
             val root = runCatching { JSONObject(text) }.getOrNull()
@@ -643,7 +641,7 @@ object AutoClawCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 .put("device_id", deviceId)
             val (httpCode, text, loc) = postJson(EP_SMS_LOGIN, body, baseHeaders())
             if (httpCode !in 200..299) {
-                val hint = if (loc.isEmpty()) "" else "（被重定向到 $loc）"
+                val hint = if (loc.isEmpty()) "" else "(被重定向到 $loc)"
                 throw IllegalStateException("HTTP $httpCode$hint ${text.take(120)}".trim())
             }
             val root = runCatching { JSONObject(text) }.getOrNull()

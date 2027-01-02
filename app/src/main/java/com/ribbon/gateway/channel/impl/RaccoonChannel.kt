@@ -208,7 +208,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             val msg = o?.optString("message").orEmpty()
             error(when {
                 biz == 100006 -> "滑块验证校验失败，请重新完成滑块验证"
-                msg.isNotEmpty() -> "发送失败：$msg（HTTP $httpCode）"
+                msg.isNotEmpty() -> "发送失败：$msg(HTTP $httpCode)"
                 else -> "发送失败 HTTP $httpCode，请稍后重试"
             })
         }
@@ -249,7 +249,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             val msg = o?.optString("message").orEmpty()
             error(when {
                 biz == 200003 -> "登录态已过期，请重新登录"
-                msg.isNotEmpty() -> "登录失败：$msg（HTTP $httpCode）"
+                msg.isNotEmpty() -> "登录失败：$msg(HTTP $httpCode)"
                 else -> "登录失败 HTTP $httpCode，请稍后重试"
             })
         }
@@ -308,7 +308,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     return@withContext ChatResult.Failed(
                         code = resp.code,
                         kind = kind,
-                        message = kind.toDisplayText() + "（HTTP ${resp.code}）",
+                        message = kind.toDisplayText() + "(HTTP ${resp.code})",
                         raw = text,
                         retryAfter = resp.header("Retry-After"),
                     )
@@ -496,7 +496,7 @@ object RaccoonChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录(上游返回 $code)")
             }
             RLog.w("Raccoon", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
             throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")

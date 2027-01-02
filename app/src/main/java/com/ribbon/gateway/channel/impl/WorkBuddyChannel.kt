@@ -394,7 +394,7 @@ open class WorkBuddyBase(
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
+                throw com.ribbon.gateway.channel.RefreshFailure.TokenExpired("登录已失效，请重新登录(上游返回 $code)")
             }
             RLog.w("WorkBuddy", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
             throw com.ribbon.gateway.channel.RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
@@ -659,9 +659,8 @@ open class WorkBuddyBase(
             .build()
         try {
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 // 401 = 凭据失效；403 在对话路径是限流/策略拦截，这里同样不标失效；其它状态码也不算
                 return@withContext if (code == 401) {
@@ -755,9 +754,8 @@ open class WorkBuddyBase(
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) return@withContext null
             val o = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
             if (o.optInt("code", -1) != 0) return@withContext null
@@ -832,9 +830,8 @@ open class WorkBuddyBase(
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
             val claimResp = Http.client.newCall(claimReq).execute()
-            val claimText = claimResp.body?.string().orEmpty()
             val claimCode = claimResp.code
-            claimResp.close()
+            val claimText = claimResp.use { it.body?.string().orEmpty() }
             val claimO = runCatching { JSONObject(claimText) }.getOrNull()
             // 上游「今天已签到」走的是 HTTP 400 + 业务码 10001（两站实测一致），
             // 不是 2xx；先认业务码再判 HTTP，否则已签到会被误报成领取失败。

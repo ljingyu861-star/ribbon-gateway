@@ -499,7 +499,7 @@ private fun GroupDetailScreen(
                 }
                 Spacer(Modifier.height(WbTheme.dimens.md))
                 ChText(
-                    text = "数字小的先试（P 值越小越优先）；均衡策略按权重分配。",
+                    text = "数字小的先试(P 值越小越优先)；均衡策略按权重分配。",
                     style = WbTheme.type.micro,
                     color = WbTheme.colors.textTertiary,
                     maxLines = 2,

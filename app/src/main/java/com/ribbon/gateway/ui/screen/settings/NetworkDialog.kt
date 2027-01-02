@@ -64,10 +64,14 @@ internal fun StNetworkDialog(
             onCheckedChange = { lan = it },
         )
         if (lan) {
-            val noKey = remember(context) { com.ribbon.gateway.data.ApiKeyStore.isNoKey(context) }
+            // Key 为空在网关侧等同于不校验（历史安装可能停留在这个状态），一并按无保护提示
+            val noKey = remember(context) {
+                val store = com.ribbon.gateway.data.ApiKeyStore
+                store.isNoKey(context) || store.get(context).isEmpty()
+            }
             StNote(
                 if (noKey) {
-                    "已关闭 Key 校验：同一 WiFi 下的任何设备都能直接调用网关，用你的账号额度"
+                    "当前未启用 Key 校验：同一 WiFi 下的任何设备都能直接调用网关，用你的账号额度"
                 } else {
                     "同一 WiFi 下的其他设备将能访问网关，仍需 API Key"
                 },
@@ -92,6 +96,9 @@ internal fun StNetworkDialog(
             enabled = portOk,
             onPrimary = {
                 val p = parsedPort ?: return@StDialogButtons
+                // 开局域网前确保持有 Key（除非用户显式开启「无 Key 调用」），
+                // 否则"仍需 API Key"的提示与实际放行策略不一致
+                if (lan) com.ribbon.gateway.data.ApiKeyStore.getOrCreate(context)
                 NetworkPrefs.setPort(context, p)
                 NetworkPrefs.setAllowLan(context, lan)
                 val changed = p != oldPort || lan != oldLan

@@ -119,12 +119,16 @@ object GatewayService {
             }
         }.onFailure { RLog.w("KeepAlive", "停保活失败：" + (it.message ?: "")) }
         releaseKeepAliveLocks()
-        // 停止时把节流中的统计、会话映射与账号池落盘
-        runCatching { com.ribbon.gateway.data.DailyLogStore.flush() }
-        runCatching {
-            if (::stickyStore.isInitialized) stickyStore.flush()
-        }
-        runCatching { com.ribbon.gateway.store.AccountStore.get(context).save() }
+        // 停止时把节流中的统计、会话映射与账号池落盘。
+        // 这些写盘（账号多时序列化+写文件）不能放在调用方线程上——stop 通常由 UI 主线程触发。
+        val appCtx = context.applicationContext
+        Thread({
+            runCatching { com.ribbon.gateway.data.DailyLogStore.flush() }
+            runCatching {
+                if (::stickyStore.isInitialized) stickyStore.flush()
+            }
+            runCatching { com.ribbon.gateway.store.AccountStore.get(appCtx).save() }
+        }, "gateway-stop-persist").apply { isDaemon = true }.start()
         notifyStateChanged()
     }
 

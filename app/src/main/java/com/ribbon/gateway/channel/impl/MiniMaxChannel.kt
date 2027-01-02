@@ -246,7 +246,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 ChatResult.Failed(
                     code = if (ok) 400 else code,
                     kind = kind,
-                    message = kind.toDisplayText() + "（HTTP $code）",
+                    message = kind.toDisplayText() + "(HTTP $code)",
                     raw = text,
                 )
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -711,9 +711,8 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) return@withContext emptyList()
             val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext emptyList()
             val models = parseModels(root)
@@ -793,9 +792,8 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .get()
                 .build()
             val resp = Http.client.newCall(req).execute()
-            val text = resp.body?.string().orEmpty()
             val code = resp.code
-            resp.close()
+            val text = resp.use { it.body?.string().orEmpty() }
             if (code !in 200..299) {
                 // 401 = 凭据失效；403 在对话路径是限流/策略拦截，这里同样不标失效；其它状态码也不算
                 return@withContext if (code == 401) {
@@ -868,9 +866,8 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .get()
                 .build()
             val statusResp = Http.client.newCall(statusReq).execute()
-            val statusText = statusResp.body?.string().orEmpty()
             val statusCode = statusResp.code
-            statusResp.close()
+            val statusText = statusResp.use { it.body?.string().orEmpty() }
             if (statusCode !in 200..299) {
                 return@withContext CheckinResult.Failed("查状态失败 HTTP $statusCode")
             }
@@ -891,9 +888,8 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                 .post("{}".toRequestBody(JSON_MEDIA))
                 .build()
             val claimResp = Http.client.newCall(claimReq).execute()
-            val claimText = claimResp.body?.string().orEmpty()
             val claimCode = claimResp.code
-            claimResp.close()
+            val claimText = claimResp.use { it.body?.string().orEmpty() }
             if (claimCode !in 200..299) {
                 return@withContext CheckinResult.Failed("领取失败 HTTP $claimCode")
             }
@@ -973,7 +969,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         if (code !in 200..299) {
             val verdict = com.ribbon.gateway.channel.RefreshVerdict.of(code, text)
             if (verdict == com.ribbon.gateway.channel.RefreshVerdict.Verdict.EXPIRED) {
-                throw RefreshFailure.TokenExpired("登录已失效，请重新登录（上游返回 $code）")
+                throw RefreshFailure.TokenExpired("登录已失效，请重新登录(上游返回 $code)")
             }
             RLog.w("MiniMax", "续期失败 HTTP $code: ${text.take(120).redactForDisplay()}")
             throw RefreshFailure.Other("续期失败：上游返回格式异常，稍后自动重试；若持续出现请重新登录")
@@ -1068,7 +1064,7 @@ object MiniMaxChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
         }
         val code = resp.code
         val text = resp.use { it.body?.string().orEmpty() }
-        if (code !in 200..299) throw IllegalStateException("设备码申请失败（HTTP $code）")
+        if (code !in 200..299) throw IllegalStateException("设备码申请失败(HTTP $code)")
 
         val o = runCatching { JSONObject(text) }.getOrElse {
             throw IllegalStateException("设备码响应不是 JSON")

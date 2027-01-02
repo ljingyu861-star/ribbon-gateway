@@ -465,7 +465,7 @@ private fun AccountWorkbench(
                                 .padding(vertical = WbTheme.dimens.xs),
                         ) {
                             ChText(
-                                text = "API Key（点击复制）",
+                                text = "API Key(点击复制)",
                                 style = WbTheme.type.body,
                                 color = WbTheme.colors.textPrimary,
                                 maxLines = 1,

@@ -347,7 +347,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
                         RLog.w("Dumate", "对话 200 但返回错误体: ${text.take(200).redactForDisplay()}")
                         return ChatResult.Failed(
                             code = 200, kind = kind,
-                            message = kind.toDisplayText() + "（HTTP 200）", raw = text)
+                            message = kind.toDisplayText() + "(HTTP 200)", raw = text)
                     }
                     return ChatResult.Streaming(
                         stream = text.byteInputStream(Charsets.UTF_8),

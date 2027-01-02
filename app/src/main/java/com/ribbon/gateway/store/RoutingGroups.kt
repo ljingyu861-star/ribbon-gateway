@@ -149,12 +149,20 @@ class RoutingGroupStore(private val file: File) {
         }.getOrDefault(false)
     }
 
-    fun all(): List<RoutingGroup> = groups.values.sortedBy { it.id }
+    /** 排好序的只读快照缓存：请求热路径（Router.resolve）每个请求都调 all()，不能每次排序。 */
+    @Volatile
+    private var sortedCache: List<RoutingGroup>? = null
+
+    fun all(): List<RoutingGroup> = sortedCache ?: synchronized(writeLock) {
+        sortedCache ?: groups.values.sortedBy { it.id }.also { sortedCache = it }
+    }
+
     fun find(id: String): RoutingGroup? = groups[id]?.takeIf { it.enabled }
 
     /** 写成功返回 true；失败回滚内存并返回 false。 */
     fun put(group: RoutingGroup): Boolean = synchronized(writeLock) {
         val prev = groups.put(group.id, group)
+        sortedCache = null
         if (save()) return@synchronized true
         if (prev == null) groups.remove(group.id) else groups[group.id] = prev
         false
@@ -163,6 +171,7 @@ class RoutingGroupStore(private val file: File) {
     /** 删除成功返回 true；写盘失败回滚内存。组不存在无需写盘，返回 true。 */
     fun remove(id: String): Boolean = synchronized(writeLock) {
         val prev = groups.remove(id) ?: return@synchronized true
+        sortedCache = null
         if (save()) return@synchronized true
         groups[id] = prev
         false

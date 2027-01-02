@@ -22,6 +22,12 @@ class Forwarder {
     /** 非流式聚合上限：整段 JSON 与 SSE 聚合正文共用 32MB，超出即中止防 OOM。 */
     private val maxAggregateBytes = 32L * 1024L * 1024L
 
+    /**
+     * 单条流式请求的硬上限（1 小时）：正常对话远达不到，但上游若持续发心跳/慢速数据
+     * 却永不结束，没有上限就会永久占住 worker（池只有 64 个）。
+     */
+    private val maxStreamDurationMs = 60L * 60L * 1000L
+
     /** 上游响应超过聚合上限。 */
     private class ResponseTooLarge : java.io.IOException("上游响应超过大小上限")
 
@@ -218,7 +224,7 @@ class Forwarder {
                     } catch (e: ResponseTooLarge) {
                         runCatching { result.stream.close() }
                         RLog.w("Forwarder", "上游非流式响应超过 32MB 上限，已中止")
-                        return ForwardOutcome(false, 502, reason = "上游响应超过大小上限（32MB），已中止")
+                        return ForwardOutcome(false, 502, reason = "上游响应超过大小上限(32MB)，已中止")
                     } catch (e: Exception) {
                         runCatching { result.stream.close() }
                         RLog.e("Forwarder", "读取非流式响应失败", e)
@@ -236,9 +242,11 @@ class Forwarder {
                     if (errPayload != null) {
                         return ForwardOutcome(false, errPayload.third, errPayload.first, errPayload.second)
                     }
-                    // 空体或非 JSON：不能当成功正文交给客户端
-                    if (parsed == null) {
-                        return ForwardOutcome(false, 502, reason = "上游返回了无法识别的内容")
+                    // 空体、非 JSON、或缺少 choices 的其它 JSON（如 {"code":0,"data":...}）：
+                    // 都不能当成功正文交给客户端。否则网关会把它当成功、清掉账号错误与
+                    // 模型不可用缓存，还把非法 completion 原样返回给调用方。
+                    if (parsed == null || parsed.optJSONArray("choices") == null) {
+                        return ForwardOutcome(false, 502, reason = "上游返回了无法识别的响应：缺少 choices")
                     }
                     val usage = parsed.optJSONObject("usage")?.let { Usage.from(it) }
                     try {
@@ -328,6 +336,15 @@ class Forwarder {
                         }
                     },
                     idleMs, (idleMs / 2L).coerceAtLeast(1_000L),
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                )
+                // 单条流的绝对上限：持续有心跳/慢速数据但永不结束的上游连接也不能永久占 worker
+                val maxDurationWatchdog = timeoutScheduler.schedule(
+                    {
+                        RLog.w("Forwarder", "流式请求超过 ${maxStreamDurationMs / 60_000} 分钟上限，主动关流")
+                        runCatching { result.stream.close() }
+                    },
+                    maxStreamDurationMs,
                     java.util.concurrent.TimeUnit.MILLISECONDS,
                 )
                 // 给客户端的心跳：上游思考期给客户端的是空白，客户端/代理的空闲超时
@@ -469,6 +486,7 @@ class Forwarder {
                     heartbeatStop.set(true)
                     heartbeatThread.interrupt()
                     idleWatchdog?.cancel(false)
+                    maxDurationWatchdog?.cancel(false)
                     writeWatchdog?.cancel(false)
                     streamCloseOnCancel?.dispose()
                     runCatching { result.stream.close() }
@@ -532,7 +550,7 @@ class Forwarder {
                 // 标本地未完成（errorKind=null），committed=true，由调用方只收口不重试。
                 var truncatedReason = ""
                 if (ending == StreamEnding.End.TRUNCATED) {
-                    truncatedReason = "上游流截断（未收到 [DONE]）"
+                    truncatedReason = "上游流截断(未收到 [DONE])"
                     RLog.w("Forwarder", truncatedReason)
                 }
                 // 流没有正常结束（截断或中断）：关连接前给客户端写一个错误帧，
@@ -714,7 +732,7 @@ class Forwarder {
                 }
                 if (aggregateBytes > maxAggregateBytes) {
                     RLog.w("Forwarder", "上游 SSE 聚合超过 32MB 上限，已中止")
-                    return ForwardOutcome(false, 502, reason = "上游响应超过大小上限（32MB），已中止")
+                    return ForwardOutcome(false, 502, reason = "上游响应超过大小上限(32MB)，已中止")
                 }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -729,7 +747,7 @@ class Forwarder {
         }
         // EOF 但没 [DONE] = 截断：不算成功；聚合尚未写客户端，可 failover
         if (!doneSeen && choices.values.none { it.finishReason.isNotEmpty() }) {
-            return ForwardOutcome(false, 502, reason = "上游流截断（未收到 [DONE]）")
+            return ForwardOutcome(false, 502, reason = "上游流截断(未收到 [DONE])")
         }
         val hasContent = choices.values.any {
             it.content.isNotEmpty() || it.reasoning.isNotEmpty() || it.tools.isNotEmpty()
