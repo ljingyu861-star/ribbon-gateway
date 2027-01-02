@@ -146,19 +146,6 @@ class RefreshScheduler(
         synchronized(queueLock) { queue.clear() }
     }
 
-    /** 立即续期一次；成功后调用方用新到期时间再 [arm]。 */
-    suspend fun refreshNow(accountUid: String) {
-        val slot = slots.getOrPut(accountUid) { Slot() }
-        val gen = synchronized(slot) {
-            slot.generation++
-            slot.retryCount = 0
-            slot.job?.cancel()
-            slot.job = null
-            slot.generation
-        }
-        runOnce(accountUid, slot, gen)
-    }
-
     /** 已到窗口的账号立即续期；未来窗口保留原有随机抖动。 */
     private fun firstDelayMs(triggerAt: Long, nowMs: Long): Long {
         if (triggerAt <= nowMs) return 0L

@@ -496,6 +496,11 @@ class AccountStore(
         // 一次性 refresh_token 用一次就作废：写回后立刻落盘，进程被杀也不丢
         if (policyOf(acc.provider)?.oneShot == true) pool.save()
         logRenew(acc, ok = true)
+        // 续期成功后统一重挂调度：手动续期、401 当场续期（renewAfterAuthInvalid）、
+        // 批量/唤醒续期都汇到这里。原先只有批量/唤醒/状态页在外部补了 arm，
+        // 手动与 401 路径漏挂——调度器仍按旧 expiresAt 排队，会立刻再触发一次多余续期
+        // （oneShot 渠道会白耗一张票）。scheduler 为空（未启动自动续期）时 armAutoRenew 直接返回。
+        armAutoRenew(merged, queryCredits = false)
         return merged
     }
 
