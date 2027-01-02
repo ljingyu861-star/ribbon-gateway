@@ -204,16 +204,17 @@ class Breakers {
     /**
      * 全局状态版本：任一熔断器发生状态转换、或有熔断器被加入/移除时 +1。
      * 界面把它放进 remember key，状态变了列表才会重算文案与排序。
+     * 用原子计数：clear/resetAll/创建回调可能来自不同线程，volatile ++ 会丢更新。
      */
-    @Volatile
-    var revision: Long = 0L
-        private set
+    private val revisionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    val revision: Long get() = revisionCounter.get()
 
     fun breakerFor(provider: String, uid: String): CircuitBreaker =
         // computeIfAbsent 对同一 key 原子：并发首次访问不会各建一个实例再丢掉其中一个
         breakers.computeIfAbsent("$provider/$uid") {
             // 不再在创建时冻结偏好：CircuitBreaker 每次判定时实时读 StrategyPrefs
-            CircuitBreaker(onTransition = { revision++ }).also { revision++ }
+            CircuitBreaker(onTransition = { revisionCounter.incrementAndGet() })
+                .also { revisionCounter.incrementAndGet() }
         }
 
     /** 快照：key（provider/uid）、状态、剩余冷却毫秒。 */
@@ -223,7 +224,7 @@ class Breakers {
 
     /** 清除某账号的熔断器（重新登录后调用）。 */
     fun clear(provider: String, uid: String) {
-        if (breakers.remove("$provider/$uid") != null) revision++
+        if (breakers.remove("$provider/$uid") != null) revisionCounter.incrementAndGet()
     }
 
     /**
@@ -235,7 +236,7 @@ class Breakers {
     fun resetAll() {
         if (breakers.isNotEmpty()) {
             breakers.clear()
-            revision++
+            revisionCounter.incrementAndGet()
         }
     }
 

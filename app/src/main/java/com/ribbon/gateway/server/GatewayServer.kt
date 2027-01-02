@@ -1157,7 +1157,7 @@ class GatewayServer(
                     } else "稍后自动恢复"
                     writeJson(out, 503, errorJson("no_available_account",
                         if (allNoCredits) "所有账号都无额度(上游返回 0)，充值或等上游发放后再试"
-                        else "所有账号暂时不可用(部分被上游限流，部分连续失败被暂停)，" +
+                        else "所有账号暂时不可用(限流/熔断/风控/冷却中)，" +
                             "$recoverHint；可到「问题账号」页查看"))
                     return
                 }

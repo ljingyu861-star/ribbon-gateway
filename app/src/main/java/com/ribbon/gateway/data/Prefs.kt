@@ -29,7 +29,8 @@ object NetworkPrefs {
 
     /**
      * 调试接口（/v1/debug/ 下）是否开启。默认关。
-     * 开启后也只接受本机回环地址的请求——见 GatewayServer 的来源校验。
+     * 开启后也需要 API Key（「无 Key 调用」除外），且只接受本机回环地址——
+     * 见 GatewayServer 的鉴权与来源校验。
      */
     fun debugApi(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_DEBUG, false)
 

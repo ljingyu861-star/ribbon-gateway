@@ -415,13 +415,17 @@ object TaskRunner {
     }
 
     private fun emit(run: Run) {
+        // 先在锁内取监听器快照，锁外回调：监听器里若再调 observe/progress 等需要
+        // 同一把锁的方法，持锁回调会自死锁。
+        val progress: TaskProgress
+        val targets: List<(TaskProgress) -> Unit>
         synchronized(lock) {
-            val progress = progressOf(run)
-            val targets = listeners[run.id]?.toList().orEmpty()
-            for (target in targets) {
-                runCatching { target(progress) }.onFailure {
-                    RLog.w("TaskRunner", "任务进度回调失败: ${it.message}")
-                }
+            progress = progressOf(run)
+            targets = listeners[run.id]?.toList().orEmpty()
+        }
+        for (target in targets) {
+            runCatching { target(progress) }.onFailure {
+                RLog.w("TaskRunner", "任务进度回调失败: ${it.message}")
             }
         }
     }
