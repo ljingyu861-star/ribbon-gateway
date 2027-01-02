@@ -128,12 +128,13 @@ private fun nextRenewSummary(
     wakeOn: Boolean,
 ): String {
     if (list.isEmpty()) return "下次续期：无账号"
-    // 最近一批有失败时按计数区分：部分失败到点再试，全部失败需重新登录
+    // 失败文案与续期调度口径对齐：只有 TokenExpired 才标 authInvalid 需重登，
+    // 网络/5xx 失败调度器会按退避自动重试——不能因为「全部失败」就让用户去重登几十个号。
     if (lastBatch.anyFailed) {
         // 单号渠道用单号句式
-        if (lastBatch.total <= 1) return "下次续期：上次续期未成功，需重新登录"
+        if (lastBatch.total <= 1) return "下次续期：上次续期未成功，到点会再试(已标失效需重新登录)"
         return if (lastBatch.allFailed) {
-            "下次续期：上次 " + lastBatch.total + " 个号全部未成功，需重新登录"
+            "下次续期：上次 " + lastBatch.total + " 个号全部未成功，到点会再试(已标失效需重新登录)"
         } else {
             "下次续期：上次 " + lastBatch.total + " 个号里 " + lastBatch.failed +
                 " 个未成功，到点会再试"
