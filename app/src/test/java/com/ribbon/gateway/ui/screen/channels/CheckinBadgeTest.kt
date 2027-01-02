@@ -41,4 +41,16 @@ class CheckinBadgeTest {
         // 失败后重试成功的场景：成功优先
         assertEquals(CheckinBadge.SIGNED, CheckinBadge.decide(true, today, today))
     }
+    @Test
+    fun `上次查到已签时 stale 查询失败不显签到失败`() {
+        // 用户实测：卡片同时出现「已签 · 待确认」和「签到失败」，矛盾
+        assertEquals(CheckinBadge.SIGNED, CheckinBadge.decideForBadge(lastKnownCheckedIn = true, failedAtDay = today, today))
+        assertEquals(CheckinBadge.SIGNED, CheckinBadge.decideForBadge(true, null, today))
+    }
+
+    @Test
+    fun `没签过且今天失败才显签到失败`() {
+        assertEquals(CheckinBadge.FAILED, CheckinBadge.decideForBadge(false, today, today))
+        assertEquals(CheckinBadge.WAITING, CheckinBadge.decideForBadge(false, null, today))
+    }
 }

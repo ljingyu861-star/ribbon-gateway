@@ -23,10 +23,18 @@ enum class CheckinBadge {
          * @param failedAtDay 最近一次签到失败发生在哪一天（yyyy-MM-dd），没有记录为 null
          * @param today 今天的日期键
          */
+        /** [checkedInToday] 为 true 时无论 [failedAtDay]（stale 查询失败）都算已签。 */
         fun decide(checkedInToday: Boolean, failedAtDay: String?, today: String): CheckinBadge = when {
             checkedInToday -> SIGNED
             failedAtDay != null && failedAtDay == today -> FAILED
             else -> WAITING
         }
+
+        /**
+         * 卡片徽标用：上次查到已签就算已签，不因这次查询失败（stale）降成「签到失败」。
+         * 原来 stale 时不认已签，今天再有失败记录就显「签到失败」，与 infoLine「已签 · 待确认」矛盾。
+         */
+        fun decideForBadge(lastKnownCheckedIn: Boolean, failedAtDay: String?, today: String): CheckinBadge =
+            if (lastKnownCheckedIn) SIGNED else decide(false, failedAtDay, today)
     }
 }
