@@ -170,15 +170,36 @@ fun ErrorKind.toDisplayText(): String = when (this) {
     ErrorKind.Unknown -> "未知错误"
 }
 
-/** 可能携带凭据的 JSON 键：进用户可见文案前一律打码。 */
+/** 可能携带凭据的字段名（展开到正则里）。 */
+private const val SENSITIVE_KEYS =
+    "token|secret|cookie|refresh_token|access_token|device_id|api_?key|x-api-key|password|passwd|authorization"
+
+/** JSON/文本里带引号的敏感键值：`"access_token":"eyJ..."` → 打码。 */
 private val SENSITIVE_KEY_VALUE = Regex(
-    "\"?(token|secret|cookie|refresh_token|access_token|device_id)\"?\\s*[:=]\\s*\"[^\"]*\"",
+    "\"?($SENSITIVE_KEYS)\"?\\s*[:=]\\s*\"[^\"]*\"",
+    RegexOption.IGNORE_CASE,
+)
+
+/** 无引号形式（URL 查询串 / 表单 / 头文本）：`token=abc12345678` → 打码。只认 8 位以上 token 形状，避免误伤中文文案。 */
+private val SENSITIVE_UNQUOTED = Regex(
+    "\"?($SENSITIVE_KEYS)\"?\\s*[:=]\\s*([A-Za-z0-9._\\-+/%=]{8,})",
+    RegexOption.IGNORE_CASE,
+)
+
+/** 裸 Bearer 头文本：`Bearer eyJ...` → `Bearer <redacted>`。 */
+private val BEARER_TOKEN = Regex(
+    "(Bearer)\\s+([A-Za-z0-9._\\-+/=]{8,})",
     RegexOption.IGNORE_CASE,
 )
 
 /**
  * 把上游响应里可能带凭据的键值打码（`access_token":"eyJ..."` → `access_token:<redacted>`），
  * 再用于用户可见的失败文案 / 错误快照。原文仍完整进 RLog.w，这里只影响展示层。
+ *
+ * 覆盖三类：带引号键值、无引号键值（URL 查询/表单/头文本）、裸 Bearer 令牌。
+ * 顺序：先引号形式（值可能含空格），再 Bearer，最后无引号形式（前两步的红字 `<redacted>` 不会被它二次命中）。
  */
 internal fun String.redactForDisplay(): String =
     replace(SENSITIVE_KEY_VALUE) { m -> m.groupValues[1] + ":<redacted>" }
+        .replace(BEARER_TOKEN) { m -> m.groupValues[1] + " <redacted>" }
+        .replace(SENSITIVE_UNQUOTED) { m -> m.groupValues[1] + ":<redacted>" }
