@@ -65,7 +65,11 @@ class Router(
                 }
             }
         }
+        // 索引按构建时刻的 usable 集合建立；账号过期是随时间发生的，不经过 pool 变更，
+        // 不会触发 modelRevision 重建。查询出口再按当前时间过滤一次，避免把已过期账号
+        // 当成该模型的可用候选（否则裸名解析会返回非空 provider，一路走到 503 而不是 404）。
         return index[model.lowercase()].orEmpty()
+            .filter { it.isUsable(com.ribbon.gateway.core.TimeSource.millis()) }
     }
 
     /** 把候选按策略预排序一次，供故障转移游标顺序消费。 */
