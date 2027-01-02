@@ -7,7 +7,8 @@ import com.ribbon.gateway.core.RLog
 
 /**
  * 开机自启接收器：重启后按开关恢复网关、悬浮保活与闹钟。
- * KEY_BOOT_START 总闸；KEY_FLOATING 控网关+悬浮；KEY_ALARM_TASK / 渠道唤醒续期控闹钟。
+ * KEY_BOOT_START 总闸（未手动停过网关时，开机恢复网关）；KEY_FLOATING 控隐形保活；
+ * KEY_ALARM_TASK 控定时唤醒闹钟。手动关过网关(isUserStopped)时不会拉起网关。
  * BOOT_COMPLETED 在部分 ROM 需「自启动管理」放行；强行停止后收不到广播。
  */
 class BootReceiver : BroadcastReceiver() {

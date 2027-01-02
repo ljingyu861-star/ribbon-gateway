@@ -229,7 +229,7 @@ private fun KaSwitchGroup(
         StRowGap()
         StSwitchRow(
             title = "定时唤醒后台续期",
-            hint = "App 被划掉后仍按点续期快过期的凭据",
+            hint = "按点唤醒：把没运行的网关拉起来(手动关过不拉)，并续期快过期的凭据",
             checked = snap.alarmTask,
             onCheckedChange = { on ->
                 val prev = KeepAlivePrefs.getBool(context, KeepAlivePrefs.KEY_ALARM_TASK, false)
@@ -284,7 +284,7 @@ private fun KaSwitchGroup(
         // 开机自启开关：BootReceiver 读同一个键
         StSwitchRow(
             title = "开机自启",
-            hint = "重启手机后自动恢复网关",
+            hint = "重启手机后自动恢复网关(手动关过网关则不拉起)",
             checked = snap.bootStart,
             onCheckedChange = { on ->
                 KeepAlivePrefs.setBool(context, KeepAlivePrefs.KEY_BOOT_START, on)
