@@ -335,7 +335,7 @@ class GatewayServer(
                 // 「无 Key 调用」模式下 apiKey() 返回空串，authorized 放行）
                 val routePath = if (path.length > 1 && path.endsWith("/")) path.dropLast(1) else path
                 if (routePath.startsWith("/v1/") && !authorized(headers)) {
-                    writeJson(output, 401, errorJson("invalid_api_key", "缺少或错误的 API Key"))
+                    writeJson(output, 401, errorJson("invalid_request_error", "缺少或错误的 API Key", code = "invalid_api_key"))
                     return
                 }
 
@@ -471,7 +471,7 @@ class GatewayServer(
                 if (resolution.candidates.isEmpty()) {
                     // 无渠道提供该模型 → 404；有渠道但账号全不可用 → 503
                     if (resolution.provider == null) {
-                        writeJson(out, 404, errorJson("model_not_found", "没有渠道提供模型「$modelRaw」"))
+                        writeJson(out, 404, errorJson("invalid_request_error", "没有渠道提供模型「$modelRaw」", code = "model_not_found"))
                     } else if (resolution.group != null) {
                         writeJson(out, 503, errorJson("no_available_account",
                             "路由组「${resolution.group.displayName}」内没有可用账号"))
@@ -1197,19 +1197,27 @@ class GatewayServer(
                 runtime.noteRequestOutcome(false, finalOutcome.reason)
                 // 客户端已断开：不再尝试往关闭的连接写错误响应，避免制造无意义的写失败日志
                 if (finalOutcome.aborted || socket.isClosed) return
-                // 全部尝试失败且未写客户端：写最终错误
-                val type = finalOutcome.errorKind?.name?.lowercase() ?: when {
+                // 全部尝试失败且未写客户端：写最终错误。
+                // OpenAI 兼容约定：error.type 供 SDK 按类型分支（rate_limit_error 等），
+                // 原来直接塞内部枚举名小写（"ratelimited"），官方 SDK 认不出来；
+                // code 保留内部标识，兼顾已有按 code 读值的调用方。
+                val internalCode = finalOutcome.errorKind?.name?.lowercase() ?: when {
                     finalOutcome.httpCode == 501 -> "not_implemented"
-                    // 本地闸门/排队失败无 errorKind，按限流语义报
-                    // 本地闸门/排队满不是上游限流：type 用 server_busy（与线程池满 503 一致），
-                    // 避免 SDK 按上游 rate_limited 做退避
                     finalOutcome.httpCode == 429 -> "server_busy"
                     finalOutcome.httpCode == 504 -> "timeout"
-                    // 空等预算用完：没有立即可用的号
                     finalOutcome.httpCode == 503 -> "no_available_account"
                     else -> "upstream_error"
                 }
-                writeJson(out, finalOutcome.httpCode, errorJson(type, finalOutcome.reason))
+                val openAiType = when (finalOutcome.errorKind) {
+                    ErrorKind.AuthInvalid -> "authentication_error"
+                    ErrorKind.RateLimited, ErrorKind.ModelRateLimited -> "rate_limit_error"
+                    ErrorKind.Quota -> "insufficient_quota"
+                    ErrorKind.ParamError, ErrorKind.ClientFingerprint, ErrorKind.ModelGone ->
+                        "invalid_request_error"
+                    ErrorKind.PolicyBlocked -> "permission_error"
+                    else -> internalCode
+                }
+                writeJson(out, finalOutcome.httpCode, errorJson(openAiType, finalOutcome.reason, internalCode))
             }
             path == "/v1/models" && method == "GET" -> {
                 // 汇总 ModelCatalog，输出 OpenAI 兼容的 /v1/models 形状；
@@ -1403,12 +1411,12 @@ class GatewayServer(
         out.flush()
     }
 
-    private fun errorJson(type: String, message: String): JSONObject =
+    private fun errorJson(type: String, message: String, code: String = type): JSONObject =
         JSONObject().put("error", JSONObject()
             .put("message", message)
             .put("type", type)
             .put("param", JSONObject.NULL)
-            .put("code", type))
+            .put("code", code))
 
     // 覆盖网关与 Forwarder.httpCodeOf 会产出的全部状态码（402/403/504 之前缺失，
     // 导致状态行拼成 HTTP/1.1 403 Unknown）；未列出的上游错误码用通用 HTTP/1.1 状态短语。
