@@ -466,7 +466,10 @@ class GatewayServer(
 
                 // 该模型在这个渠道最近被确认「上游不提供」（连续两个号都不可用）：
                 // 5 分钟内直接收口，不再白试号。上游恢复后最多 5 分钟自动放开。
+                // 只对「候选全部属于同一渠道」的情况整单早退；裸名跨渠道候选继续走游标，
+                // 游标里本就有按 next.provider 过滤 modelGoneCache 的逻辑，不能因第一个渠道挂了误杀其它渠道。
                 if (resolution.group == null && resolution.provider != null &&
+                    resolution.candidates.all { it.provider == resolution.provider } &&
                     modelGoneCache.isGone(resolution.provider, resolution.model, com.ribbon.gateway.core.TimeSource.millis())
                 ) {
                     val label = com.ribbon.gateway.channel.ChannelRegistry.labelOf(resolution.provider)

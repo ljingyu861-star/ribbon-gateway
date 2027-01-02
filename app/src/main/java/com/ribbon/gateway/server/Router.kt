@@ -319,7 +319,9 @@ class Router(
 
     /** 该账号本次请求要用的上游 model：组命中时取对应成员的 model，否则用解析结果。 */
     fun modelFor(account: Account, resolution: Resolution): String {
-        val group = resolution.group ?: return resolution.model
+        // 非组：同样优先取该账号自己缓存里的真实写法。裸模型名跨渠道命中时，
+        // resolution.model 只是第一个候选账号的写法，其它渠道大小写/完整 id 可能不同。
+        val group = resolution.group ?: return cachedModel(account, resolution.model) ?: resolution.model
         val now = com.ribbon.gateway.core.TimeSource.millis()
         // 该账号在组内可用的成员：同渠道、未处于模型冷却中；均衡策略排除 weight=0。
         // 不要求「knownModels 记录过这个模型名」——那只是拉没拉过模型表，
