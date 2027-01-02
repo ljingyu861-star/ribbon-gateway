@@ -899,12 +899,14 @@ private fun AddMembersDialog(
                     }.awaitAll()
                 }
                 for (r in results) {
-                    if (r.first != null) {
+                    val ok = r.first
+                    if (ok != null) {
                         // Quad.first 自带类型 Pair<String, LinkedHashMap<...>>?，
                         // 直接加进 out；再 `to` 一次会拼成嵌套 Pair 而类型不匹配。
-                        out.add(r.first!!)
+                        out.add(ok)
                     } else {
-                        bad.add(r.third!! to r.fourth!!)
+                        // 失败分支不假设 third/fourth 一定有值，避免 UI 协程里 NPE
+                        bad.add((r.third ?: "未知渠道") to (r.fourth ?: "未知原因"))
                     }
                 }
             }.onFailure { e ->
@@ -1238,8 +1240,9 @@ private suspend fun loadOneChannel(
             if (models.isNotEmpty()) { okName = chName; okModels = models }
             else { badName = chName; badReason = fail ?: "无可用模型" }
     }
+    val okPair = okName?.let { name -> okModels?.let { models -> name to models } }
     return Quad(
-        if (okName != null && okModels != null) okName!! to okModels!! else null,
+        okPair,
         okModels,
         badName,
         badReason,

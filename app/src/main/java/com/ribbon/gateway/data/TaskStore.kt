@@ -67,14 +67,21 @@ data class TaskAccountResult(
 
 /** 账号任务结果存储；与 AutoTaskPrefs 的展示日志分开。 */
 object TaskStore {
+    /** 旧版 SharedPreferences 名（迁移用）。 */
     private const val FILE = "account_task_results"
     private const val KEY_RESULTS = "results"
+    /** 现在的存储文件：filesDir 下的 JSON，tmp + rename 原子写。 */
+    private const val FILE_NAME = "account_task_results.json"
 
     private val lock = Any()
     private val records = LinkedHashMap<String, TaskAccountResult>()
 
     @Volatile
     private var appContext: Context? = null
+
+    /** 结果文件；attach 时确定。 */
+    @Volatile
+    private var file: java.io.File? = null
 
     /** 损坏内容未留档时阻止覆盖原偏好。 */
     @Volatile
@@ -84,7 +91,9 @@ object TaskStore {
     fun attach(context: Context) {
         synchronized(lock) {
             if (appContext != null) return
-            appContext = context.applicationContext
+            val app = context.applicationContext
+            appContext = app
+            file = java.io.File(app.filesDir, FILE_NAME)
             loadLocked()
             var recovered = false
             val now = TimeSource.millis()
@@ -139,8 +148,18 @@ object TaskStore {
     }
 
     private fun loadLocked() {
-        val text = appContext!!.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .getString(KEY_RESULTS, "").orEmpty()
+        val ctx = appContext ?: return
+        val target = file ?: return
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        // 文件不存在时读旧版 SharedPreferences，解析成功后落成文件并清旧键（一次性迁移）
+        val fromFile = target.exists()
+        val legacy = prefs.getString(KEY_RESULTS, "").orEmpty()
+        val text = if (fromFile) {
+            runCatching { target.readText(Charsets.UTF_8) }.getOrElse { e ->
+                RLog.e("TaskStore", "任务结果文件读取失败: ${e.message}")
+                ""
+            }
+        } else legacy
         if (text.isEmpty()) return
         runCatching {
             val arr = JSONArray(text)
@@ -152,12 +171,17 @@ object TaskStore {
         }.onFailure {
             records.clear()
             val backup = java.io.File(
-                appContext!!.filesDir,
+                ctx.filesDir,
                 "$FILE.corrupt-${System.currentTimeMillis()}.json",
             )
             val backedUp = runCatching { backup.writeText(text, Charsets.UTF_8) }.isSuccess
             if (!backedUp) writeBlocked = true
             RLog.e("TaskStore", "任务结果读取失败，损坏内容留档=$backedUp: ${it.message}")
+        }
+        if (!fromFile && legacy.isNotEmpty()) {
+            // 旧版数据已读进内存：立刻落成文件，并清掉 SharedPreferences 里的旧键
+            persistLocked()
+            prefs.edit().remove(KEY_RESULTS).apply()
         }
     }
 
@@ -175,22 +199,43 @@ object TaskStore {
     private fun schedulePersistLocked() {
         persistPending?.cancel(false)
         persistPending = persistTimer.schedule(
-            { synchronized(lock) { persistLocked() } },
+            {
+                // 锁内只做序列化快照，写盘在锁外：避免大账号量时把调用方线程一起卡住
+                val text = synchronized(lock) { snapshotLocked() }
+                if (text != null) writeSnapshot(text)
+            },
             500, java.util.concurrent.TimeUnit.MILLISECONDS,
         )
     }
 
-    private fun persistLocked() {
+    /** 调用方已持锁；返回要落盘的 JSON 文本，writeBlocked 时返回 null。 */
+    private fun snapshotLocked(): String? {
         if (writeBlocked) {
             RLog.e("TaskStore", "损坏任务结果尚未留档，本次保存已跳过")
-            return
+            return null
         }
         val arr = JSONArray()
         records.values.forEach { arr.put(it.toJson()) }
-        appContext!!.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_RESULTS, arr.toString())
-            .apply()
+        return arr.toString()
+    }
+
+    /** 调用方已持锁：立即落盘（attach 恢复中断态与旧数据迁移用）。 */
+    private fun persistLocked() {
+        snapshotLocked()?.let { writeSnapshot(it) }
+    }
+
+    /** tmp + rename 原子写；失败保留 tmp，不截断主文件。 */
+    private fun writeSnapshot(text: String) {
+        val target = file ?: return
+        runCatching {
+            val tmp = java.io.File(target.parentFile, target.name + ".tmp")
+            tmp.writeText(text, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                throw java.io.IOException("任务结果文件重命名失败，临时文件已保留")
+            }
+        }.onFailure {
+            RLog.e("TaskStore", "任务结果保存失败: ${it.message}")
+        }
     }
 
     private fun checkAttached() {

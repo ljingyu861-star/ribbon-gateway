@@ -279,9 +279,9 @@ class Router(
         if (alive.isEmpty()) return null
 
         // ② 粘性：开关开着且之前那个号还在、熔断放行就用它
-        val stickyOn = sticky != null && stickyEnabled()
-        if (sessionKey.isNotEmpty() && stickyOn) {
-            val prev = sticky!!.get(sessionKey)
+        val stickyStore = sticky
+        if (sessionKey.isNotEmpty() && stickyStore != null && stickyEnabled()) {
+            val prev = stickyStore.get(sessionKey)
             if (prev != null) {
                 val hit = alive.firstOrNull { keyOf(it) == prev }
                 if (hit != null &&

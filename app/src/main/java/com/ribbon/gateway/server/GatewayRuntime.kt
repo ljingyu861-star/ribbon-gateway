@@ -95,8 +95,15 @@ class GatewayRuntime {
 
     // ── 在途请求 ────────────────────────────────────────────────────
 
-    /** 在途（含刚结束仍处停留期的）请求。key = 自增 id。 */
-    private val inFlight = ConcurrentHashMap<Long, InFlight>()
+    /**
+     * 在途（含刚结束仍处停留期的）请求。key = 自增 id。
+     *
+     * LinkedHashMap + 一把锁：插入顺序即 id 顺序，超限时 O(1) 淘汰最老条目。
+     * 原实现是 ConcurrentHashMap + `keys.minOrNull()`，每次驱逐都要 O(n) 扫全表，
+     * 高并发下每个请求都要付这个代价；条目上限 200，锁竞争可以忽略。
+     */
+    private val inFlightLock = Any()
+    private val inFlight = LinkedHashMap<Long, InFlight>()
     private val nextInFlightId = java.util.concurrent.atomic.AtomicLong(0L)
 
     /**
@@ -113,7 +120,7 @@ class GatewayRuntime {
         candidateKeys: List<String> = emptyList(),
     ): Long {
         val id = nextInFlightId.incrementAndGet()
-        inFlight[id] = InFlight(
+        val entry = InFlight(
             providerId = providerId,
             model = model,
             accountUid = accountUid,
@@ -123,34 +130,42 @@ class GatewayRuntime {
             groupId = groupId,
             candidateKeys = candidateKeys,
         )
-        while (inFlight.size > MAX_IN_FLIGHT) {
-            inFlight.keys.minOrNull()?.let { inFlight.remove(it) }
+        synchronized(inFlightLock) {
+            inFlight[id] = entry
+            while (inFlight.size > MAX_IN_FLIGHT) {
+                val oldest = inFlight.keys.firstOrNull() ?: break
+                inFlight.remove(oldest)
+            }
         }
         return id
     }
 
     /** 更新在途请求的阶段（排队/已发出）。已结束的条目不再改。 */
     fun updateInFlightPhase(id: Long, phase: InFlightPhase) {
-        val cur = inFlight[id] ?: return
-        if (cur.endedAtMs != null) return
-        inFlight[id] = cur.copy(phase = phase)
+        synchronized(inFlightLock) {
+            val cur = inFlight[id] ?: return
+            if (cur.endedAtMs != null) return
+            inFlight[id] = cur.copy(phase = phase)
+        }
     }
 
     /** 标记请求结束。不改变开始时刻，只补结局。 */
     fun endInFlight(id: Long, outcome: InFlightOutcome, failReason: String = "") {
-        val cur = inFlight[id] ?: return
-        inFlight[id] = cur.copy(
-            endedAtMs = TimeSource.millis(),
-            outcome = outcome,
-            failReason = failReason,
-        )
+        synchronized(inFlightLock) {
+            val cur = inFlight[id] ?: return
+            inFlight[id] = cur.copy(
+                endedAtMs = TimeSource.millis(),
+                outcome = outcome,
+                failReason = failReason,
+            )
+        }
     }
 
     /**
      * 在途快照（含停留期内的已结束条目：成功 1.5s、失败 8s）。
      * 过期条目在这里顺带清理。
      */
-    fun inFlightSnapshot(): List<InFlight> {
+    fun inFlightSnapshot(): List<InFlight> = synchronized(inFlightLock) {
         val now = TimeSource.millis()
         val iter = inFlight.entries.iterator()
         while (iter.hasNext()) {
@@ -159,11 +174,13 @@ class GatewayRuntime {
             val keep = if (e.outcome == InFlightOutcome.FAILED) FAILED_RETENTION_MS else SUCCESS_RETENTION_MS
             if (now - ended > keep) iter.remove()
         }
-        return inFlight.values.toList()
+        inFlight.values.toList()
     }
 
     /** 仅仍在途的条目数（不含停留期内的已结束条目）。 */
-    fun inFlightLiveCount(): Int = inFlight.values.count { it.endedAtMs == null }
+    fun inFlightLiveCount(): Int = synchronized(inFlightLock) {
+        inFlight.values.count { it.endedAtMs == null }
+    }
 
     // ── 状态更新（由 GatewayServer 调用） ────────────────────────────
 

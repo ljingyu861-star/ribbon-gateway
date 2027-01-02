@@ -464,7 +464,11 @@ fun rememberReduceMotion(): Boolean {
     DisposableEffect(context) {
         var observer: android.database.ContentObserver? = null
         try {
-            observer = object : android.database.ContentObserver(android.os.Handler()) {
+            // 显式绑主线程 Looper：ContentObserver 的 onChange 会在该 Handler 线程回调，
+            // 与 Compose 状态写入保持同线程，避免依赖「注册时恰好在主线程」。
+            observer = object : android.database.ContentObserver(
+                android.os.Handler(android.os.Looper.getMainLooper())
+            ) {
                 override fun onChange(selfChange: Boolean) {
                     reduce = readAnimatorScale(context) < 0.01f
                 }
