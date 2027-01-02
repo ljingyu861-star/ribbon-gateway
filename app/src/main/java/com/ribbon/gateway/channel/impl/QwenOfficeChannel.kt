@@ -229,7 +229,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
                 return@withContext ChatResult.Failed(
                     code = httpCode,
                     kind = kind,
-                    message = kind.toDisplayText() + "（HTTP " + httpCode + "）",
+                    message = kind.toDisplayText() + "(HTTP " + httpCode + ")",
                     raw = err,
                 )
             }
@@ -812,7 +812,7 @@ object QwenOfficeChannel : Channel, ChatChannel, CredentialChannel, ChannelWithC
         val code = upstream?.optString("code").orEmpty().ifEmpty { root.optString("errorCode") }
         val msg = upstream?.optString("message").orEmpty().ifEmpty { root.optString("errorMessage") }
         if (code.isEmpty() && msg.isEmpty()) return ""
-        return "（上游：" + code + (if (msg.isNotEmpty()) " " + msg else "") + "）"
+        return "(上游：" + code + (if (msg.isNotEmpty()) " " + msg else "") + ")"
     }
 
     // ── 设备授权登录 ────────────────────────────────────────────────

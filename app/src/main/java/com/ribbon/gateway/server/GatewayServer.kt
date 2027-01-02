@@ -176,7 +176,7 @@ class GatewayServer(
                     running = false
                     runtime.markStopped()
                     runtime.recordError(
-                        "启动失败：无法监听 $addr:$listenPort（${lastErr?.message ?: "未知原因"}）。" +
+                        "启动失败：无法监听 $addr:$listenPort(${lastErr?.message ?: "未知原因"})。" +
                             "请在设置里更换端口或关闭占用端口的应用，再重新打开网关开关"
                     )
                     RLog.e("Gateway", "绑定失败 $addr:$listenPort", lastErr)
@@ -535,7 +535,7 @@ class GatewayServer(
                 while (attempts < attemptLimit) {
                     if (com.ribbon.gateway.core.TimeSource.millis() >= deadlineAt) {
                         lastOutcome = Forwarder.ForwardOutcome(
-                            false, 504, reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
+                            false, 504, reason = "单请求总时限已到(" + (budgetMs / 1000) + " 秒)")
                         break
                     }
                     // 游标取下一个未尝试候选；pick 只做单号过滤，不再全量排序
@@ -905,7 +905,7 @@ class GatewayServer(
                             }
                             r ?: Forwarder.ForwardOutcome(
                                 false, 504,
-                                reason = "单请求总时限已到（" + (budgetMs / 1000) + " 秒）")
+                                reason = "单请求总时限已到(" + (budgetMs / 1000) + " 秒)")
                         } else {
                             runBlocking(requestJob) {
                                 forwarder.forward(channel, account, json, out, socket = socket)

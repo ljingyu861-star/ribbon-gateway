@@ -498,5 +498,5 @@ private fun testNoteOf(result: ChatResult.Failed): String {
         ErrorKind.Queued -> "上游排队中，没有轮到"
         ErrorKind.Unknown -> "上游返回了无法识别的错误"
     }
-    return if (result.code > 0) base + "（HTTP " + result.code + "）" else base
+    return if (result.code > 0) base + "(HTTP " + result.code + ")" else base
 }

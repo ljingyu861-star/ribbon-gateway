@@ -386,14 +386,14 @@ object BuddyLogin {
 
     private fun networkFail(e: Exception): String = when (e) {
         is java.net.SocketTimeoutException ->
-            "请求上游超时（${e.message ?: "read timeout"}），请检查网络后重试"
+            "请求上游超时(${e.message ?: "read timeout"})，请检查网络后重试"
         is java.net.UnknownHostException ->
-            "连不上上游（域名解析失败：${e.message ?: ""}），请检查网络或代理"
+            "连不上上游(域名解析失败：${e.message ?: ""})，请检查网络或代理"
         is java.net.ConnectException ->
-            "连不上上游（${e.message ?: "connection refused"}），请检查网络或代理"
+            "连不上上游(${e.message ?: "connection refused"})，请检查网络或代理"
         is java.io.IOException ->
-            "网络异常（${e.javaClass.simpleName}: ${e.message ?: ""}），请检查网络后重试"
-        else -> "请求失败（${e.javaClass.simpleName}: ${e.message ?: ""}）"
+            "网络异常(${e.javaClass.simpleName}: ${e.message ?: ""})，请检查网络后重试"
+        else -> "请求失败(${e.javaClass.simpleName}: ${e.message ?: ""})"
     }
 
     /** 绝对到期时间：绝对秒/毫秒 → 相对秒 → JWT exp，取第一个有效的。 */

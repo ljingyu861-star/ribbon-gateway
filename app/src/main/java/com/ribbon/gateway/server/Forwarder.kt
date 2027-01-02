@@ -236,7 +236,7 @@ class Forwarder {
                     closeTask?.cancel(false)
                     if (text == null) {
                         runCatching { result.stream.close() }
-                        return ForwardOutcome(false, 504, reason = "上游静默超时（${idleMs / 1000} 秒无数据）")
+                        return ForwardOutcome(false, 504, reason = "上游静默超时(${idleMs / 1000} 秒无数据)")
                     }
                     runCatching { result.stream.close() }
                     val parsed = runCatching { JSONObject(text) }.getOrNull()

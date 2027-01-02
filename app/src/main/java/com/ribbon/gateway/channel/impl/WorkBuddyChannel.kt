@@ -301,7 +301,7 @@ open class WorkBuddyBase(
                     return@withContext ChatResult.Failed(
                         code = resp.code,
                         kind = kind,
-                        message = kind.toDisplayText() + "（" + bizPart + "HTTP ${resp.code}）",
+                        message = kind.toDisplayText() + "(" + bizPart + "HTTP ${resp.code})",
                         raw = text,
                     )
                 }

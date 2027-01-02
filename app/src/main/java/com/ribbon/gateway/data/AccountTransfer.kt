@@ -208,7 +208,7 @@ object AccountTransfer {
                 }
             }.getOrElse {
                 return ImportResult(0, 0, 0, 0, emptyMap(),
-                    "解析失败：不是账号 JSON（需要 {\"accounts\":[...]}、裸数组或单账号对象）")
+                    "解析失败：不是账号 JSON(需要 {\"accounts\":[...]}、裸数组或单账号对象)")
             }
         }
         if (arr.length() == 0) {

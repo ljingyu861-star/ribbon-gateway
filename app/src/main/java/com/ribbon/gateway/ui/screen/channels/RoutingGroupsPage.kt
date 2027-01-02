@@ -910,8 +910,8 @@ private fun AddMembersDialog(
                     }
                 }
             }.onFailure { e ->
-                loadError = "读取模型表时发生未知错误 " +
-                        (e.message ?: e.javaClass.simpleName) + "）"
+                loadError = "读取模型表时发生未知错误：" +
+                        (e.message ?: e.javaClass.simpleName)
             }
             out to bad
         }

@@ -504,7 +504,7 @@ class AccountStore(
         val ctx = appContext ?: return
         val who = acc.nickname.ifEmpty { acc.uid }
         val line = if (ok) "$who 续期成功，凭据已换新"
-        else "$who 续期未成功（" + reason.ifBlank { "原因未知" } + "）"
+        else "$who 续期未成功(" + reason.ifBlank { "原因未知" } + ")"
         runCatching {
             com.ribbon.gateway.data.AutoTaskPrefs.recordRenew(ctx, listOf(line), acc.provider)
         }.onFailure { RLog.w("AutoRenew", "续期日志写入失败: ${it.message}") }

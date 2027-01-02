@@ -379,7 +379,7 @@ object DumateChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapab
             return ChatResult.Failed(
                 code = code,
                 kind = kind,
-                message = kind.toDisplayText() + "（HTTP " + code + "）",
+                message = kind.toDisplayText() + "(HTTP " + code + ")",
                 raw = err,
                 retryAfter = retryAfter,
             )

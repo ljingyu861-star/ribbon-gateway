@@ -648,7 +648,7 @@ internal fun RenewalLogScreen(channelId: String, onBack: () -> Unit) {
             title = "清空本渠道续期日志",
             onDismiss = { clearLogConfirm = false },
             message = "将删除本渠道的全部续期与自动执行记录，当前 " + logLines.size + " 条，" +
-                "包括各账号混在一起的历史），清空后无法恢复。\n\n" +
+                "包括各账号混在一起的历史，清空后无法恢复。\n\n" +
                 "账号本身和续期、间隔设置都不受影响，之后的记录会重新开始记。",
             confirmText = "清空",
             onConfirm = {

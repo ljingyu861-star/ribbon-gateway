@@ -1010,7 +1010,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
                     d.optBoolean("replayed", false) -> CheckinResult.AlreadyClaimed
                     status == "BLOCKED" && d.optString("failureCode") == QoderCampaign.FAILURE_SAME_PERSON ->
                         CheckinResult.AlreadyClaimed
-                    status == "BLOCKED" -> CheckinResult.Failed("领取被拒（${d.optString("failureCode", "BLOCKED")}）")
+                    status == "BLOCKED" -> CheckinResult.Failed("领取被拒(${d.optString("failureCode", "BLOCKED")})")
                     reward != null -> CheckinResult.Claimed(reward, "积分")
                     // 0 = 上游没告知具体数值（CheckinResult.Claimed 的约定），单位留空不写「积分」。
                     else -> CheckinResult.Claimed(0.0, "")

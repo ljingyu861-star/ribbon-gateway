@@ -152,8 +152,8 @@ internal fun WallpaperAppearancePage(onBack: () -> Unit) {
             WallpaperSlider(
                 title = "壁纸遮罩",
                 // 同一个滑块两套值：得说清现在拖的是哪一套
-                hint = "盖在壁纸上的暗/亮层，越高文字越清楚、壁纸越淡（当前："
-                    + (if (dark) "深色" else "浅色") + "模式）",
+                hint = "盖在壁纸上的暗/亮层，越高文字越清楚、壁纸越淡(当前："
+                    + (if (dark) "深色" else "浅色") + "模式)",
                 value = if (dark) appearance.darkScrim else appearance.lightScrim,
                 range = 0f..0.70f,
                 onChange = { value ->

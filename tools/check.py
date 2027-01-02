@@ -165,10 +165,12 @@ def check_cn_parens():
             s = line.lstrip()
             if s.startswith("//") or s.startswith("*") or s.startswith("/*"):
                 continue
-            if "appendDiag" in line or "RLog." in line:
-                continue  # 诊断日志不算用户文案
+            if "appendDiag" in line or "RLog." in line or "Regex(" in line:
+                continue  # 诊断日志与正则不算用户文案
             for m in re.finditer(r'"(?:[^"\\]|\\.)*"', line):
-                if re.search(r"（[^（）]{1,20}）", m.group(0)):
+                # 只查单个字符串内的「...」会漏掉跨字符串拼接（如 "（HTTP " + code + "）"），
+                # 也会漏掉超长括号注释。凡是用户文案里的全角括号一律报，统一用半角。
+                if "（" in m.group(0) or "）" in m.group(0):
                     bad.append(f"{f.name}:{i}")
                     break
     return bad

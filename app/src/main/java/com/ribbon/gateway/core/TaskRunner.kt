@@ -338,7 +338,7 @@ object TaskRunner {
                     if (awaited == null) {
                         // 超时：不阻塞整批，记失败后继续下一个号
                         TaskStatus.failed to
-                            "单号超时（" + (ACCOUNT_TIMEOUT_MS / 1000) + " 秒），已跳过"
+                            "单号超时(" + (ACCOUNT_TIMEOUT_MS / 1000) + " 秒)，已跳过"
                     } else {
                         val outcome = awaited.getOrElse { throw it }
                         outcomeOf(outcome)
