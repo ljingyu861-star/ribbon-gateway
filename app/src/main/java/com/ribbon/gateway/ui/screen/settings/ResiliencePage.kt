@@ -146,7 +146,7 @@ internal fun ResiliencePage(onBack: () -> Unit) {
             StRowGap()
             StNumRow(
                 title = "单请求总时限",
-                hint = "从请求进来到返回的总上限；排队也吃这个预算。0 = 不限",
+                hint = "非流式请求从进来到返回的总上限，排队也吃这个预算；流式不限总时长(靠静默超时兜底)。0 = 非流式不限",
                 value = StFormat.secOrUnlimited(requestTimeoutMs / 1000L),
                 onClick = {
                     dialog = StDialogSpec.number(
@@ -199,10 +199,10 @@ internal fun ResiliencePage(onBack: () -> Unit) {
             }
         }
 
-        StSection(title = "熔断器 · 按渠道") {
+        StSection(title = "熔断器(按账号)") {
             StNumRow(
                 title = "连续失败阈值",
-                hint = "某渠道连续失败几次就熔断",
+                hint = "同一账号连续失败几次就熔断(不是所有渠道共用一个计数)",
                 value = StFormat.times(breakerThreshold),
                 onClick = {
                     dialog = StDialogSpec.number(
@@ -302,12 +302,12 @@ internal fun ResiliencePage(onBack: () -> Unit) {
         StSection(title = "模型级冷却") {
             StNumRow(
                 title = "冷却时长",
-                hint = "某账号某模型额度到顶后冷却多久",
+                hint = "某账号某模型被上游限流后冷却多久",
                 value = StFormat.msToSec(modelCooldownMs),
                 onClick = {
                     dialog = StDialogSpec.number(
                         title = "冷却时长 · 秒",
-                        desc = "模型报额度到顶 / 限流后不再挑它多久。只冷却这一个模型。",
+                        desc = "模型被上游限流后不再挑它多久。只冷却这一个模型(额度用尽会走整账号冷却)。",
                         current = (modelCooldownMs / 1000L).toInt(),
                         min = 1,
                         max = 7200,

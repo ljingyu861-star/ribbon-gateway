@@ -858,7 +858,7 @@ class AccountStore(
         }
 
         fun strategyHint(id: String): String = when (normalizeStrategyId(id)) {
-            STRATEGY_STICKY_UNTIL_UNAVAILABLE -> "同一会话固定一个号，只有它失效才换"
+            STRATEGY_STICKY_UNTIL_UNAVAILABLE -> "同一会话尽量固定一个号；它不可用或本次失败时换号，成功后改粘到新号"
             STRATEGY_USAGE -> "余额最多的先用"
             STRATEGY_ROTATE -> "每个请求换一个号，把负载摊平"
             else -> ""
