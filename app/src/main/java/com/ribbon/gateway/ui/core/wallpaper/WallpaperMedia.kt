@@ -201,74 +201,90 @@ private fun GifWallpaper(file: java.io.File, animate: Boolean, modifier: Modifie
     }
 }
 
-@Composable
-private fun VideoWallpaper(file: java.io.File, animate: Boolean, modifier: Modifier) {
-    val lifecycleOwner = LocalLifecycleOwner.current
+/** 视频壁纸播放器状态：用 remember 跨重组保存，不能放普通局部 var（每次重组都会重置为 null）。 */
+private class VideoPlayerState {
     var player: MediaPlayer? = null
     var surface: Surface? = null
     var textureView: TextureView? = null
-    var videoWidth = 0
-    var videoHeight = 0
-    var started = false
+    var videoWidth: Int = 0
+    var videoHeight: Int = 0
+    var started: Boolean = false
+}
+
+@Composable
+private fun VideoWallpaper(file: java.io.File, animate: Boolean, modifier: Modifier) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val st = remember { VideoPlayerState() }
+
     fun updatePlayback() {
-        val media = player ?: return
+        val media = st.player ?: return
         runCatching {
-            if (started && animate && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            if (st.started && animate && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 if (!media.isPlaying) media.start()
             } else if (media.isPlaying) {
                 media.pause()
             }
         }
     }
+
     fun updateCrop(view: TextureView) {
-        if (videoWidth <= 0 || videoHeight <= 0 || view.width <= 0 || view.height <= 0) return
+        if (st.videoWidth <= 0 || st.videoHeight <= 0 || view.width <= 0 || view.height <= 0) return
         val scale = maxOf(
-            view.width.toFloat() / videoWidth,
-            view.height.toFloat() / videoHeight,
+            view.width.toFloat() / st.videoWidth,
+            view.height.toFloat() / st.videoHeight,
         )
         val matrix = Matrix()
         matrix.setScale(scale, scale, view.width / 2f, view.height / 2f)
         view.setTransform(matrix)
     }
+
     fun releasePlayer() {
-        runCatching { player?.release() }
-        runCatching { surface?.release() }
-        player = null
-        surface = null
-        started = false
+        runCatching { st.player?.release() }
+        runCatching { st.surface?.release() }
+        st.player = null
+        st.surface = null
+        st.started = false
     }
+
+    // 在指定 TextureView 上创建并准备播放器（内部先释放旧实例，可安全重复调用）
+    fun startPlayer(view: TextureView) {
+        releasePlayer()
+        runCatching {
+            val surfaceTexture = view.surfaceTexture ?: return@runCatching
+            val media = MediaPlayer()
+            val output = Surface(surfaceTexture)
+            st.surface = output
+            st.player = media
+            media.setSurface(output)
+            media.setDataSource(file.absolutePath)
+            media.isLooping = true
+            media.setVolume(0f, 0f)
+            media.setOnVideoSizeChangedListener { _, w, h ->
+                st.videoWidth = w
+                st.videoHeight = h
+                updateCrop(view)
+            }
+            media.setOnPreparedListener {
+                st.started = true
+                updatePlayback()
+            }
+            media.setOnErrorListener { _, _, _ ->
+                st.started = false
+                true
+            }
+            media.prepareAsync()
+        }.onFailure { releasePlayer() }
+    }
+
     AndroidView(
         modifier = modifier,
         factory = { context ->
             TextureView(context).apply {
                 isOpaque = false
+                st.textureView = this
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                        releasePlayer()
-                        runCatching {
-                            val media = MediaPlayer()
-                            val output = Surface(texture)
-                            surface = output
-                            player = media
-                            media.setSurface(output)
-                            media.setDataSource(file.absolutePath)
-                            media.isLooping = true
-                            media.setVolume(0f, 0f)
-                            media.setOnVideoSizeChangedListener { _, w, h ->
-                                videoWidth = w
-                                videoHeight = h
-                                updateCrop(this@apply)
-                            }
-                            media.setOnPreparedListener {
-                                started = true
-                                updatePlayback()
-                            }
-                            media.setOnErrorListener { _, _, _ ->
-                                started = false
-                                true
-                            }
-                            media.prepareAsync()
-                        }.onFailure { releasePlayer() }
+                        startPlayer(this@apply)
                     }
 
                     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
@@ -283,12 +299,11 @@ private fun VideoWallpaper(file: java.io.File, animate: Boolean, modifier: Modif
                     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
                 }
                 addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateCrop(this) }
-                textureView = this
             }
         },
-        update = {
-            textureView = it
-            updatePlayback()
+        update = { view ->
+            st.textureView = view
+            if (st.player == null && view.isAvailable) startPlayer(view) else updatePlayback()
         },
     )
     DisposableEffect(lifecycleOwner, file, animate) {
@@ -296,12 +311,22 @@ private fun VideoWallpaper(file: java.io.File, animate: Boolean, modifier: Modif
             if (event == Lifecycle.Event.ON_DESTROY) releasePlayer() else updatePlayback()
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        updatePlayback()
+        // animate / file 变化会让本 effect 重启：onDispose 刚释放旧播放器，这里在现有
+        // TextureView 上重建。原实现用的是重组新建的局部 var(null)，导致播完第一次后
+        // 一开关「动画」或前后台切换，壁纸就永久停在黑屏/最后一帧。
+        val view = st.textureView
+        if (st.player == null && view != null && view.isAvailable) startPlayer(view) else updatePlayback()
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             releasePlayer()
-            textureView?.surfaceTextureListener = null
-            textureView = null
+        }
+    }
+    // 真正离开组合时才解绑 TextureView 与播放器（上面的生命周期 effect 不摘 listener）
+    DisposableEffect(Unit) {
+        onDispose {
+            st.textureView?.surfaceTextureListener = null
+            st.textureView = null
+            releasePlayer()
         }
     }
 }
