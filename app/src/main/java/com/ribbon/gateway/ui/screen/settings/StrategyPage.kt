@@ -71,7 +71,7 @@ internal fun StrategyPage(onBack: () -> Unit) {
         StSection(title = "会话粘性") {
             StSwitchRow(
                 title = "粘性会话",
-                hint = "同一会话固定一个号；仅在「稳定优先」下生效",
+                hint = "开关开启时，「稳定优先」或路由组内会粘住会话用的号",
                 checked = sticky,
                 onCheckedChange = { on ->
                     StrategyPrefs.setStickyEnabled(context, on)
@@ -84,7 +84,7 @@ internal fun StrategyPage(onBack: () -> Unit) {
                 },
             )
         }
-        StNote("策略改动立即生效。粘性只在「稳定优先」下生效：额度优先/轮询以策略为准，不粘号。换号上限约束所有策略，路由组换成员同样计入。")
+        StNote("策略改动立即生效。粘性生效条件：上面的开关开着，且当前是「稳定优先」或命中路由组。全局「额度优先/轮询」但不走组时按策略不粘号。换号上限约束所有策略，路由组换成员同样计入。")
     }
 
     StDialogHost(spec = dialog, onDismiss = { dialog = null })

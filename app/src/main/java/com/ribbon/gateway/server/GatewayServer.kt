@@ -1271,7 +1271,7 @@ class GatewayServer(
                         .put("accounts", perProvider[ch.id] ?: 0)
                 }
                 writeJson(out, 200, JSONObject()
-                    .put("note", "本端点只列出渠道与账号分布；具体模型路由在 /v1/models/<model> 查询")
+                    .put("note", "本端点只列出渠道与账号数；/v1/models/<model> 只判断模型是否存在，不代表具体路由顺序(实际顺序按策略与粘性在请求时决定)")
                     .put("providers", org.json.JSONArray(providers)))
             }
             path == "/v1/usage" && method == "GET" -> {
@@ -1302,7 +1302,7 @@ class GatewayServer(
             path == "/v1/limit" && method == "GET" -> {
                 writeJson(out, 200, JSONObject()
                     .put("limited", false)
-                    .put("note", "本网关为单密钥模型，未启用按密钥配额"))
+                    .put("note", "本网关是单密钥模式，未启用按密钥配额"))
             }
             path == "/healthz" || path == "/" || path == "/health" -> {
                 writeJson(out, 200, JSONObject().put("status", if (running) "ok" else "degraded"))
