@@ -9,7 +9,7 @@ import org.junit.Test
  *
  * 背景：同号两请求并发，A 收到 429 写 lastErrorKind=RateLimited + 冷却时间；
  * B 紧接着成功，无条件清空 lastError*。结果号处于冷却但界面没原因。
- * 改法：只清「一次性」的错误（凭据、未知），保留有独立到期字段的（限流、额度、模型）。
+ * 改法：只清「一次性」的错误（凭据、未知），保留有独立到期字段的(限流、额度、模型限流、风控)。
  */
 class ClearOnErrorTest {
 
@@ -37,5 +37,11 @@ class ClearOnErrorTest {
         val all = com.ribbon.gateway.channel.ErrorKind.entries.map { it.name }
         val decided = ErrorClearPolicy.CLEAR_ON_SUCCESS + ErrorClearPolicy.KEEP_ON_SUCCESS
         assertEquals("每个 ErrorKind 都应明确归类", all.sorted(), decided.sorted())
+    }
+    @Test
+    fun `无独立到期字段的请求级错误：成功也清，不留长期旧红标`() {
+        for (k in listOf("ModelGone", "ParamError", "Queued")) {
+            assertTrue("$k 应清", ErrorClearPolicy.shouldClearOnSuccess(k))
+        }
     }
 }
