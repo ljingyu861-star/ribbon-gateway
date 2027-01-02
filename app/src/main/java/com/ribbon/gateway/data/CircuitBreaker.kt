@@ -190,6 +190,26 @@ class CircuitBreaker(
         }
     }
 
+    /**
+     * 原地重置为 CLOSED，保留实例身份（不替换注册表里的对象）。
+     *
+     * 为什么不能像旧实现那样从 map 里删掉重建：在途请求拿着旧实例的半开许可，
+     * 结算时 [Router.reportResult] 却用 `breakerFor` 查实例——查到的若是新实例，
+     * 旧实例的半开槽永远不解、worker 线程的 ThreadLocal 许可也永远不消。
+     * 原地重置并递增 epoch，旧请求的迟到结算会被 epoch 不匹配挡掉，互不干扰。
+     */
+    fun reset() {
+        synchronized(lock) {
+            state.set(BreakerState.CLOSED)
+            consecutiveFailures.set(0)
+            openedAt.set(0)
+            halfOpenInflight.set(0)
+            halfOpenSuccessCount.set(0)
+            epoch.incrementAndGet()
+            transitioned()
+        }
+    }
+
     /** 当前连续失败次数。 */
     fun consecutiveFails(): Long = consecutiveFailures.get()
 }
@@ -219,14 +239,18 @@ class Breakers {
                 .also { revisionCounter.incrementAndGet() }
         }
 
-    /** 快照：key（provider/uid）、状态、剩余冷却毫秒。 */
+    /** 快照：key（provider/uid）、状态、剩余冷却毫秒。只列非 CLOSED（其它调用方找不到即视为 CLOSED）。 */
     fun snapshot(): List<Triple<String, BreakerState, Long>> =
-        breakers.map { (k, b) -> Triple(k, b.current, b.remainMs()) }
-            .sortedByDescending { it.second.ordinal }
+        breakers.mapNotNull { (k, b) ->
+            val st = b.current
+            if (st == BreakerState.CLOSED) null else Triple(k, st, b.remainMs())
+        }.sortedByDescending { it.second.ordinal }
 
-    /** 清除某账号的熔断器（重新登录后调用）。 */
+    /** 重置某账号的熔断器为 CLOSED（重新登录后调用）；保留实例，不打断在途结算归属。 */
     fun clear(provider: String, uid: String) {
-        if (breakers.remove("$provider/$uid") != null) revisionCounter.incrementAndGet()
+        val b = breakers["$provider/$uid"] ?: return
+        b.reset()
+        revisionCounter.incrementAndGet()
     }
 
     /**
@@ -236,10 +260,9 @@ class Breakers {
      * 上游若仍未恢复，请求会很快再次把它们熔断 —— 这是预期行为。
      */
     fun resetAll() {
-        if (breakers.isNotEmpty()) {
-            breakers.clear()
-            revisionCounter.incrementAndGet()
-        }
+        if (breakers.isEmpty()) return
+        breakers.values.forEach { it.reset() }
+        revisionCounter.incrementAndGet()
     }
 
     companion object {
