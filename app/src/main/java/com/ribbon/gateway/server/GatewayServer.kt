@@ -43,10 +43,15 @@ class GatewayServer(
     /** 模型可见性供应器：/v1/models 只输出用户未关闭的模型。默认全可见。 */
     private val modelVisible: (String) -> Boolean = { true },
 ) {
-    /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
     /** 账号健康写回（401 续期、失败分类写冷却/风控）。抽成独立类便于单测。 */
     private val health = AccountHealthWriter(pool, renew)
+    /** 「模型在某渠道上游不可用」的短期缓存（TRAE 列了但不放量的模型每次白试 2 个号）。 */
     private val modelGoneCache = ModelGoneCache()
+
+    /** 模型不可用缓存快照（规范化键 → 到期时刻 ms），供 /v1/debug/state 展示。 */
+    fun modelGoneSnapshot(): Map<String, Long> =
+        modelGoneCache.snapshot(com.ribbon.gateway.core.TimeSource.millis())
+
     /** 上游响应头静默超时的短冷却：2 分钟（不超过用户设定的冷却上限）。 */
     private fun prefsShortCoolMs(): Long =
         com.ribbon.gateway.data.StrategyPrefs.accountCooldownCapMs

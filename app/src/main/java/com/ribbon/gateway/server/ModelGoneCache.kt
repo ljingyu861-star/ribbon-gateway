@@ -51,6 +51,10 @@ class ModelGoneCache(
 
     fun size(): Int = entries.size
 
+    /** 当前仍有效的条目快照：规范化键 → 到期时刻 ms（调试接口展示用）。 */
+    fun snapshot(nowMs: Long): Map<String, Long> =
+        entries.entries.filter { it.value > nowMs }.associate { it.key to it.value }
+
     private fun key(provider: String, model: String): String =
         provider + "/" + model.substringBefore("__").lowercase()
 

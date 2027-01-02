@@ -22,6 +22,8 @@ class DebugApi(
     private val router: Router,
     /** 绑定到 AccountStore 的操作；null = 该操作不可用。 */
     private val ops: Ops,
+    /** 模型不可用缓存快照（键 → 到期时刻 ms）；由 GatewayServer 绑定，未绑定时为空。 */
+    private val modelGone: () -> Map<String, Long> = { emptyMap() },
 ) {
 
     /** 由 RibbonApp 绑定到 AccountStore。 */
@@ -131,7 +133,13 @@ class DebugApi(
             .put("byProvider", byProvider)
             .put("byStatus", byStatus)
             .put("breakers", Breakers.default.snapshot().count { it.second != BreakerState.CLOSED })
-            .put("modelGoneCache", JSONObject()))
+            // 原先这里硬编码 JSONObject()，字段永远是空的；接入真实快照后输出
+            // 「provider/model(规范化键) → 剩余毫秒」，排障时能看出谁被标了不可用。
+            .put("modelGoneCache", JSONObject().apply {
+                modelGone().forEach { (k, until) ->
+                    put(k, (until - now).coerceAtLeast(0L))
+                }
+            }))
     }
 
     /** 账号列表。?provider= 过滤；?limit= 限制条数（默认 200）。 */

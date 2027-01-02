@@ -84,6 +84,8 @@ class RibbonApp : Application() {
                             .sortedByDescending { it.atMs }.take(n)
                     },
                 ),
+                // lambda 在调试请求时才执行（那时 gateway 已赋值）：/v1/debug/state 看真实缓存
+                modelGone = { gateway.modelGoneSnapshot() },
             ),
             port = { com.ribbon.gateway.data.NetworkPrefs.port(this) },
             bindAddress = {

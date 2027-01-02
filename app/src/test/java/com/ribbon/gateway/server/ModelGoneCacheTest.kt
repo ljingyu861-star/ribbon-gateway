@@ -71,4 +71,19 @@ class ModelGoneCacheTest {
         repeat(ModelGoneCache.MAX_ENTRIES + 50) { c.markGone("trae", "m$it", t0) }
         assertTrue("条目数 ${c.size()} 应不超过上限", c.size() <= ModelGoneCache.MAX_ENTRIES)
     }
+
+    @Test
+    fun `快照只含未过期条目且键已规范化`() {
+        val c = ModelGoneCache()
+        c.markGone("trae", "GLM-5.4", t0)
+        c.markGone("trae", "old__dev", t0)
+        val snap = c.snapshot(t0 + ModelGoneCache.TTL_MS + 1L)
+        // 两条都已过期：快照应为空（调试接口不能展示已失效条目）
+        assertTrue(snap.isEmpty())
+        val c2 = ModelGoneCache()
+        c2.markGone("trae", "GLM-5.4", t0)
+        val s2 = c2.snapshot(t0)
+        assertTrue(s2.containsKey("trae/glm-5.4"))
+        assertEquals(t0 + ModelGoneCache.TTL_MS, s2["trae/glm-5.4"])
+    }
 }
