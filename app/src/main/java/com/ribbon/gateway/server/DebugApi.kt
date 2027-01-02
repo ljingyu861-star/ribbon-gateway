@@ -190,23 +190,31 @@ class DebugApi(
         return ok(JSONObject().put("items", arr))
     }
 
-    /** 路由解析：?model= 会选出哪个号、为什么。 */
+    /**
+     * 路由解析（只读、无副作用）。
+     *
+     * 注意这里展示的是 [Router.resolve] 的原始候选集合（不调用会推进轮询计数器或消费
+     * 半开熔断许可的 orderCandidates/pick）。真正发送前网关还会按策略排序、过滤冷却/熔断。
+     */
     private fun route(query: Map<String, String>): JSONObject {
         val model = query["model"] ?: return err(400, "missing_param", "需要 model")
         val session = query["session"].orEmpty()
         val r = router.resolve(model, session)
+        val now = TimeSource.millis()
         return ok(JSONObject()
             .put("model", model)
             .put("provider", r.provider ?: JSONObject.NULL)
             .put("upstreamModel", r.model)
             .put("group", r.group?.id ?: JSONObject.NULL)
             .put("sticky", router.stickyOf(session) ?: JSONObject.NULL)
+            .put("note", "candidates 为解析出的候选集合(index 非发送顺序)；实际选号会再按策略排序并过滤冷却/熔断")
             .put("candidates", JSONArray().apply {
                 r.candidates.forEachIndexed { i, acc ->
                     put(JSONObject()
-                        .put("order", i)
+                        .put("index", i)
                         .put("provider", acc.provider)
                         .put("uid", acc.uid)
+                        .put("available", acc.isAvailableAt(now))
                         .put("priority", acc.priority)
                         .put("credits", acc.credits))
                 }
