@@ -126,7 +126,7 @@ class AccountStore(
     fun lastCreditsCheckedAtMs(): Long =
         pool.all().maxOfOrNull { it.creditsCheckedAtMs } ?: 0L
 
-    /** 刷新单个账号额度：内部起线程，结果经 [onDone] 回调（null = 失败）。silent = 失败不进渠道错误列表。 */
+    /** 刷新单个账号额度：交给固定小后台线程池执行，结果经 [onDone] 回调（null = 失败）。silent = 失败不进渠道错误列表。 */
     fun refreshCredits(acc: Account, silent: Boolean = false, onDone: (Credits?) -> Unit) {
         // 固定小线程池而不是每次 new Thread：批量/导入场景误触发并发刷新时不会瞬时起几百个线程
         refreshExecutor.execute {

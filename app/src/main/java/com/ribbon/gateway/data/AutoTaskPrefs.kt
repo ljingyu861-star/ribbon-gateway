@@ -56,7 +56,9 @@ object AutoTaskPrefs {
         if (lines.isEmpty()) return
         synchronized(this) {
             val now = System.currentTimeMillis()
-            sp(ctx).edit(commit = true) {
+            // 用 apply 而非 commit：commit 同步刷盘会卡调用线程（UI 手动续期在主线程回调这里）；
+            // apply 同步更新内存、后台异步写盘，展示日志读内存即可。
+            sp(ctx).edit {
                 appendLog(ctx, this, renewLogKey(provider), stamp(lines, now))
                 putLong("last_renew_at_$provider", now)
             }
@@ -68,7 +70,7 @@ object AutoTaskPrefs {
 
     fun clearRenewLog(ctx: Context, provider: String?) {
         synchronized(this) {
-            sp(ctx).edit(commit = true) {
+            sp(ctx).edit {
                 remove(renewLogKey(provider))
                 remove("last_renew_at_$provider")
             }

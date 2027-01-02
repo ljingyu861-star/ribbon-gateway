@@ -83,7 +83,7 @@ object TaskStore {
     @Volatile
     private var file: java.io.File? = null
 
-    /** 损坏内容未留档时阻止覆盖原偏好。 */
+    /** 损坏内容未留档时阻止覆盖原结果文件。 */
     @Volatile
     private var writeBlocked = false
 

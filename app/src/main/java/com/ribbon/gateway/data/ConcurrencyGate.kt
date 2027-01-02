@@ -6,7 +6,8 @@ import com.ribbon.gateway.core.TimeSource
 
 /**
  * 并发限流器：全局/单账号并发上限、最小间隔与在途计数。
- * 只做「能不能放行」的判断，等待由上层协程调度负责。
+ * 只做「能不能放行」的判断；等待由调用方按自身执行模型处理
+ * （网关工作线程用轮询 + Thread.sleep，调用方协程可用 delay）。
  */
 class ConcurrencyGate(
     /** 全局并发上限。0 = 不限制。 */
