@@ -39,6 +39,9 @@ object ImportMerge {
             )
         }
         counts.updated++
+        // 换了新票必须清 authInvalid（否则 token 已换却仍被 isUsable() 判失效、不进选号与批任务）。
+        // lastError* 按成功清理的同口径：只清一次性错误，限流/风控类还有独立到期字段的保留原因。
+        val clearOldErr = ErrorClearPolicy.shouldClearOnSuccess(cur.lastErrorKind) || cur.lastErrorKind.isEmpty()
         return cur.copy(
             nickname = acc.nickname.ifEmpty { cur.nickname },
             accessToken = acc.accessToken,
@@ -48,6 +51,9 @@ object ImportMerge {
             refreshExpiresAtMs = acc.refreshExpiresAtMs,
             enterpriseId = acc.enterpriseId.ifEmpty { cur.enterpriseId },
             extra = if (acc.extra.length() > 0) acc.extra else cur.extra,
+            authInvalid = false,
+            lastErrorKind = if (clearOldErr) "" else cur.lastErrorKind,
+            lastErrorMsg = if (clearOldErr) "" else cur.lastErrorMsg,
         )
     }
 }

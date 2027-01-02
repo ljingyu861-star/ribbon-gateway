@@ -1,6 +1,8 @@
 package com.ribbon.gateway.store
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 导入合并的三个分支各记一笔：换凭据 / 凭据相同 / 不覆盖旧凭据。 */
@@ -40,5 +42,29 @@ class ImportMergeCountTest {
         assertEquals(0, c.same)
         assertEquals(0, c.updated)
         assertEquals(cur, out)
+    }
+
+    @Test
+    fun `换新凭据时清掉 authInvalid 与旧的凭据失效文案`() {
+        val c = ImportMerge.Counts()
+        val cur = acc("old", "r1", 100).copy(
+            authInvalid = true, lastErrorKind = "AuthInvalid", lastErrorMsg = "旧票失效")
+        val out = ImportMerge.merge(cur, acc("new", "r2", 200), c)
+        assertEquals(1, c.updated)
+        assertFalse(out.authInvalid)
+        assertEquals("", out.lastErrorKind)
+        assertEquals("", out.lastErrorMsg)
+        assertEquals("new", out.accessToken)
+    }
+
+    @Test
+    fun `换新凭据保留仍在到期时间内的限流原因`() {
+        val c = ImportMerge.Counts()
+        val cur = acc("old", "r1", 100).copy(
+            authInvalid = true, lastErrorKind = "RateLimited", lastErrorMsg = "限流到 20:00")
+        val out = ImportMerge.merge(cur, acc("new", "r2", 200), c)
+        assertFalse(out.authInvalid)
+        assertEquals("RateLimited", out.lastErrorKind)
+        assertEquals("限流到 20:00", out.lastErrorMsg)
     }
 }
