@@ -135,7 +135,9 @@ class Forwarder {
      * httpCode 优先取载荷自带的 4xx/5xx 状态码，否则按分类反推。
      */
     private fun errorPayloadOf(o: JSONObject, raw: String): Triple<com.ribbon.gateway.channel.ErrorKind, String, Int>? {
-        val errObj = o.optJSONObject("error")
+        val errObj = o.optJSONObject("error") ?: (o.opt("error") as? String)
+            ?.trim()?.takeIf { it.isNotEmpty() && it != "null" && it != "false" }
+            ?.let { org.json.JSONObject().put("message", it) }
         val errorCode = o.optString("error_code").takeIf { it.isNotEmpty() && it != "null" }
         val bizCode = if (!o.has("choices") && o.has("code")) {
             when (val c = o.opt("code")) {

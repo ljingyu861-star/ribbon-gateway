@@ -97,16 +97,33 @@ object ErrorClassifier {
             }
         }
 
+        // error 字段是字符串（OAuth 标准：{"error":"invalid_token"}）时按类型词判
+        val errStr = (o.opt("error") as? String).orEmpty().lowercase().trim()
+        if (errStr.isNotEmpty()) {
+            when {
+                errStr.contains("invalid_token") || errStr.contains("invalid_grant") ||
+                    errStr == "unauthorized_client" -> return ErrorKind.AuthInvalid
+                errStr.contains("rate_limit") || errStr.contains("too_many") -> return ErrorKind.RateLimited
+                errStr.contains("quota") -> return ErrorKind.Quota
+                errStr.contains("access_denied") || errStr.contains("forbidden") ||
+                    errStr.contains("permission") -> return ErrorKind.PolicyBlocked
+            }
+        }
+
         // 华为云: {"error_code": "APIG.0301", "error_msg": "..."}
-        val errorCode = o.optString("error_code").lowercase()
+        // 关键词收紧：不能裸匹配 "token"（"token_limit_exceeded" 会被误当凭据失效把号标死），
+        // 也不能裸匹配 "0403"/"0429"（"10403" 会误中）——纯数字段只认精确值或点后缀。
+        val errorCode = o.optString("error_code").lowercase().trim()
         when {
-            errorCode.contains("0301") || errorCode.contains("authentication") ->
+            errorCode == "0301" || errorCode.endsWith(".0301") ||
+                errorCode.contains("authentication") ||
+                errorCode.contains("invalid_token") || errorCode.contains("token_expired") ||
+                errorCode.contains("token_invalid") || errorCode.contains("unauthorized") ||
+                errorCode == "0602" || errorCode.endsWith(".0602") ->
                 return ErrorKind.AuthInvalid
-            errorCode.contains("0602") || errorCode.contains("token") ->
-                return ErrorKind.AuthInvalid
-            errorCode.contains("0403") || errorCode.contains("forbidden") ->
+            errorCode == "0403" || errorCode.endsWith(".0403") || errorCode.contains("forbidden") ->
                 return ErrorKind.PolicyBlocked
-            errorCode.contains("0429") || errorCode.contains("throttled") ->
+            errorCode == "0429" || errorCode.endsWith(".0429") || errorCode.contains("throttled") ->
                 return ErrorKind.RateLimited
         }
 
