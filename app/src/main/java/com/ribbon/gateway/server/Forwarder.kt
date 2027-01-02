@@ -717,9 +717,10 @@ class Forwarder {
                                     val idx = tc.optInt("index", i)
                                     val segments = acc.tools.getOrPut(idx) { mutableListOf() }
                                     val newId = tc.optString("id")
-                                    // 新 id = 新调用段；同段只续拼 arguments
+                                    // 真正的新 id 才开新段；同一 id 在后续分片重复出现只续拼 arguments。
+                                    // 原条件漏了 !=：上游每帧都带同一 id 时会把一次工具调用拆成两段坏 JSON。
                                     if (segments.isEmpty() ||
-                                        (newId.isNotEmpty() && segments.last().id.isNotEmpty())
+                                        (newId.isNotEmpty() && newId != segments.last().id)
                                     ) {
                                         segments.add(ToolAcc())
                                     }

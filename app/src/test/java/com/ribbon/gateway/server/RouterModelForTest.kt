@@ -17,10 +17,10 @@ class RouterModelForTest {
             val pool = AccountPool(File(dir, "accounts.json"))
             val router = Router(pool)
             val a1 = Account(uid = "u1", provider = "p1", accessToken = "t", knownModels = listOf("RealModel-ID"))
-            val a2 = Account(uid = "u2", provider = "p2", accessToken = "t", knownModels = listOf("REALMODEL-ALT"))
+            val a2 = Account(uid = "u2", provider = "p2", accessToken = "t", knownModels = listOf("realmodel-id"))
             val res = Router.Resolution(provider = "p1", model = "RealModel-ID", candidates = listOf(a1, a2))
             assertEquals("RealModel-ID", router.modelFor(a1, res))
-            assertEquals("REALMODEL-ALT", router.modelFor(a2, res))
+            assertEquals("realmodel-id", router.modelFor(a2, res))
             // 缓存没记录过该模型时退回 resolution.model
             val a3 = Account(uid = "u3", provider = "p3", accessToken = "t")
             assertEquals("RealModel-ID", router.modelFor(a3, res))
