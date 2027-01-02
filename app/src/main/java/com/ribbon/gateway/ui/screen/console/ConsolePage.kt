@@ -83,6 +83,8 @@ private data class ConsoleAgg(
     val pointCount: Int,
     val queriedCount: Int,
     val totalCredits: Double,
+    /** 额度在 6 小时新鲜期内、且计入 totalCredits 的账号数：区分「真的用尽」和「数据过期」。 */
+    val creditsFresh: Int = 0,
     val usable: Int,
     val risk: Int,
     val dead: Int,
@@ -196,6 +198,7 @@ class ConsolePage(
         }
         val agg = remember(accounts, staticAgg, now) {
             var creditSum = 0.0
+            var freshCount = 0
             var riskCount = 0
             var coolCount = 0
             var usableNow = 0
@@ -207,6 +210,7 @@ class ConsolePage(
                 if (a.enabled && !a.authInvalid && registered?.creditUnit == "积分" &&
                     a.creditsCheckedAtMs > 0 && now - a.creditsCheckedAtMs < 6 * 3600_000L) {
                     creditSum += a.credits.coerceAtLeast(0.0)
+                    freshCount++
                 }
                 // 互斥分类：停用 > 失效 > 过期 > 风控 > 冷却 > 无额度 > 可用，各项之和等于账号总数。
                 // 无额度必须单列：渠道卡的「可用」用 isUsableForDisplay（含 !noCreditsNow），
@@ -225,6 +229,7 @@ class ConsolePage(
             }
             staticAgg.copy(
                 totalCredits = creditSum,
+                creditsFresh = freshCount,
                 usable = usableNow,
                 risk = riskCount,
                 dead = deadNow,
@@ -318,6 +323,7 @@ class ConsolePage(
                     creditsCheckedAt = creditsCheckedAt,
                     creditsDone = agg.queriedCount,
                     unqueriedCount = unqueried,
+                    creditsFreshCount = agg.creditsFresh,
                     localEndpoint = localEndpoint,
                     lanEndpoint = lanEndpoint,
                     apiKey = if (noKey) "" else apiKey,
@@ -468,6 +474,8 @@ private fun HeroCard(
     creditsCheckedAt: Long,
     creditsDone: Int,
     unqueriedCount: Int,
+    /** 额度仍在新鲜期内并计入合计的账号数：合计为 0 时区分「用尽」与「数据过期」。 */
+    creditsFreshCount: Int,
     localEndpoint: String,
     lanEndpoint: String,
     apiKey: String,
@@ -566,7 +574,9 @@ private fun HeroCard(
                 // （点 onShowMissing 看缺哪些号）。
                 val subBase = when {
                     unqueriedCount > 0 -> unqueriedCount.toString() + " 个账号余额未获取"
-                    creditsTotal <= 0.0 -> "额度均已用尽"
+                    // 合计为 0 且有新鲜数据才是真的用尽；只有过期数据时不能下这个结论
+                    creditsTotal <= 0.0 && creditsFreshCount > 0 -> "额度均已用尽"
+                    creditsTotal <= 0.0 -> "余额数据已过期，点「刷新积分」更新"
                     else -> ""
                 }
                 // 副标题只在**异常态**出现（余额未获取 / 已用尽），正常时整块不渲染 ——
@@ -659,18 +669,14 @@ private fun HeroCard(
                     value = apiKey,
                     onClick = onCopyKey,
                 )
-            } else if (anyKeyAccepted) {
-                // 空 Key = 网关不校验：说清楚「任何 Key 都能连」，别写成「未配置」让人以为要去找 Key
+            } else {
+                // Key 为空只有两种来路：开了「无 Key 调用」，或文件里没生成出来；
+                // 两种情况下网关侧 authorized() 都对空 Key 直接放行（任何 Key 都能连），
+                // anyKeyAccepted = noKey || apiKey.isEmpty() 与之同源，不会再有第三个分支。
                 CcKeyValueRow(
                     tokens = tokens,
                     label = "API 密钥",
                     value = "未设置(任何 Key 都能连)",
-                )
-            } else {
-                CcKeyValueRow(
-                    tokens = tokens,
-                    label = "API 密钥",
-                    value = "未配置 API 密钥",
                 )
             }
 
