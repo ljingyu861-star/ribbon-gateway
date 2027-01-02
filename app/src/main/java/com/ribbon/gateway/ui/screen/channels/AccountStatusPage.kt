@@ -139,8 +139,10 @@ class AccountStatusPage : WbPage {
                 if (problems.isEmpty()) {
                     item(key = "empty") {
                         EmptyBlock(
+                            // 与 AccountStatusKind.shouldList 收录范围一致：DEAD/RISK/EXPIRED/
+                            // STALE/BREAKING/COOLING/NO_CREDITS 七类（停用的不进这个列表）
                             text = "所有账号状态正常\n\n" +
-                                "凭据失效、风控、熔断、冷却中的账号会出现在这里",
+                                "凭据失效、风控、过期或待续期、熔断、冷却、无额度的账号会出现在这里",
                         )
                     }
                 } else {

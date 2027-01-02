@@ -180,7 +180,8 @@ class LogsPage : WbPage {
             if (showStats) {
                 ScopeLine(
                     tokens = tokens,
-                    text = "取自每日汇总 · 明细每天清空，统计永久保留",
+                    // 与 DailyLogStore 保留策略一致：小时桶每天清、失败原因留 30 天、按天汇总永久
+                    text = "取自每日汇总 · 日志窗口每天清空，按天统计永久保留",
                 )
             } else if (showRaw) {
                 LogSearchField(
