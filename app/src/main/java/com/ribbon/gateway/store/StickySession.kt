@@ -92,7 +92,9 @@ class StickySessionStore(private val file: File) {
             }
         } catch (t: Throwable) {
             persistScheduled.set(false)
-            throw t
+            // 落盘是尽力而为：执行器不可用时不能让异常冒回 put/compareAndSet 的调用方
+            // （那是网关请求热路径）。
+            com.ribbon.gateway.core.RLog.w("Sticky", "会话映射落盘提交失败: ${t.message}")
         }
     }
 
