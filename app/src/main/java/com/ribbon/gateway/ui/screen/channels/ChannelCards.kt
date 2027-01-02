@@ -273,22 +273,24 @@ internal fun isProblemAccount(
     now: Long = com.ribbon.gateway.core.TimeSource.millis(),
 ): Boolean = com.ribbon.gateway.store.isProblemAccount(acc, now)
 
+// 优先级与 AccountStatusKind.of 对齐（停用先于冷却、过期先于风控、凭据失效先于风控），
+// 避免「卡片」与「问题账号页」对同一个同时停用又在冷却的号给出不同主状态。
+// 差异仅在熔断分支：statusOf 不查熔断器（卡片标题栏另显示渠道聚合熔断标）。
 internal fun statusOf(acc: Account, now: Long): StatusView = when {
+    isCredentialDead(acc, now) -> StatusView("凭据失效", ChTone.BAD)
     acc.riskActive(now) -> StatusView(
         "风控 " + chRemain(acc.riskClearAtMs() - now),
         ChTone.BAD,
     )
-    isCredentialDead(acc, now) -> StatusView("凭据失效", ChTone.BAD)
+    isCredentialExpired(acc, now, channelSupportsRefresh(acc.provider)) -> StatusView("凭据已过期", ChTone.WARN)
     // AT 过期但 RT 仍有效、且渠道支持续期：等续期换新，不按正常账号展示。
-    // 与 AccountStatusKind 同一口径（isCredentialStale），两页不能给同一账号不同状态。
     isCredentialStale(acc, now, channelSupportsRefresh(acc.provider)) ->
         StatusView("已过期·待续期", ChTone.WARN)
-    isCredentialExpired(acc, now) -> StatusView("凭据已过期", ChTone.WARN)
+    !acc.enabled -> StatusView("停用", ChTone.NEUTRAL)
     now < acc.rateLimitedUntilMs -> StatusView(
         "冷却 " + chRemain(acc.rateLimitedUntilMs - now) + " · " + chClock(acc.rateLimitedUntilMs),
         ChTone.WARN,
     )
-    !acc.enabled -> StatusView("停用", ChTone.NEUTRAL)
     // 只认新鲜期内上游明确返回的 0；过期的 0 可能已恢复，不再挂「无额度」
     acc.noCreditsNow(now) -> StatusView("无额度", ChTone.WARN)
     else -> StatusView("正常", ChTone.OK)

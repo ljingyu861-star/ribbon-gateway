@@ -23,7 +23,7 @@ class ForwarderToolAggregateTest {
             """data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}""",
             "data: [DONE]",
             "",
-        ).joinToString("\n")
+        ).joinToString("\n\n")
 
         val channel = object : ChatChannel {
             override val id: String = "fake"

@@ -158,8 +158,8 @@ interface CredentialChannel : Channel {
     suspend fun refresh(account: Account): Account? = null
 
     /**
-     * 查询额度。用 [CreditsResult] 明确区分「凭据失效」和「网络/上游问题」——
-     * 原来返回 `Credits?`，null 同时表示两种情况，账号会一直显示「正常」而上游早已 401。
+     * 查询额度。用 [CreditsResult] 区分「额度接口拒绝凭据」和「网络/上游问题」，
+     * 便于额度模块展示具体原因；账号健康不以额度 401 判定（见 store 层 CreditsHealth）。
      */
     suspend fun credits(account: Account): CreditsResult = CreditsResult.NotSupported
 
