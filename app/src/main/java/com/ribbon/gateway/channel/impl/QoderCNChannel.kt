@@ -413,7 +413,7 @@ object QoderCNChannel : Channel, ChatChannel, CredentialChannel, ChannelWithCapa
             ErrorKind.RateLimited, ErrorKind.ModelRateLimited -> "请求过于频繁，稍后重试"
             ErrorKind.Quota -> "额度用尽"
             ErrorKind.AuthInvalid -> "凭据失效，请重新登录"
-            ErrorKind.PolicyBlocked -> "账号被限制"
+            ErrorKind.PolicyBlocked -> "访问被拒"
             ErrorKind.ClientFingerprint -> "客户端指纹被拒"
             ErrorKind.ModelGone -> "模型不可用"
             ErrorKind.ParamError -> "请求参数有误"

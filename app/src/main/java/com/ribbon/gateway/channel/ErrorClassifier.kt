@@ -140,7 +140,9 @@ object ErrorClassifier {
 /** ErrorKind → 界面文案；颜色与级别按同一 ErrorKind 派生。 */
 fun ErrorKind.toDisplayText(): String = when (this) {
     ErrorKind.Quota -> "额度用尽"
-    ErrorKind.PolicyBlocked -> "账号被限制"
+    // 不用「账号被限制」：PolicyBlocked 可能是内容拦截，也可能是权限/账号受限，
+    // 文案写「账号被限制」会让用户以为号被封了（且曾被误收进风控关键词）。
+    ErrorKind.PolicyBlocked -> "访问被拒"
     ErrorKind.ClientFingerprint -> "客户端指纹被拒"
     ErrorKind.AuthInvalid -> "凭据失效"
     ErrorKind.RateLimited -> "请求过于频繁"

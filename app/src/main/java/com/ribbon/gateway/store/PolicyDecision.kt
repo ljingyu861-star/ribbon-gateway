@@ -17,9 +17,9 @@ object PolicyDecision {
      */
     fun isAccountRisk(reason: String): Boolean {
         val r = reason.lowercase()
-        // 注意：不能收录「账号被限制」——它正是 ErrorKind.PolicyBlocked.toDisplayText()
-        // 的通用展示文案（Loomy/MiniMax/Raccoon 等失败消息直接用 toDisplayText() 拼的）。
-        // 收进去会让**任何** PolicyBlocked 都判成账号风控，回到「好账号全进风控页」的老问题。
+        // 注意：不能收录「账号被限制」——它曾是 PolicyBlocked 的通用展示文案
+        // （Loomy/MiniMax/Raccoon 等失败消息用 toDisplayText() 拼），上游原文也常只写这句话。
+        // 没有 11140 / 封号 / 非官方 等更明确信号时，这句话不足以证明是账号风控。
         return listOf(
             "200109",            // 小浣熊风控封禁（实测）
             "11140",             // WorkBuddy 封号（用户确认：回 11140 的号就是被封了，换号能过只是别的号还没被封）

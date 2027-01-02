@@ -43,9 +43,9 @@ class PolicyDecisionTest {
 
     @Test
     fun `通用展示文案「账号被限制」不能被判成风控`() {
-        // PolicyBlocked 的 toDisplayText() 就是「账号被限制」；AutoClaw/Loomy/MiniMax 等
-        // 失败消息直接用它拼接，reason 里没有 11140 时绝不能据此标封号。
+        // 通用展示文案本身不足以判风控（历史教训：「账号被限制」曾是 toDisplayText 文案）
         assertFalse(PolicyDecision.isAccountRisk("账号被限制(HTTP 403)"))
+        assertFalse(PolicyDecision.isAccountRisk("访问被拒(HTTP 403)"))
         assertFalse(PolicyDecision.isAccountRisk(com.ribbon.gateway.channel.ErrorKind.PolicyBlocked.toDisplayText()))
         assertFalse(PolicyDecision.isAccountRisk("request illegal"))
         assertTrue(PolicyDecision.isAccountRisk("账号被限制\n账号非官方客户端"))
