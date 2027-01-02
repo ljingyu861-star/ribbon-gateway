@@ -72,7 +72,9 @@ object RoutingGroups {
         ),
         Triple(
             "cost_first", "成本优先",
-            "优先用免费额度，用完才用付费的。适合混合账号。",
+            // 实际实现按账号额度余额降序（Router.orderBy 的 creditsRankOf）：余额多的先发。
+            // 原写「优先用免费额度」与实现不符，用户会以为免费/付费是两档被显式区分。
+            "额度余额多的账号先用；余额为 0 的排最后，余额过期或未知的次之。",
         ),
     )
 
@@ -114,11 +116,11 @@ object RoutingGroups {
                 // 轮询的「顺序」是循环的，预览按 priority 排（下一个取决于计数器）
                 members.sortedBy { it.priority }.map { it.key }
             com.ribbon.gateway.store.RoutingGroup.Strategy.BALANCED ->
-                // 按权重降序（权重高的先试）
+                // 加权随机没有固定顺序：编辑列表按权重降序展示（权重高的更容易被选中）
                 members.sortedByDescending { it.weight }.map { it.key }
             com.ribbon.gateway.store.RoutingGroup.Strategy.COST_FIRST ->
-                // 成本优先：免费额度的排前面。这里没有额度信息，
-                // 只能按 priority（用户应把免费的设小）
+                // 真实选号按账号额度余额降序；预览没有账号额度上下文，
+                // 只能按 priority 展示（用户可把余额多的成员 priority 设小）。
                 members.sortedBy { it.priority }.map { it.key }
         }
     }

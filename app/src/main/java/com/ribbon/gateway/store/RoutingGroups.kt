@@ -27,9 +27,9 @@ data class RoutingGroup(
         FAILOVER,
         /** 轮询：每次换一个。 */
         ROUND_ROBIN,
-        /** 均衡：随机选，偏向闲置久的。 */
+        /** 均衡：按成员权重加权随机（权重越高越易被选中；权重 0 不参与，见 Router.orderBy）。 */
         BALANCED,
-        /** 成本优先：选倍率最低的。 */
+        /** 成本优先：按账号额度余额降序（余额多的先用；余额 0 排最后，过期/未知靠后）。 */
         COST_FIRST,
     }
 
