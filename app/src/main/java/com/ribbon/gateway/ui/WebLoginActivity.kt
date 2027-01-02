@@ -2356,6 +2356,18 @@ class WebLoginActivity : android.app.Activity() {
         if (this::web.isInitialized && web.canGoBack()) web.goBack() else cancelAndFinish()
     }
 
+    /**
+     * API 33+ 的返回键/返回手势不再保证以 KEYCODE_BACK 送到 onKeyUp（onKeyUp 只覆盖 <33），
+     * 会直接回调 onBackPressed。不重写的话，Android 13+ 上返回手势直接结束 Activity：
+     * 授权页多步跳转（选账号→授权→回调）中途按返回不会回上一页，而是整页取消。
+     * 统一走 handleBack，行为与旧版本一致。
+     */
+    @Deprecated("Deprecated in Java")
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onBackPressed() {
+        handleBack()
+    }
+
     override fun onKeyUp(keyCode: Int, event: android.view.KeyEvent?): Boolean {
         if (keyCode == android.view.KeyEvent.KEYCODE_BACK &&
             android.os.Build.VERSION.SDK_INT < 33) {
