@@ -134,7 +134,7 @@ class Router(
     /**
      * 解析模型名并选出候选账号。
      *
-     * @param raw 用户写的模型名（可能是 `provider/model`、裸名、友好名）。
+     * @param raw 客户端写的模型名（`group/组名`、`provider/model`、裸模型 id；含 `auto` 别名）。
      * @param sessionKey 会话标识，用于粘性路由。空串表示不粘。
      */
     fun resolve(raw: String, sessionKey: String = ""): Resolution {

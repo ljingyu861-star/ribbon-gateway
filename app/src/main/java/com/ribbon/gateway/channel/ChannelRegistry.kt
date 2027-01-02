@@ -7,8 +7,8 @@ package com.ribbon.gateway.channel
  *
  * ## 加渠道的顺序
  * 1. 在 `channel/impl/` 下写 `XxxChannel.kt`，实现 [Channel]（需要对话就再实现 [ChatChannel]）
- * 2. 在 [all] 里加一行
- * 3. 界面会自动出现该渠道的登录入口
+ * 2. 在下方 `init` 块里加一行 `register(XxxChannel)`（`register` 是私有方法，只能在这里调）
+ * 3. 界面会自动出现该渠道的登录入口（[all] 返回按 id 排序后的列表）
  *
  * 只需要这一处登记，别处不用改。
  */
@@ -17,19 +17,19 @@ object ChannelRegistry {
     private val map = mutableMapOf<String, Channel>()
 
     init {
-        // 渠道按字母序排列，方便查找。
-        // 加新渠道时插到正确位置，不要追加到末尾。
+        // 内部按 id 存 map，注册顺序不影响查询；[all] 会统一按 id 排序输出。
+        // 下面按类名字母序顺排，方便人工浏览；新增时放哪一行都能工作。
+        register(com.ribbon.gateway.channel.impl.AutoClawCNChannel)
+        register(com.ribbon.gateway.channel.impl.DumateChannel)
         register(com.ribbon.gateway.channel.impl.LoomyChannel)
         register(com.ribbon.gateway.channel.impl.MiniMaxChannel)
-        register(com.ribbon.gateway.channel.impl.AutoClawCNChannel)
         register(com.ribbon.gateway.channel.impl.QoderCNChannel)
         register(com.ribbon.gateway.channel.impl.QwenOfficeChannel)
-        register(com.ribbon.gateway.channel.impl.DumateChannel)
         register(com.ribbon.gateway.channel.impl.RaccoonChannel)
         register(com.ribbon.gateway.channel.impl.TraeChannel)
         register(com.ribbon.gateway.channel.impl.WorkBuddyChannel)
         register(com.ribbon.gateway.channel.impl.WorkBuddyIntlChannel)
-        // 加一个渠道 = 在 impl/ 下写 XxxChannel.kt + 在这里加一行，不需要改别处。
+        // 加一个渠道 = 在 impl/ 下写 XxxChannel.kt + 在 init 里加一行 register(...)，不需要改别处。
     }
 
     private fun register(channel: Channel) {

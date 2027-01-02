@@ -23,8 +23,7 @@ class ForwarderToolAggregateTest {
             """data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}""",
             "data: [DONE]",
             "",
-        ).joinToString("
-")
+        ).joinToString("\n")
 
         val channel = object : ChatChannel {
             override val id: String = "fake"
@@ -42,9 +41,7 @@ class ForwarderToolAggregateTest {
         )
         assertTrue("聚合应成功: ${outcome.reason}", outcome.ok)
         val raw = sink.toString(Charsets.UTF_8)
-        val json = raw.substringAfter("
-
-")
+        val json = raw.substringAfter("\r\n\r\n")
         val msg = JSONObject(json).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
         val calls = msg.getJSONArray("tool_calls")
         assertEquals(2, calls.length())
