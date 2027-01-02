@@ -329,14 +329,17 @@ class DebugApi(
             for ((name, c) in d.channels) {
                 val cur = ch.getOrPut(name) { IntArray(4) }
                 cur[0] += c.calls; cur[1] += c.ok; cur[2] += c.fail
+                cur[3] += c.warn
             }
             d.failReasons.forEach { (k, v) -> reasons[k] = (reasons[k] ?: 0) + v }
         }
         val chArr = JSONArray()
         ch.entries.sortedByDescending { it.value[0] }.forEach { (k, v) ->
+            // 分母与日志页 DayStats.successRate / StatsView 渠道行一致：ok + fail（不含 warn）
+            val valid = v[1] + v[2]
             chArr.put(JSONObject().put("provider", k).put("calls", v[0])
                 .put("ok", v[1]).put("failed", v[2]).put("warn", v[3])
-                .put("successPct", if (v[0] > 0) v[1] * 100 / v[0] else 0))
+                .put("successPct", if (valid > 0) v[1] * 100 / valid else 0))
         }
         val rArr = JSONArray()
         reasons.entries.sortedByDescending { it.value }.take(25).forEach { (k, v) ->

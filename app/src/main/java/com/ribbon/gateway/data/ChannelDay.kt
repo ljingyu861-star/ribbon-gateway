@@ -7,6 +7,9 @@ data class ChannelDay(
     val fail: Int = 0,
     val totalMs: Long = 0L,
 ) {
+    /** 警告档次数（中止/限流/本地未完成）：计入 calls，但不计入 fail。 */
+    val warn: Int get() = (calls - ok - fail).coerceAtLeast(0)
+
     fun plus(success: Boolean, elapsedMs: Long, counted: Boolean = true): ChannelDay = copy(
         calls = calls + 1,
         ok = if (success) ok + 1 else ok,
