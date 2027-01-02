@@ -1,7 +1,6 @@
 package com.ribbon.gateway.ui.screen.settings
 
 import android.content.Context
-import android.content.Intent
 import android.os.PowerManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Spacer
@@ -17,7 +16,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -30,10 +28,7 @@ import com.ribbon.gateway.server.GatewayServer
 import com.ribbon.gateway.ui.core.WbPage
 import com.ribbon.gateway.ui.core.WbTheme
 import com.ribbon.gateway.ui.core.wallpaper.WallpaperStore
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MorePage : WbPage {
@@ -145,7 +140,9 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
             StRowGap()
             StRow(
                 title = "每日日志",
-                hint = "明细每天清空，统计永久保留",
+                // 与 DailyLogStore.cleanDetail 口径一致：小时桶每天清，失败原因留 30 天，
+                // 按天汇总永久保留——笼统说「明细清空/统计保留」会让人以为失败记录也没了
+                hint = "日志窗口每天清空，按天统计永久保留",
                 value = "今天 " + dayRequests + " 次",
                 onClick = { onOpen(SettingsSub.DailyLog) },
             )
@@ -164,7 +161,8 @@ internal fun SettingsHome(onOpen: (SettingsSub) -> Unit) {
             StRowGap()
             StRow(
                 title = "接入设置",
-                hint = "接入地址、端口、API Key",
+                // 该页只展示地址与鉴权；端口在「局域网端口」里配置，别把用户引到这来找端口
+                hint = "接入地址、调试接口、API Key",
                 value = "",
                 onClick = { onOpen(SettingsSub.Access) },
             )
@@ -225,17 +223,4 @@ private fun ignoringBatteryOptimizations(context: Context): Boolean = try {
     pm.isIgnoringBatteryOptimizations(context.packageName)
 } catch (e: Exception) {
     false
-}
-
-private fun copyUrlToClipboard(context: Context, url: String) {
-    runCatching {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
-            as android.content.ClipboardManager
-        cm.setPrimaryClip(android.content.ClipData.newPlainText("下载地址", url))
-    }
-    val msg = "没有可用浏览器，下载地址已复制"
-    if (!com.ribbon.gateway.ui.core.WbToastBridge.tryShow(msg)) {
-        com.ribbon.gateway.ui.core.WbToastBridge.showSystemToast(
-            context, msg, android.widget.Toast.LENGTH_LONG)
-    }
 }

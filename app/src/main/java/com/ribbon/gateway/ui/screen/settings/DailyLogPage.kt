@@ -194,7 +194,9 @@ internal fun DailyLogPage(onBack: () -> Unit) {
         StDialogHost(
             spec = StDialogSpec.confirm(
                 title = "落盘并清空日志",
-                message = "会清空日志窗口、请求记录和失败记录；当天的汇总先落盘，不受影响。",
+                // 与 cleanDetail 实际行为一致：失败原因只清超过 30 天的旧数据，
+                // 最近 30 天的失败原因留给统计页用——原文案说「失败记录」全清是误导
+                message = "会清空日志窗口与请求记录；失败原因仅清理超过 30 天的，当天汇总先落盘，不受影响。",
                 confirmText = "执行",
                 danger = true,
             ) {

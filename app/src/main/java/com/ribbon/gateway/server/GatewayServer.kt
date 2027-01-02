@@ -858,7 +858,10 @@ class GatewayServer(
                                 val reserve = com.ribbon.gateway.data.StrategyPrefs.queueReserveMs
                                 val left = deadlineAt - com.ribbon.gateway.core.TimeSource.millis() - reserve
                                 val capped = left.coerceAtLeast(0L)
-                                if (configuredQueueMs <= 0L) capped
+                                // 排队超时 = 0 的语义两条路径必须一致：闸门路径 0 就是不等、立刻让路；
+                                // 这里原来退化成「按总时限剩余等」，与设置页「0 = 立即拒绝」矛盾，
+                                // 同一配置在串行渠道会悄悄排满整个预算。
+                                if (configuredQueueMs <= 0L) 0L
                                 else minOf(configuredQueueMs, capped)
                             } else configuredQueueMs
                             // 串行锁同样吃空等预算。原来「总时限不限 + 排队超时 0」会走到

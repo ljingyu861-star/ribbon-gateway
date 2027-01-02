@@ -84,6 +84,8 @@ internal sealed class StDialogSpec {
         val min: Int,
         val max: Int,
         val allowZeroUnlimited: Boolean,
+        /** 范围行里 0 的含义说明；默认「不限」，像排队超时这种 0=拒绝的要单独传。 */
+        val zeroLabel: String = "不限",
         val onSave: (Int) -> Unit,
     ) : StDialogSpec()
 
@@ -126,8 +128,10 @@ internal sealed class StDialogSpec {
             min: Int,
             max: Int,
             allowZeroUnlimited: Boolean = false,
+            zeroLabel: String = "不限",
             onSave: (Int) -> Unit,
-        ): StDialogSpec = NumberInput(title, desc, current.toString(), min, max, allowZeroUnlimited, onSave)
+        ): StDialogSpec =
+            NumberInput(title, desc, current.toString(), min, max, allowZeroUnlimited, zeroLabel, onSave)
     }
 }
 
@@ -191,7 +195,7 @@ private fun StNumberInputBody(spec: StDialogSpec.NumberInput, onDismiss: () -> U
     var text by remember { mutableStateOf(spec.current) }
     val parsed = text.trim().toIntOrNull()
     val inRange = parsed != null && parsed >= spec.min && parsed <= spec.max
-    val rangeText = if (spec.allowZeroUnlimited) "${spec.min} - ${spec.max} · 0 = 不限"
+    val rangeText = if (spec.allowZeroUnlimited) "${spec.min} - ${spec.max} · 0 = ${spec.zeroLabel}"
     else "${spec.min} - ${spec.max}"
     val bad = text.isNotEmpty() && !inRange
 

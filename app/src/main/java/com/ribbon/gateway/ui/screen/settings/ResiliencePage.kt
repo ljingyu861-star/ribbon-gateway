@@ -131,11 +131,12 @@ internal fun ResiliencePage(onBack: () -> Unit) {
                 onClick = {
                     dialog = StDialogSpec.number(
                         title = "排队超时 · 秒",
-                        desc = "许可占满时最多排多久，0 = 立即拒绝。",
+                        desc = "许可占满时最多排多久，0 = 立即拒绝。\n\n串行上游的排队锁同规则：0 也不排队，直接换号或拒绝。",
                         current = (queueTimeoutMs / 1000L).toInt(),
                         min = 0,
                         max = 120,
                         allowZeroUnlimited = true,
+                        zeroLabel = "立即拒绝",
                     ) { v ->
                         StrategyPrefs.setQueueTimeoutSec(context, v.toLong())
                         version++
@@ -156,6 +157,7 @@ internal fun ResiliencePage(onBack: () -> Unit) {
                         min = 0,
                         max = 600,
                         allowZeroUnlimited = true,
+                        zeroLabel = "非流式不限",
                     ) { v ->
                         GatewayServer.saveRequestTimeout(context, v.toLong() * 1000L)
                         version++
