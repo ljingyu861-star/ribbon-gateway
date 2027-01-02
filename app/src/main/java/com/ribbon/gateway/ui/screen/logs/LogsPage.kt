@@ -1001,7 +1001,8 @@ private fun RequestDetailDialog(tokens: LogTokens, rec: RequestRecord, onDismiss
                             rec.localIncomplete -> "本地未完成"
                             rec.localConfigIssue -> "本地配置问题"
                             rec.ok -> "成功"
-                            else -> "失败"
+                            level == RequestLevel.ERROR -> "失败"
+                            else -> "未完成"
                         }) + " · " +
                             (if (rec.stream) "流式" else "整段") + " · " +
                             formatDuration(rec.durationMs),
