@@ -964,7 +964,8 @@ class GatewayServer(
                                 probeSettled = true
                             } else {
                                 health.writeBackHealth(account, kind, outcome.reason, model,
-                                    outcome.retryAfterSec, alreadyTriedRenew = true)
+                                    outcome.retryAfterSec, alreadyTriedRenew = true,
+                                    rawText = outcome.raw)
                             }
                         }
 

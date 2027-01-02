@@ -1,5 +1,6 @@
 package com.ribbon.gateway.store
 
+import com.ribbon.gateway.channel.toDisplayText
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,5 +39,16 @@ class PolicyDecisionTest {
     @Test
     fun `内容拦截的冷却不超过 5 分钟`() {
         assertTrue(PolicyDecision.CONTENT_COOLDOWN_CAP_MS <= 5 * 60_000L)
+    }
+
+    @Test
+    fun `通用展示文案「账号被限制」不能被判成风控`() {
+        // PolicyBlocked 的 toDisplayText() 就是「账号被限制」；AutoClaw/Loomy/MiniMax 等
+        // 失败消息直接用它拼接，reason 里没有 11140 时绝不能据此标封号。
+        assertFalse(PolicyDecision.isAccountRisk("账号被限制(HTTP 403)"))
+        assertFalse(PolicyDecision.isAccountRisk(com.ribbon.gateway.channel.ErrorKind.PolicyBlocked.toDisplayText()))
+        assertFalse(PolicyDecision.isAccountRisk("request illegal"))
+        assertTrue(PolicyDecision.isAccountRisk("账号被限制\n账号非官方客户端"))
+        assertTrue(PolicyDecision.isAccountRisk("account suspended"))
     }
 }

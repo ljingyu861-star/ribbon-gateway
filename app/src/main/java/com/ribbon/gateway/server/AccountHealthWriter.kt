@@ -82,6 +82,8 @@ class AccountHealthWriter(
         account: Account, kind: ErrorKind, reason: String, model: String,
         retryAfterSec: Long = 0L,
         alreadyTriedRenew: Boolean = false,
+        /** 上游原始错误体（如有）：reason 若只是通用展示文案，靠原文里的业务码/风控关键词判风险。 */
+        rawText: String = "",
     ) {
         // 401 先当场续期一次：续期成功说明只是票据过期，不标凭据失效。
         // alreadyTriedRenew：调用方已经试过并失败了，这里不再重复打上游。
@@ -138,9 +140,11 @@ class AccountHealthWriter(
                         .coerceAtMost(now + prefs.accountCooldownCapMs),
                     lastErrorKind = kind.name, lastErrorMsg = reason,
                 )
-                // 策略拦截标风控，沿用限流冷却时长，到期自动解除
-                ErrorKind.PolicyBlocked ->
-                    if (PolicyDecision.isAccountRisk(reason)) {
+                // 策略拦截标风控，沿用限流冷却时长，到期自动解除。
+                // 判定文本同时看 reason 和上游原文：渠道常把 reason 填成通用展示文案。
+                ErrorKind.PolicyBlocked -> {
+                    val riskText = if (rawText.isBlank()) reason else "$reason\n$rawText"
+                    if (PolicyDecision.isAccountRisk(riskText)) {
                         // 明确指向账号的风控（封禁/非官方客户端等）
                         latest.copy(
                             riskFlagged = true,
@@ -157,6 +161,7 @@ class AccountHealthWriter(
                             lastErrorKind = kind.name, lastErrorMsg = reason,
                         )
                     }
+                }
                 // Unknown 是网络抖动 / 上游断流 / 排队这类「不是账号的错」：
                 // 写 lastErrorKind 会让账号卡挂 24h 红标（渠道的断流错误帧就归这类）。
                 // 不记，让账号状态保持干净。

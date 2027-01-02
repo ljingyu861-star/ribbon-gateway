@@ -761,8 +761,8 @@ class AccountStore(
                     result.message,
                 )
                 // 渠道的 checkin() 对 401 只回 Failed，分不出「凭据失效」和「上游抽风」。
-                // 失败后顺带查一次额度：额度路径有完整的 401→续期→标失效链路，
-                // 真失效的账号会被标 authInvalid 进问题账号页，不再每轮重试。
+                // 失败后顺带查一次额度：把额度/失败快照刷新到最新（若额度为 0 后续选号会避开）。
+                // 按 lastCreditsAttemptAtMs 节流；注意额度查询不会标 authInvalid（见 CreditsHealth）。
                 val probe = CheckinHealthRule.Outcome.FAILED
                 if (CheckinHealthRule.shouldProbe(
                         probe, creditsCheckedAtMs = accNow.lastCreditsAttemptAtMs, nowMs = now,
