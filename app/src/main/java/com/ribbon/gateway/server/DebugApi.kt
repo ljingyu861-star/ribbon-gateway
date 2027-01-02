@@ -117,7 +117,7 @@ class DebugApi(
                 .put("authInvalid", list.count { it.authInvalid })
                 .put("risk", list.count { it.riskActive(now) })
                 .put("cooling", list.count { now < it.rateLimitedUntilMs })
-                .put("noCredits", list.count { it.credits == 0.0 })
+                .put("noCredits", list.count { it.noCreditsNow(now) })
             byProvider.put(p, j)
         }
         all.groupBy {
@@ -242,16 +242,16 @@ class DebugApi(
         return ok(JSONObject().put("items", arr))
     }
 
-    /** 按渠道的健康率（近 N 次请求），用来定位真实流量里哪个渠道在失败。 */
+    /** 按渠道汇总当前账号可用情况。usable = 可参与选号（与 isAvailable 同口径），noCredits 同样判 6h 新鲜期。 */
     private fun health(now: Long): JSONObject {
         val arr = JSONArray()
         pool.all().groupBy { it.provider }.forEach { (p, list) ->
             arr.put(JSONObject()
                 .put("provider", p)
                 .put("accounts", list.size)
-                .put("usable", list.count { it.enabled && !it.authInvalid && !it.riskActive(now) })
+                .put("usable", list.count { it.isAvailableAt(now) })
                 .put("authInvalid", list.count { it.authInvalid })
-                .put("noCredits", list.count { it.credits == 0.0 })
+                .put("noCredits", list.count { it.noCreditsNow(now) })
                 .put("cooling", list.count { now < it.rateLimitedUntilMs }))
         }
         return ok(JSONObject().put("items", arr))
