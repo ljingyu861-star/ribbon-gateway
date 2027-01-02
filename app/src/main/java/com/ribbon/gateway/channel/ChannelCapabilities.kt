@@ -87,7 +87,7 @@ data class CheckinCapability(
  * @param supported 是否支持续期。
  * @param oneShot refresh_token 是否一次性（用一次就作废，必须立即写回）。
  * @param lifespanMs 凭据寿命（毫秒）。用于计算续期提前量。
- * @param renewAtPercent 寿命的百分之多少时开始续期（0..100）。
+ * @param renewAtPercent 寿命的百分之多少时开始续期（触发计算按 1..99 夹取）。
  * @param mode 续期方式。
  */
 data class RefreshCapability(
@@ -124,7 +124,7 @@ data class RefreshCapability(
  */
 fun capabilitiesOf(channel: Channel): ChannelCapabilities = when (channel) {
     is ChannelWithCapabilities -> channel.capabilities
-    else -> ChannelCapabilities() // 默认全 false
+    else -> ChannelCapabilities() // 取 ChannelCapabilities 默认值（注意其中 supportsModelList/supportsStreaming 默认是 true）
 }
 
 /** 有能力标识的渠道实现这个接口。 */

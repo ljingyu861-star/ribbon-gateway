@@ -258,13 +258,14 @@ object AccountTransfer {
         val updated = counts.updated
 
         // 导入的号统一挂上自动续期调度，并把 knownModels 灌进模型目录供裸名路由。
+        // 必须按账号归属写（accountUid = acc.uid，与启动预热一致）：
+        // 原先用 putIds(beginFetch(...)) 无账号上下文会把贡献写进 "$provider/" 无归属桶，
+        // 之后 removeAccount(provider, uid) 删不掉这些模型；beginFetch 还会推进拉取序号。
         if (added + updated > 0) {
             store.armAll()
             for (acc in pool.all()) {
                 if (acc.knownModels.isEmpty()) continue
-                runCatching {
-                    ModelCatalog.putIds(ModelCatalog.beginFetch(acc.provider), acc.knownModels)
-                }
+                ModelCatalog.mergeIds(acc.provider, acc.knownModels, accountUid = acc.uid)
             }
         }
 

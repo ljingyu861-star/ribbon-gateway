@@ -1,5 +1,7 @@
 package com.ribbon.gateway.data
 
+import com.ribbon.gateway.core.TimeSource
+
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
