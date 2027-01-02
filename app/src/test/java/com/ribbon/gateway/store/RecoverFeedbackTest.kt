@@ -34,4 +34,18 @@ class RecoverFeedbackTest {
         assertEquals(RecoverFeedback.Tone.BAD, e.tone)
         assertTrue(e.text.contains("timeout"))
     }
+
+    @Test
+    fun `负余额表示不适用时不能说成 0 额度`() {
+        val r = RecoverFeedback.of(-1.0, "积分")
+        assertEquals(RecoverFeedback.Tone.WARN, r.tone)
+        assertEquals(false, r.text.contains("0 额度"))
+    }
+
+    @Test
+    fun `正余额文案不承诺一定恢复选号`() {
+        val r = RecoverFeedback.of(total = 3650.0, unit = "积分")
+        assertEquals(RecoverFeedback.Tone.OK, r.tone)
+        assertEquals(false, r.text.startsWith("已恢复"))
+    }
 }
