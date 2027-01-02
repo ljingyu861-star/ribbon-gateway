@@ -279,9 +279,9 @@ object ModelCatalog {
     }
 
     /** 某渠道的模型列表是否在 TTL 内；过期仍可用，只标「可能已变」。 */
-    fun isFresh(provider: String): Boolean {
-        val at = fetchedAt[provider] ?: return false
-        return com.ribbon.gateway.core.TimeSource.millis() - at < TTL_MS
+    fun isFresh(provider: String): Boolean = synchronized(lock) {
+        val at = fetchedAt[provider] ?: return@synchronized false
+        com.ribbon.gateway.core.TimeSource.millis() - at < TTL_MS
     }
 
 }
