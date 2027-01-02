@@ -1410,12 +1410,16 @@ class GatewayServer(
             .put("param", JSONObject.NULL)
             .put("code", type))
 
+    // 覆盖网关与 Forwarder.httpCodeOf 会产出的全部状态码（402/403/504 之前缺失，
+    // 导致状态行拼成 HTTP/1.1 403 Unknown）；未列出的上游错误码用通用 HTTP/1.1 状态短语。
     private fun statusText(code: Int): String = when (code) {
         200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"
-        404 -> "Not Found"; 411 -> "Length Required"; 413 -> "Payload Too Large"
+        402 -> "Payment Required"; 403 -> "Forbidden"; 404 -> "Not Found"
+        408 -> "Request Timeout"; 409 -> "Conflict"; 411 -> "Length Required"
+        413 -> "Payload Too Large"; 422 -> "Unprocessable Entity"
         429 -> "Too Many Requests"; 499 -> "Client Closed Request"
         500 -> "Internal Server Error"; 501 -> "Not Implemented"
-        502 -> "Bad Gateway"; 503 -> "Service Unavailable"
-        else -> "Unknown"
+        502 -> "Bad Gateway"; 503 -> "Service Unavailable"; 504 -> "Gateway Timeout"
+        else -> "Error"
     }
 }
