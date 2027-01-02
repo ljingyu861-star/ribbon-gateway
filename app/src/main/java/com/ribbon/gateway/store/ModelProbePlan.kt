@@ -38,9 +38,16 @@ object ModelProbePlan {
         val out = mutableListOf<Attempt<T>>()
         for (c in candidates.take(maxAttempts.coerceAtLeast(1))) {
             var thrown: Throwable? = null
-            val got = runCatching { probe(c) }
-                .onFailure { thrown = it }
-                .getOrDefault(emptyList())
+            // 不能用 runCatching 吞掉 CancellationException：否则上游取消（切页/超时）
+            // 后还会继续 probe 后面的账号，把取消变成继续打上游。
+            val got = try {
+                probe(c)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                thrown = t
+                emptyList()
+            }
             if (got.isNotEmpty()) {
                 out.add(Attempt(c, got))
                 break

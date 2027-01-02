@@ -435,7 +435,13 @@ private fun AccountWorkbench(
                                 onClick = {
                                     renewing = true
                                     scope.launch {
-                                        val renewed = runCatching { store.renewOne(acc) }.getOrNull()
+                                        val renewed = try {
+                                            store.renewOne(acc)
+                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            null
+                                        }
                                         renewing = false
                                         refresh()
                                         chToast(

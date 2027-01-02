@@ -354,7 +354,15 @@ fun DeviceCodeLoginPanel(
                 return@LaunchedEffect
             }
             val result = if (pollMutex.tryLock()) {
-                try { runCatching { s.poll() } } finally { pollMutex.unlock() }
+                try {
+                    Result.success<com.ribbon.gateway.store.Account?>(s.poll())
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Result.failure<com.ribbon.gateway.store.Account?>(t)
+                } finally {
+                    pollMutex.unlock()
+                }
             } else {
                 // 「完成登录」按钮正在查：本轮跳过，不并发打同一 session
                 kotlinx.coroutines.delay(500)
@@ -402,7 +410,15 @@ fun DeviceCodeLoginPanel(
                             checking = false
                             return@launch
                         }
-                        val r = try { runCatching { s.poll() } } finally { pollMutex.unlock() }
+                        val r = try {
+                            Result.success<com.ribbon.gateway.store.Account?>(s.poll())
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Result.failure<com.ribbon.gateway.store.Account?>(t)
+                        } finally {
+                            pollMutex.unlock()
+                        }
                         if (gen != sessionGeneration) {
                             // 换票返回后会话已换代：结果丢弃，不写状态不存账号
                             checking = false

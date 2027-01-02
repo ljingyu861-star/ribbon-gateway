@@ -513,11 +513,17 @@ class AccountStore(
     /** 拉取账号可用模型并写回 knownModels，供 Router 解析裸模型名。 */
     suspend fun fetchAndCacheModels(acc: Account): List<String> {
         val ch = com.ribbon.gateway.channel.ChannelRegistry.of(acc) ?: return emptyList()
-        val models = runCatching {
+        // 用池内最新凭据（调用方快照可能已过期）；取消异常必须继续抛出，不吞成空列表
+        val latest = pool.latestOf(acc)
+        val models = try {
             kotlinx.coroutines.withContext(
-                com.ribbon.gateway.data.ModelCatalog.accountContext(acc.provider, acc.uid)
-            ) { ch.fetchModels(acc) }
-        }.getOrDefault(emptyList())
+                com.ribbon.gateway.data.ModelCatalog.accountContext(latest.provider, latest.uid)
+            ) { ch.fetchModels(latest) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         if (models.isEmpty()) return emptyList()
         // knownModels 只代表该账号自己的真实上游结果；目录由渠道按账号贡献另行维护。
         pool.update(acc.provider, acc.uid) {
@@ -768,7 +774,13 @@ class AccountStore(
                         probe, creditsCheckedAtMs = accNow.lastCreditsAttemptAtMs, nowMs = now,
                     )
                 ) {
-                    runCatching { refreshCreditsSuspend(accNow, silent = true) }
+                    try {
+                        refreshCreditsSuspend(accNow, silent = true)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // 探针失败不影响本次签到结果
+                    }
                 }
             } else {
                 com.ribbon.gateway.channel.ChannelErrors.clearFor(
