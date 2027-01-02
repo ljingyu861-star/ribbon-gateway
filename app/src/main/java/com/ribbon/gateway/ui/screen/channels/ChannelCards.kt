@@ -419,7 +419,7 @@ internal fun creditOf(acc: Account, now: Long): CreditView {
     return CreditView(value = "等待查询", note = "", tone = ChTone.NEUTRAL)
 }
 
-internal fun infoLineOf(acc: Account, now: Long): String {
+internal fun infoLineOf(acc: Account, now: Long, renewAllowed: Boolean = true): String {
     val parts = mutableListOf<String>()
     val hits = chHits(acc)
     if (hits > 0) parts.add("已用 " + hits + " 次")
@@ -446,14 +446,17 @@ internal fun infoLineOf(acc: Account, now: Long): String {
         }
     }
 
-    val exp = chExpiry(acc, now)
+    val exp = chExpiry(acc, now, renewAllowed = renewAllowed)
     if (exp.isNotEmpty()) {
         parts.add(
             when {
-                isCredentialDead(acc, now) -> chExpiry(acc, now).ifEmpty { "首选凭据已失效" }
-                isCredentialExpired(acc, now) -> chExpiry(acc, now)
+                isCredentialDead(acc, now) -> chExpiry(acc, now, renewAllowed = renewAllowed).ifEmpty { "首选凭据已失效" }
+                isCredentialExpired(acc, now) -> chExpiry(acc, now, renewAllowed = renewAllowed)
                 !channelSupportsRefresh(acc.provider) -> exp + " · 此渠道不支持续期，到期请重新登录"
-                acc.refreshToken.isEmpty() -> exp + " · 本机未存续期票，重新登录可恢复自动续期"
+                acc.refreshToken.isEmpty() ->
+                    // 开关关着时「重新登录可恢复自动续期」也不成立：重登只恢复凭据，续期还得先开开关
+                    if (renewAllowed) exp + " · 本机未存续期票，重新登录可恢复自动续期"
+                    else exp + " · 本机未存续期票，且本渠道自动续期已关"
                 else -> exp
             }
         )
@@ -500,7 +503,12 @@ internal fun AccountCard(
 ) {
     val status = statusOf(acc, now)
     val reason = failureReason(acc, now)
-    val info = infoLineOf(acc, now)
+    // 续期开关要看该渠道的「自动续期」总闸（关掉后调度器不再续，文案不能还写「自动续期」）
+    val ctx = LocalContext.current
+    val renewAllowed = remember(acc.provider) {
+        com.ribbon.gateway.data.KeepAlivePrefs.isChannelReviveOn(ctx, acc.provider)
+    }
+    val info = infoLineOf(acc, now, renewAllowed = renewAllowed)
     val channel = ChannelRegistry.of(acc)
     val showCredits = channel?.supportsCredits != false
     val credit = creditOf(acc, now)

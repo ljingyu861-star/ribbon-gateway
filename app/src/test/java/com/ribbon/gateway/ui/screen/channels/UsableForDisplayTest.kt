@@ -109,4 +109,25 @@ class UsableForDisplayTest {
         assertEquals("凭据 2 天 3 小时后过期",
             chExpiry(acc(expiresAtMs = now + (2 * 24 + 3) * 3600_000L), now))
     }
+
+    @Test
+    fun `有续期票且开关开着才承诺到期前自动续期`() {
+        assertEquals(
+            "凭据 2 小时后过期 · 到期前自动续期",
+            chExpiry(acc(expiresAtMs = now + 2 * 3600_000L, refreshToken = "rt"), now),
+        )
+    }
+
+    @Test
+    fun `关了渠道自动续期开关后不再承诺自动续期`() {
+        assertEquals(
+            "凭据 2 小时后过期 · 自动续期已关",
+            chExpiry(acc(expiresAtMs = now + 2 * 3600_000L, refreshToken = "rt"), now, renewAllowed = false),
+        )
+        // 已过期且开关关闭：不能写「等待自动续期」，那份等待永远不会发生
+        assertEquals(
+            "凭据已过期",
+            chExpiry(acc(expiresAtMs = now - 5_000L, refreshToken = "rt"), now, renewAllowed = false),
+        )
+    }
 }

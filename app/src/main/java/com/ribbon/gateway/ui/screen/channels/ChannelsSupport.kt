@@ -597,7 +597,7 @@ internal fun chDate(ms: Long): String = runCatching {
     }.format(java.util.Date(ms))
 }.getOrDefault("")
 
-internal fun chExpiry(acc: Account, now: Long): String {
+internal fun chExpiry(acc: Account, now: Long, renewAllowed: Boolean = true): String {
     if (acc.expiresAtMs <= 0) {
         // 到期时间未知：区分「非 JWT 拿不到 exp」与「JWT 未解出」
         val raw = acc.accessToken.trim().removePrefix("Bearer ").removePrefix("bearer ")
@@ -609,9 +609,17 @@ internal fun chExpiry(acc: Account, now: Long): String {
     }
     val remain = acc.expiresAtMs - now
     val min = remain / 60_000
-    // 自动续期判定：渠道支持续期 + 本机存了续期票（纯函数不读偏好，开关由调用方补文案）
-    val willAutoRenew = channelSupportsRefresh(acc.provider) && acc.refreshToken.isNotEmpty()
-    val tail = if (willAutoRenew) " · 到期前自动续期" else ""
+    // 自动续期判定：渠道支持续期 + 本机存了续期票 + 该渠道「自动续期」开关开着。
+    // 开关是 RenewalLogPage 里的唯一续期总闸（关掉后调度器不会再续），由调用方传入；
+    // 纯函数默认 true 便于测试与无 Context 场景。
+    val canAutoRenew = channelSupportsRefresh(acc.provider) && acc.refreshToken.isNotEmpty()
+    val willAutoRenew = canAutoRenew && renewAllowed
+    val tail = when {
+        willAutoRenew -> " · 到期前自动续期"
+        // 有票有渠道但用户关了开关：不能再说「到期前自动续期」，要提示真实状态
+        canAutoRenew -> " · 自动续期已关"
+        else -> ""
+    }
     // 「N 分钟后过期」的边界：不足 1 分钟时 min 算出 0，显示「0 分钟后过期」是废话
     return when {
         remain <= 0 -> if (willAutoRenew) "凭据已过期，等待自动续期" else "凭据已过期"

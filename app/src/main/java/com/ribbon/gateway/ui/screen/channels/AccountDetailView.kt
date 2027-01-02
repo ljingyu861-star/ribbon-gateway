@@ -425,7 +425,12 @@ private fun AccountWorkbench(
                 if (ch?.supportsRefresh == true) {
                     ChRow(
                         title = "续期凭据",
-                        value = chExpiry(acc, now),
+                        // 该渠道「自动续期」开关关着时不能说还能自动续（RenewalLogPage 是唯一总闸）
+                        value = chExpiry(
+                            acc, now,
+                            renewAllowed = com.ribbon.gateway.data.KeepAlivePrefs
+                                .isChannelReviveOn(context, acc.provider),
+                        ),
                         trailing = {
                             ChTextButton(
                                 text = "续期",
