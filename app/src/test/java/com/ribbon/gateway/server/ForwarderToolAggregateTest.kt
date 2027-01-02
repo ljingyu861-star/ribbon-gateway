@@ -75,4 +75,37 @@ class ForwarderToolAggregateTest {
         assertTrue("空 choices 必须失败", !outcome.ok)
         assertEquals(502, outcome.httpCode)
     }
+
+    @Test
+    fun `非流式 JSON 转 SSE 时工具调用补 index 字段`() = runBlocking {
+        // 上游回的是普通 chat.completion JSON，但客户端要 stream=true：
+        // message 转成 delta 时 tool_calls 必须带 index（流式协议按它归并分片）
+        val json = """{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[
+            {"index":0,"message":{"role":"assistant","content":"","tool_calls":[
+            {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+            "finish_reason":"tool_calls"}]}"""
+        val channel = object : ChatChannel {
+            override val id: String = "fake"
+            override val displayName: String = "fake"
+            override val vendor: String = "test"
+            override suspend fun chat(account: Account, body: JSONObject): ChatResult =
+                ChatResult.Streaming(json.toByteArray(Charsets.UTF_8).inputStream(), "application/json")
+        }
+        val sink = ByteArrayOutputStream()
+        val body = JSONObject().put("model", "m").put("stream", true)
+        val outcome = Forwarder().forward(
+            channel, Account(uid = "u", provider = "fake", accessToken = "t"), body,
+            BufferedOutputStream(sink),
+        )
+        assertTrue("非流式转流应成功: ${outcome.reason}", outcome.ok)
+        val raw = sink.toString(Charsets.UTF_8)
+        val dataLine = raw.split("\n").first { it.startsWith("data: {") }
+        val chunk = JSONObject(dataLine.removePrefix("data: "))
+        assertEquals("chat.completion.chunk", chunk.getString("object"))
+        val delta = chunk.getJSONArray("choices").getJSONObject(0).getJSONObject("delta")
+        val call = delta.getJSONArray("tool_calls").getJSONObject(0)
+        assertEquals(0, call.getInt("index"))
+        assertEquals("call_1", call.getString("id"))
+        assertTrue(raw.contains("data: [DONE]"))
+    }
 }

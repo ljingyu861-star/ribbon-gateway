@@ -852,6 +852,15 @@ class Forwarder {
                 val c = choices.optJSONObject(i) ?: continue
                 val msg = c.optJSONObject("message")
                 if (msg != null) {
+                    // 流式协议里工具调用分片必须带 index（客户端按它把 arguments 分片归到同一个
+                    // 工具调用上）；message.tool_calls 是非流式形状通常没有 index，转 delta 时补上。
+                    msg.optJSONArray("tool_calls")?.let { tcs ->
+                        for (j in 0 until tcs.length()) {
+                            tcs.optJSONObject(j)?.let { tc ->
+                                if (!tc.has("index")) tc.put("index", j)
+                            }
+                        }
+                    }
                     c.remove("message")
                     c.put("delta", msg)
                 }
