@@ -33,10 +33,14 @@ object BrowserLogin {
             if (attempt > 0) kotlinx.coroutines.delay(intervalMs)
             try {
                 val req = Request.Builder().url(url).headers(headers.toHeaders()).get().build()
-                val resp = Http.client.newCall(req).execute()
-                val text = resp.body?.string().orEmpty()
-                val ok = resp.isSuccessful
-                resp.close()
+                // 用 use 包住响应：之前是「先读 body 再 close」，读体抛 IO 异常时 close 被跳过，
+                // 每失败一轮泄漏一个连接。
+                val got = Http.client.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    resp.isSuccessful to text
+                }
+                val ok = got.first
+                val text = got.second
                 if (!ok) return@repeat
                 val data = runCatching { JSONObject(text) }.getOrNull() ?: return@repeat
                 val cred = parseCredential(data)
