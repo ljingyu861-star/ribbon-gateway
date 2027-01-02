@@ -232,7 +232,7 @@ class GatewayRuntime {
         }
         totalRequestsCounter.incrementAndGet()
         // 中止/本地未完成/熔断跳过/上游限流不是故障，不计入成功与失败
-        val counted = !r.aborted && !r.localIncomplete && !r.breakerSkipped && !r.rateLimited
+        val counted = !r.aborted && !r.localIncomplete && !r.localConfigIssue && !r.breakerSkipped && !r.rateLimited
         if (counted) {
             if (r.ok) successRequestsCounter.incrementAndGet()
             else failedRequestsCounter.incrementAndGet()

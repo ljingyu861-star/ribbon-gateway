@@ -515,7 +515,8 @@ data class DayStats(
             warn = if (isWarn) this.warn + 1 else this.warn,
             seq = if (seq.size < 4096) seq + code else seq,
             totalMs = totalMs + elapsedMs,
-            channels = channels + (provider to prev.plus(success, elapsedMs, counted)),
+            // ChannelDay 没有 warn 参数，counted 传 `counted && !isWarn` 保证它的 fail 与上面 failed 一致
+            channels = channels + (provider to prev.plus(success, elapsedMs, counted && !isWarn)),
         )
     }
 

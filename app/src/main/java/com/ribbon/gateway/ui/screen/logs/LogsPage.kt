@@ -999,6 +999,7 @@ private fun RequestDetailDialog(tokens: LogTokens, rec: RequestRecord, onDismiss
                             rec.breakerSkipped -> "熔断跳过"
                             rec.rateLimited -> "限流"
                             rec.localIncomplete -> "本地未完成"
+                            rec.localConfigIssue -> "本地配置问题"
                             rec.ok -> "成功"
                             else -> "失败"
                         }) + " · " +
