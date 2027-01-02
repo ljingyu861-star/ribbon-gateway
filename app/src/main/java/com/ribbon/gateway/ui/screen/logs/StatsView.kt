@@ -405,7 +405,9 @@ private fun DayList(tokens: LogTokens, days: List<DayStats>) {
         modifier = Modifier.padding(horizontal = tokens.pageMargin),
         contentPadding = tokens.cardPadding,
     ) {
-        SectionLabel(tokens = tokens, text = "最近 " + days.size + " 天")
+        // days 是「所选范围内有数据的那些天」：直接写「最近 N 天」会被误读成
+        // 范围缩到了 N 天（例如选了 30 天却只剩 5 个有数据的日子）。
+        SectionLabel(tokens = tokens, text = "有数据的 " + days.size + " 天")
         Spacer(Modifier.height(tokens.gapSm))
         days.forEachIndexed { idx, d ->
             if (idx > 0) {
