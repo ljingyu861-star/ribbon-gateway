@@ -26,7 +26,8 @@ object BatchThrottle {
      *
      * 批量任务改为并发后，一把闸门锁会让 8 路互相阻塞、等于没并发；
      * 按路数建多把闸门，每一路各自排队，间隔保护仍然生效。
-     * 调用方通过 [setLanes] 在批次开始前设定，跑完归 1。
+     * 生产路径由 [beginBatch]/[endBatch] 维护（多个批次并发取最大值、最后一个退出才归 1）；
+     * [setLanes] 只留给单测直接设路数用。
      *
      * 不能做成进程级全局：A 渠道 finally 把它归 1 时，正在跑的 B 渠道会被
      * 瞬间压回串行，B 自己的 finally 又把全局改成 1，互相踩。
@@ -37,7 +38,7 @@ object BatchThrottle {
     private val activeBatches = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     private val laneLock = Any()
 
-    /** 设定某渠道该批次的并发路数（>=1）。不传 provider 的旧调用已全部改掉。 */
+    /** 直接设定某渠道的并发路数（>=1）。生产路径用 [beginBatch]/[endBatch]，本方法给单测用。 */
     fun setLanes(provider: String, n: Int) {
         synchronized(laneLock) { lanes[provider] = n.coerceAtLeast(1) }
     }
